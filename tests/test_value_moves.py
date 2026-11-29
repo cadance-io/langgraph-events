@@ -22,7 +22,7 @@ import pydantic
 import pytest
 from _value_move_fixtures import GONE as _GONE
 from _value_move_fixtures import HoldsMoved, Moved
-from conftest import Started
+from conftest import Started, read_payloads
 from langchain_core.documents import Document
 from langchain_core.messages import (
     AIMessage,
@@ -741,7 +741,7 @@ def describe_rewrite_live_set():
                 saver.serde = NamespaceAwareSerde(events=[Held])
                 graph = EventGraph([_on_held], checkpointer=saver)
                 graph.invoke(Held(priority=old.Priority.HIGH), config=_cfg("t1"))
-            assert _GONE.encode() in _memory_blob(saver, "t1", "events")
+                assert _GONE.encode() in b"".join(read_payloads(graph, _cfg("t1")))
 
             outcome = _rewrite(
                 MigrationTarget(
@@ -751,7 +751,8 @@ def describe_rewrite_live_set():
                 )
             )
 
-            assert _GONE.encode() not in _memory_blob(saver, "t1", "events")
+            stored = b"".join(read_payloads(_held_graph(saver), _cfg("t1")))
+            assert _GONE.encode() not in stored
             assert [t.status for t in outcome.final.threads] == ["unchanged"]
 
     def when_a_paused_thread_holds_a_moved_value():
@@ -1593,7 +1594,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
             _log_store(saver, tmp_path, allowed).rewrite_store(thread_ids=["t1"])
             tup = saver.get_tuple(_cfg("t1"))
             assert tup is not None
-            stored = tup.checkpoint["channel_values"]["events"][0]
+            [stored] = tup.checkpoint["channel_values"]["events"].value
             assert stored.value == AnyCard(priority=Priority.HIGH)
 
     def when_an_unwritten_channel_holds_the_lost_class():
@@ -1938,11 +1939,12 @@ def _paint_graph(
     return EventGraph([_paint], reducers=[_latest_color], checkpointer=saver)
 
 
-def _replay_latest_color(saver: BaseCheckpointSaver[Any]) -> None:
+def _replay_latest_color(graph: EventGraph) -> None:
+    saver = graph.compiled.checkpointer
     tup = saver.get_tuple(_cfg("t1"))
     assert tup is not None
     checkpoint = tup.checkpoint
-    rebuilt = replay_reducer(_latest_color, checkpoint["channel_values"]["events"])
+    rebuilt = replay_reducer(_latest_color, list(graph.get_state(_cfg("t1")).events))
     old = checkpoint["channel_versions"]["latest_color"]
     new = saver.get_next_version(old, None)
     checkpoint["channel_values"]["latest_color"] = rebuilt
@@ -1978,17 +1980,16 @@ def describe_removing_a_damaged_value_on_purpose():
                     return {**fields, "color": None if held is color.BLUE else held}  # type: ignore[attr-defined]
 
                 clear = Migration.transform_fields(target=Painted, transform=clear_blue)
-                store = _paint_graph(saver, color, [clear]).event_store
-                written = store.rewrite_store(thread_ids=["t1"]).threads[0]
-                _replay_latest_color(saver)
+                graph = _paint_graph(saver, color, [clear])
+                written = graph.event_store.rewrite_store(thread_ids=["t1"]).threads[0]
+                _replay_latest_color(graph)
 
                 next_color = _install_color(monkeypatch, blue=False)
-                next_store = _paint_graph(saver, next_color, []).event_store
-                planned = next_store.plan_rewrite(thread_ids=["t1"]).threads[0]
-                tup = saver.get_tuple(_cfg("t1"))
+                next_graph = _paint_graph(saver, next_color, [])
+                planned = next_graph.event_store.plan_rewrite(thread_ids=["t1"])
+                planned = planned.threads[0]
+                values = next_graph.compiled.get_state(_cfg("t1")).values
 
-            assert tup is not None
-            values = tup.checkpoint["channel_values"]
             painted = next(e for e in values["events"] if isinstance(e, Painted))
             assert written.status == "rewrite"
             assert (planned.status, planned.lost_values) == ("unchanged", ())

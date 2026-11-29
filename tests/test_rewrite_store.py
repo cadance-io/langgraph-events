@@ -10,6 +10,7 @@ a helper never imports, so a serde swap on the saver simulates "the
 class was renamed" or "the class was deleted" against real bytes.
 """
 
+import asyncio
 import copy
 import threading
 import typing
@@ -17,7 +18,7 @@ from typing import Any
 
 import pytest
 from _dict_saver import DictSaver
-from conftest import Ended, Started
+from conftest import Ended, Started, read_identities
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -45,7 +46,6 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.serde import NamespaceAwareSerde, backfill, migrate_from
-from langgraph_events.serde._jsonplus import _scan_identities
 from langgraph_events.serde.migrations import Migration, TransformFields
 
 if typing.TYPE_CHECKING:
@@ -190,7 +190,9 @@ class _StrayEntrySaver(MemorySaver):
         if not self.armed:
             return super().put(config, checkpoint, metadata, new_versions)
         values = dict(checkpoint["channel_values"])
-        values["events"] = [*values["events"], {"stray": 1}]
+        values["events"] = type(values["events"])(
+            [*values["events"].value, {"stray": 1}]
+        )
         stray = {**checkpoint, "channel_values": values}
         return super().put(config, stray, metadata, new_versions)
 
@@ -263,33 +265,6 @@ def _cfg(tid: str) -> dict[str, typing.Any]:
 
 def _identity(cls: type) -> str:
     return f"{cls.__module__}:{cls.__qualname__}"
-
-
-def _stored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, str]]:
-    """Every event identity in the latest checkpoint blobs of the thread,
-    read from the bytes, not through the serde."""
-    tup = saver.get_tuple(_cfg(tid))
-    assert tup is not None
-    found: set[tuple[str, str]] = set()
-    for channel, version in tup.checkpoint["channel_versions"].items():
-        blob = saver.blobs.get((tid, "", channel, version))
-        if blob is None or blob[0] != "msgpack":
-            continue
-        found.update(_scan_identities(blob[1]))
-    return found
-
-
-async def _astored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, str]]:
-    """Async sibling of ``_stored_identities``, via ``aget_tuple``."""
-    tup = await saver.aget_tuple(_cfg(tid))
-    assert tup is not None
-    found: set[tuple[str, str]] = set()
-    for channel, version in tup.checkpoint["channel_versions"].items():
-        blob = saver.blobs.get((tid, "", channel, version))
-        if blob is None or blob[0] != "msgpack":
-            continue
-        found.update(_scan_identities(blob[1]))
-    return found
 
 
 def _renamed_history_pair(saver: MemorySaver, tid: str):
@@ -542,14 +517,6 @@ def _checkpoint_id(saver: BaseCheckpointSaver, cfg: dict[str, typing.Any]) -> st
     return tup.config["configurable"]["checkpoint_id"]
 
 
-def _dict_identities(saver: DictSaver, cfg: dict[str, typing.Any]) -> set:
-    """Every event identity in the stored bytes of the latest checkpoint."""
-    thread = cfg["configurable"]["thread_id"]
-    rows = saver.rows[(thread, "")]
-    checkpoint, _metadata, _parent = rows[max(rows)]
-    return set(_scan_identities(checkpoint[1]))
-
-
 async def _arenamed_history_pair(saver: MemorySaver, tid: str):
     """Async sibling of ``_renamed_history_pair``, built through
     ``ainvoke``/``aresume`` so an async-only saver accepts it."""
@@ -653,7 +620,9 @@ def describe_rewrite_store():
         def it_stores_the_live_identity_and_reports_the_rewrite():
             saver = MemorySaver()
             graph, _config, old, new = _renamed_history_pair(saver, "t1")
-            assert (old.__module__, old.__qualname__) in _stored_identities(saver, "t1")
+            assert (old.__module__, old.__qualname__) in read_identities(
+                graph, _cfg("t1")
+            )
 
             report = graph.event_store.rewrite_store(thread_ids=["t1"])
 
@@ -661,7 +630,7 @@ def describe_rewrite_store():
             [thread] = report.threads
             assert thread.status == "rewrite"
             assert thread.migrated == ((_identity(old), _identity(new)),)
-            stored = _stored_identities(saver, "t1")
+            stored = read_identities(graph, _cfg("t1"))
             assert (old.__module__, old.__qualname__) not in stored
             assert (new.__module__, new.__qualname__) in stored
 
@@ -679,7 +648,7 @@ def describe_rewrite_store():
             # The stored event. The Resumed.interrupted back-reference is
             # cleared, not counted: the count matches the log entries.
             assert thread.dropped == {_identity(retiring): 1}
-            values = saver.get_tuple(cfg).checkpoint["channel_values"]
+            values = graph.compiled.get_state(cfg).values
             assert not any(isinstance(e, retiring) for e in values["events"])
             assert not any(isinstance(e, retiring) for e in values["_pending"])
             assert values["_cursor"] == len(values["events"])
@@ -901,8 +870,8 @@ def describe_rewrite_store():
             [thread] = graph.event_store.rewrite_store(thread_ids=["seeded"]).threads
 
             assert thread.status == "rewrite"
-            assert (_NewGate.__module__, _NewGate.__qualname__) in _stored_identities(
-                saver, "seeded"
+            assert (_NewGate.__module__, _NewGate.__qualname__) in read_identities(
+                graph, _cfg("seeded")
             )
 
         def it_keeps_the_checkpoint_id_and_reports_unchanged_on_a_second_run():
@@ -963,7 +932,7 @@ def describe_rewrite_store():
             report = graph.event_store.rewrite_store(thread_ids=["t1"])
 
             assert [t.status for t in report.threads] == ["rewrite"]
-            stored = _dict_identities(saver, cfg)
+            stored = read_identities(graph, cfg)
             assert (old.__module__, old.__qualname__) not in stored
             assert (new.__module__, new.__qualname__) in stored
 
@@ -1001,8 +970,7 @@ def describe_rewrite_store_refusals():
             thread = _only(graph.event_store.plan_rewrite(thread_ids=["t1"]))
 
             assert thread.reason.startswith(
-                "channel 'events' holds 1 entry that revives as NoneType, not as "
-                "an event."
+                "channel 'events' holds 1 entry that revives as dict, not as an event."
             )
             assert "delete_thread()" in thread.reason
 
@@ -1036,12 +1004,10 @@ def describe_rewrite_store_refusals():
                 assert thread.reason.startswith(
                     f"thread has a completed task write on task "
                     f"{_task_writing(saver, _cfg('t1'), 'events')!r} in channel "
-                    f"'events' that holds 1 entry that revives as NoneType, not "
-                    f"as an event. "
+                    f"'events' that holds 1 entry that revives as dict, not as "
+                    f"an event. "
                 )
-                assert thread.reason.endswith(
-                    "delete_thread() if nobody needs it, then rerun"
-                )
+                assert "delete_thread() if nobody needs it, then rerun" in thread.reason
 
             async def it_refuses_the_thread_through_the_async_saver():
                 graph = _paused_beside_the_entry(MemorySaver())
@@ -1464,7 +1430,7 @@ def describe_rewrite_store_refusals():
             graph = EventGraph([wait, _go_ends], reducers=[gates], checkpointer=saver)
             graph.invoke(Started(data="x"), config=cfg)
             graph.resume(_Go(), config=cfg)
-            values = saver.get_tuple(cfg).checkpoint["channel_values"]
+            values = graph.compiled.get_state(cfg).values
             assert any(isinstance(e, _Retiring) for e in values["gates"])
 
             thread = _only(
@@ -1609,7 +1575,7 @@ def describe_rewrite_store_refusals():
             assert thread.reason.startswith(
                 f"the saver did not overwrite checkpoint {checkpoint_id}; "
             )
-            assert (old.__module__, old.__qualname__) in _dict_identities(saver, cfg)
+            assert (old.__module__, old.__qualname__) in read_identities(graph, cfg)
 
         async def it_refuses_the_thread_through_the_async_saver():
             saver = DictSaver(put_overwrites=False)
@@ -1766,7 +1732,7 @@ def describe_async_twins():
             assert report.applied is True
             [thread] = report.threads
             assert thread.status == "rewrite"
-            stored = await _astored_identities(saver, "t1")
+            stored = await asyncio.to_thread(read_identities, graph, _cfg("t1"))
             assert (old.__module__, old.__qualname__) not in stored
             assert (new.__module__, new.__qualname__) in stored
             [again] = (await graph.event_store.aplan_rewrite(thread_ids=["t1"])).threads

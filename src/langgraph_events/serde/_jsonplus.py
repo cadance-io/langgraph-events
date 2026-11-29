@@ -38,16 +38,19 @@ from langgraph.checkpoint.serde.jsonplus import (
 
 try:
     from langgraph.checkpoint.serde.jsonplus import (
+        EXT_DELTA_SNAPSHOT,
         _msgpack_default,
         _option,
     )
+    from langgraph.checkpoint.serde.types import _DeltaSnapshot
 except ImportError as exc:  # pragma: no cover - smoke fence on LangGraph drift
     raise ImportError(
         "langgraph_events.serde.NamespaceAwareSerde depends on private "
         "helpers from langgraph.checkpoint.serde.jsonplus "
-        "(_msgpack_default, _option). They appear to have moved or been "
-        "renamed. Pin a compatible LangGraph version, or open an issue "
-        "against langgraph-events."
+        "(_msgpack_default, _option, EXT_DELTA_SNAPSHOT) and on "
+        "langgraph.checkpoint.serde.types._DeltaSnapshot. They appear to "
+        "have moved or been renamed. Pin a compatible LangGraph version, or "
+        "open an issue against langgraph-events."
     ) from exc
 
 # Smoke fence on the per-instance ``_unpack_ext_hook`` attribute: ``loads_typed``
@@ -339,6 +342,13 @@ def _make_default(
                 EXT_INTERRUPT,
                 ormsgpack.packb(fields, default=_default, option=_option),
             )
+        if isinstance(obj, _DeltaSnapshot):
+            # LangGraph packs the value with its own encoder, which stores a
+            # namespaced event under ``__name__`` only. Pack it with ours.
+            return ormsgpack.Ext(
+                EXT_DELTA_SNAPSHOT,
+                ormsgpack.packb(obj.value, default=_default, option=_option),
+            )
         if isinstance(obj, _Contributions):
             return ormsgpack.Ext(
                 EXT_FOLD_CONTRIBUTIONS,
@@ -442,12 +452,14 @@ def _make_ext_hook(
                     f"new fields."
                 )
                 raise
-        if code == EXT_FOLD_CONTRIBUTIONS:
-            return _Contributions(
-                ormsgpack.unpackb(
-                    data, ext_hook=_ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
-                )
+        if code in (EXT_FOLD_CONTRIBUTIONS, EXT_DELTA_SNAPSHOT):
+            # Each wrapper holds one value. The inner unpack uses this hook,
+            # so an event inside the value revives as its class.
+            inner = ormsgpack.unpackb(
+                data, ext_hook=_ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
             )
+            wrap = _DeltaSnapshot if code == EXT_DELTA_SNAPSHOT else _Contributions
+            return wrap(inner)
         if code == EXT_CONSTRUCTOR_KW_ARGS and _legacy_contributions(data):
             # 0.51.0 or older let LangGraph store the wrapper. Unpack it
             # through this hook, so LangGraph's allowlist cannot demote it to

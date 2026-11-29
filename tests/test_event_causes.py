@@ -327,9 +327,9 @@ def describe_invoke():
 
     def when_a_thread_saved_before_causes_existed_is_pre_seeded():
         def it_keeps_the_old_events_not_recorded():
-            graph, config, saver = _checkpointed([step], "legacy-preseed")
+            graph, config, _saver = _checkpointed([step], "legacy-preseed")
             graph.invoke(Started(data="old"), config=config)
-            strip_channels(saver, config, "causes")
+            strip_channels(graph, config, "causes")
             graph.pre_seed(config, {"events": [Noted()]})
 
             log = graph.invoke(Started(data="new"), config=config)
@@ -346,7 +346,7 @@ def describe_invoke():
             graph = EventGraph([again], checkpointer=saver, max_rounds=2)
             config = _config("legacy-halt")
             graph.invoke(Tick(n=0), config=config)
-            strip_channels(saver, config, "causes")
+            strip_channels(graph, config, "causes")
 
             log = graph.invoke(Noted(), config=config)
 
@@ -418,9 +418,9 @@ def describe_invoke():
 
     def when_the_thread_was_saved_before_causes_existed():
         def it_records_causes_for_the_new_run_only():
-            graph, config, saver = _checkpointed([step, finish], "legacy")
+            graph, config, _saver = _checkpointed([step, finish], "legacy")
             graph.invoke(Started(data="old"), config=config)
-            strip_channels(saver, config, "causes")
+            strip_channels(graph, config, "causes")
 
             log = graph.invoke(Started(data="new"), config=config)
             stored = graph.get_state(config).events
@@ -487,8 +487,8 @@ def describe_resume():
 
     def when_the_thread_paused_before_causes_existed():
         def it_resumes_and_points_the_answer_at_the_interrupt():
-            graph, config, saver = _paused("legacy-pause")
-            strip_channels(saver, config, "causes")
+            graph, config, _saver = _paused("legacy-pause")
+            strip_channels(graph, config, "causes")
 
             log = graph.resume(Approved(), config=config)
 
@@ -500,8 +500,8 @@ def describe_resume():
             )
 
         def it_derives_the_real_trigger_of_the_resumed_handler():
-            graph, config, saver = _paused("legacy-trigger")
-            strip_channels(saver, config, "causes")
+            graph, config, _saver = _paused("legacy-trigger")
+            strip_channels(graph, config, "causes")
 
             log = graph.resume(Approved(), config=config)
 
@@ -511,8 +511,8 @@ def describe_resume():
             assert log.cause(log.first(Ask)).source is log.first(Processed)
 
         def it_shows_the_older_events_as_not_recorded_in_reflection():
-            graph, config, saver = _paused("legacy-unknown")
-            strip_channels(saver, config, "causes")
+            graph, config, _saver = _paused("legacy-unknown")
+            strip_channels(graph, config, "causes")
 
             log = graph.resume(Approved(), config=config)
             done = next(i for i, e in enumerate(log) if e is log.first(Processed))

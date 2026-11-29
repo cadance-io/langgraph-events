@@ -2106,11 +2106,12 @@ def replay_reducer[V](reducer: _Replayable[V], events: Iterable[Event]) -> V:
     matching how the reducer would behave on a fresh run.
 
     The library does not iterate the checkpointer for you — saver
-    semantics vary across MemorySaver / Sqlite / Postgres. Typical
+    semantics vary across MemorySaver / Sqlite / Postgres. Read the event
+    log through the graph. The ``events`` channel is an append channel, so
+    ``channel_values`` of a stored checkpoint does not hold it. Typical
     recipe::
 
-        tup = checkpointer.get_tuple(config)
-        events = tup.checkpoint["channel_values"][<your event-log channel>]
+        events = graph.get_state(config).events
         rebuilt = replay_reducer(my_reducer, events)
         # write `rebuilt` back through the checkpointer's put API
     """

@@ -4,6 +4,10 @@ It stands for a saver that a client writes against ``BaseCheckpointSaver``.
 The base class does not promise that ``put`` replaces a stored checkpoint
 of the same id, or that ``put_writes`` replaces an ``__interrupt__`` write.
 The two flags turn each promise off.
+
+The saver has no ``get_delta_channel_history`` of its own. The base class
+walks ``get_tuple()`` for the append channels, so ``get_tuple()`` returns
+the pending writes in the order of ``writes_sort_key``, as LangGraph asks.
 """
 
 from collections.abc import (  # noqa: TC003 - LangGraph reads the saver signatures
@@ -21,6 +25,7 @@ from langgraph.checkpoint.base import (
     CheckpointMetadata,
     CheckpointTuple,
     get_checkpoint_id,
+    writes_sort_key,
 )
 
 
@@ -42,7 +47,7 @@ class DictSaver(BaseCheckpointSaver[int]):
         self.put_overwrites = put_overwrites
         self.writes_overwrite = writes_overwrite
         self.rows: dict[tuple[str, str], dict[str, tuple[Any, Any, str | None]]] = {}
-        self.writes: dict[tuple[str, str, str], dict[tuple[str, int], Any]] = {}
+        self.writes: dict[tuple[str, str, str], dict[tuple[str, str, int], Any]] = {}
 
     def _tuple(self, thread_id: str, ns: str, checkpoint_id: str) -> CheckpointTuple:
         checkpoint, metadata, parent = self.rows[(thread_id, ns)][checkpoint_id]
@@ -54,7 +59,9 @@ class DictSaver(BaseCheckpointSaver[int]):
             _config(thread_id, ns, parent) if parent else None,
             [
                 (task_id, channel, self.serde.loads_typed(value))
-                for task_id, channel, value in writes.values()
+                for _key, (task_id, channel, value) in sorted(
+                    writes.items(), key=lambda item: writes_sort_key(*item[0])
+                )
             ],
         )
 
@@ -106,7 +113,7 @@ class DictSaver(BaseCheckpointSaver[int]):
             (c["thread_id"], c.get("checkpoint_ns", ""), c["checkpoint_id"]), {}
         )
         for idx, (channel, value) in enumerate(writes):
-            key = (task_id, WRITES_IDX_MAP.get(channel, idx))
+            key = (task_path, task_id, WRITES_IDX_MAP.get(channel, idx))
             if key in stored and not (
                 self.writes_overwrite and channel in WRITES_IDX_MAP
             ):

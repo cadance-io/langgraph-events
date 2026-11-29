@@ -1,5 +1,6 @@
 """Reducer — generic LangGraph-native state channel for event-driven graphs."""
 
+import functools
 import inspect
 import operator
 import types
@@ -21,6 +22,7 @@ from typing import (
 # graph construction resolves the return annotation of its ``fn``.
 from langchain_core.messages import BaseMessage
 from langgraph.channels.binop import BinaryOperatorAggregate
+from langgraph.channels.delta import DeltaChannel
 
 from langgraph_events._event_log import EventLog
 from langgraph_events._hints import (
@@ -33,7 +35,7 @@ from langgraph_events._hints import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from langgraph_events._event import Event, MessageEvent, Namespace
     from langgraph_events._inputs import BoundDerived
@@ -432,7 +434,24 @@ class Reducer[E, T](BaseReducer):
     )
 
     def state_annotation(self) -> object:
-        return Annotated[list, self.reducer]
+        return Annotated[list, DeltaChannel(self._fold)]
+
+    @functools.cached_property
+    def _fold(self) -> Callable[[list[Any], Sequence[list[Any]]], list[Any]]:
+        """``reducer`` applied to each write in order, as a ``DeltaChannel``
+        takes it. The channel stores the writes of each step, and a read
+        replays them.
+
+        The result is the same for any batching of the writes, because each
+        write is merged alone. A ``DeltaChannel`` compares two reducers by
+        identity, so each ``Reducer`` keeps one function.
+        """
+        merge = self.reducer
+
+        def fold(state: list[Any], writes: Sequence[list[Any]]) -> list[Any]:
+            return functools.reduce(merge, writes, state)
+
+        return fold
 
     @property
     def empty(self) -> list[Any]:

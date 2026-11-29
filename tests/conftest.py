@@ -1,8 +1,10 @@
 """Shared fixtures and event classes for the test suite."""
 
+import contextlib
 import dataclasses
 import uuid
 from typing import TYPE_CHECKING, Any, TypeVar
+from unittest import mock
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -197,33 +199,97 @@ def linear_chain():
     return EventGraph([step1, step2])
 
 
-def strip_channels(saver: MemorySaver, config: dict[str, Any], *channels: str) -> None:
-    """Rewrite the latest checkpoint of the thread without *channels*.
+def read_payloads(graph: EventGraph, config: dict[str, Any]) -> list[bytes]:
+    """The msgpack bytes that a read of the latest checkpoint of the thread
+    decodes.
 
-    Simulates a checkpoint that a release saved before those channels
-    existed. The checkpoint id stays the same, so a pending interrupt write
-    still belongs to it.
+    The read covers the checkpoint, its pending writes, and the step writes
+    that hold its append channels.
     """
+    from langgraph.channels.delta import DeltaChannel
+
+    saver = graph.compiled.checkpointer
+    payloads: list[tuple[str, bytes]] = []
+    decode = saver.serde.loads_typed
+
+    def spy(data: tuple[str, bytes]) -> Any:
+        payloads.append(data)
+        return decode(data)
+
+    tolerate = getattr(saver.serde, "tolerate_unresolved", contextlib.nullcontext)
+    with mock.patch.object(saver.serde, "loads_typed", spy), tolerate():
+        tup = saver.get_tuple(config)
+        assert tup is not None
+        absent = [
+            name
+            for name, channel in graph.compiled.channels.items()
+            if isinstance(channel, DeltaChannel)
+            and name in tup.checkpoint["channel_versions"]
+            and name not in tup.checkpoint["channel_values"]
+        ]
+        saver.get_delta_channel_history(config=tup.config, channels=absent)
+    return [data for kind, data in payloads if kind == "msgpack"]
+
+
+def read_identities(graph: EventGraph, config: dict[str, Any]) -> set[tuple[str, str]]:
+    """Every event identity in :func:`read_payloads`. The identities come
+    from the bytes, not from the revived values."""
+    from langgraph_events.serde._jsonplus import _scan_identities
+
+    return {
+        identity
+        for data in read_payloads(graph, config)
+        for identity in _scan_identities(data)
+    }
+
+
+def strip_channels(graph: EventGraph, config: dict[str, Any], *channels: str) -> None:
+    """Replace the thread with the one checkpoint that a release before
+    *channels* existed left as the latest.
+
+    That release stored the full value of each channel in the checkpoint, and
+    no step write of *channels*. So the ancestors go, and each remaining
+    channel holds its full value. The checkpoint id stays the same, so a
+    pending write still belongs to it.
+    """
+    from langgraph.pregel._checkpoint import channels_from_checkpoint
+
+    saver = graph.compiled.checkpointer
     tup = saver.get_tuple(config)
     assert tup is not None
-    checkpoint = dict(tup.checkpoint)
-    checkpoint["channel_values"] = {
-        name: value
-        for name, value in tup.checkpoint["channel_values"].items()
-        if name not in channels
-    }
-    checkpoint["channel_versions"] = {
+    hydrated, _managed = channels_from_checkpoint(
+        graph.compiled.channels, tup.checkpoint, saver=saver, config=tup.config
+    )
+    versions = {
         name: version
         for name, version in tup.checkpoint["channel_versions"].items()
         if name not in channels
     }
-    base = tup.parent_config or {
-        "configurable": {
-            "thread_id": config["configurable"]["thread_id"],
-            "checkpoint_ns": "",
-        }
+    checkpoint = dict(tup.checkpoint)
+    checkpoint["channel_versions"] = versions
+    checkpoint["channel_values"] = {
+        name: hydrated[name].get()
+        for name in versions
+        if name in hydrated and hydrated[name].is_available()
     }
-    saver.put(base, checkpoint, tup.metadata, {})
+    metadata = {
+        key: value
+        for key, value in tup.metadata.items()
+        if key != "counters_since_delta_snapshot"
+    }
+    thread_id = config["configurable"]["thread_id"]
+    saver.delete_thread(thread_id)
+    saver.put(
+        {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
+        checkpoint,
+        metadata,
+        versions,
+    )
+    by_task: dict[str, list[tuple[str, Any]]] = {}
+    for task_id, channel, value in tup.pending_writes or ():
+        by_task.setdefault(task_id, []).append((channel, value))
+    for task_id, writes in by_task.items():
+        saver.put_writes(tup.config, writes, task_id)
 
 
 def typed_services(**fields: tuple[Any, object]) -> object:

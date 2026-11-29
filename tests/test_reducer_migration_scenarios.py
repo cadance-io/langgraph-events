@@ -262,17 +262,13 @@ def describe_reducer_migration_scenarios():
                 assert revived.version == 1  # default applied
 
         def when_new_field_has_no_default():
-            def it_silently_revives_as_None():
+            def it_silently_revives_as_a_dict_of_the_stored_fields():
                 # If the new field is REQUIRED (no default), the upstream
-                # LangGraph serde does NOT raise. It emits a warning
-                # ("Deserializing unregistered type … will be blocked in a
-                # future version") and revives the value as ``None`` —
-                # the worst possible outcome for a reducer channel value:
-                # silent data loss with no exception to catch.
+                # LangGraph serde does NOT raise. It revives the value as a
+                # ``dict`` of the stored fields, with no exception to catch.
                 #
-                # A reducer reading the channel sees ``None`` and may
-                # silently rebuild from scratch, mis-classify the thread as
-                # fresh, or crash on attribute access several hops later.
+                # A reducer that reads the channel gets a ``dict``, not the
+                # class, and fails on attribute access several hops later.
                 @dataclasses.dataclass(frozen=True)
                 class StatsRequiredField:
                     count: int
@@ -291,10 +287,7 @@ def describe_reducer_migration_scenarios():
                 try:
                     mod.OldStats = StatsRequiredField
                     revived = serde.loads_typed(("msgpack", payload))
-                    assert revived is None, (
-                        f"Expected None (silent data loss); got "
-                        f"{type(revived).__name__}: {revived!r}"
-                    )
+                    assert revived == {"count": 3, "last_seen": "2026-01-01"}
                 finally:
                     mod.OldStats = original
 

@@ -22,6 +22,10 @@ class GatedSaver(InMemorySaver):
     handler observes the store, or until a timeout. Record whether the store
     held a ``Processed`` event each time a handler observes it.
 
+    The saver reads the ``_pending`` channel. A checkpoint holds the full
+    value of that channel. Most checkpoints hold no value of the ``events``
+    channel.
+
     A run that stores the checkpoint before the next step waits for the
     timeout, then observes ``True``. A run that stores it in the background
     observes ``False``, because the put cannot finish before the observation.
@@ -38,12 +42,12 @@ class GatedSaver(InMemorySaver):
         self._observed.set()
 
     def _held(self, checkpoint) -> bool:  # type: ignore[no-untyped-def]
-        events = checkpoint["channel_values"].get("events", [])
+        events = checkpoint["channel_values"].get("_pending", [])
         return any(type(event).__name__ == "Processed" for event in events)
 
     def _store(self, config, checkpoint, metadata, new_versions):  # type: ignore[no-untyped-def]
         result = super().put(config, checkpoint, metadata, new_versions)
-        events = checkpoint["channel_values"].get("events", [])
+        events = checkpoint["channel_values"].get("_pending", [])
         self._stored.update(type(event).__name__ for event in events)
         return result
 

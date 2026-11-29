@@ -6,8 +6,13 @@ that implement the hub-and-spoke reactive loop on top of LangGraph's StateGraph.
 
 import asyncio
 import logging
-import operator
-from collections.abc import Awaitable, Callable, Coroutine, Mapping  # noqa: TC003
+from collections.abc import (  # noqa: TC003
+    Awaitable,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 if TYPE_CHECKING:
@@ -22,6 +27,7 @@ if TYPE_CHECKING:
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
 )
+from langgraph.channels.delta import DeltaChannel
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
@@ -72,12 +78,24 @@ _logger = logging.getLogger(__name__)
 # Internal state — users never see this
 # ---------------------------------------------------------------------------
 
+
+def _concat(state: Sequence[Any], writes: Sequence[Sequence[Any]]) -> list[Any]:
+    """*state*, then each entry of each write, in order.
+
+    A ``DeltaChannel`` compares two reducers by identity, so this function
+    stays at module level.
+    """
+    return [*state, *(entry for write in writes for entry in write)]
+
+
 # Base fields present on every graph (no reducers needed)
 _BASE_FIELDS: dict[str, Any] = {
-    "events": Annotated[list[Event], operator.add],
+    # A ``DeltaChannel`` stores the writes of each step, not the full list
+    # again at each version. A read replays the writes on the last snapshot.
+    "events": Annotated[list[Event], DeltaChannel(_concat)],
     # causes[i] describes events[i]. Every writer to events writes the same
     # number of entries to causes, in the same order. See _causes.py.
-    "causes": Annotated[list[CauseEntry], operator.add],
+    "causes": Annotated[list[CauseEntry], DeltaChannel(_concat)],
     "_cursor": int,
     "_pending": list[Event],
     "_round": int,

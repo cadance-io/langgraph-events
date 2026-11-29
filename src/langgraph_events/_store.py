@@ -5,6 +5,7 @@ import functools
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END
 from langgraph.types import StateUpdate
@@ -17,10 +18,15 @@ from langgraph_events._event import (
 )
 from langgraph_events._event_log import EventLog
 from langgraph_events._rewrite import (
+    AppendRead,
     RewritePlan,
     RewriteReport,
     ThreadRewrite,
+    appends_to_replay,
+    bump_version,
     plan_thread,
+    read_appends,
+    snapshot_appends,
     validate_drop,
 )
 
@@ -58,6 +64,7 @@ def _plan_read(
     plan: _PlanThread,
     cfg: RunnableConfig,
     tup: CheckpointTuple | None,
+    appends: dict[str, AppendRead],
     unresolved: list[UnrevivedIdentity],
     decoded: list[DecodedValue],
 ) -> ThreadRewrite | RewritePlan:
@@ -65,7 +72,13 @@ def _plan_read(
     thread_id = cfg["configurable"]["thread_id"]
     if tup is None:
         return _no_checkpoint(thread_id)
-    return plan(thread_id=thread_id, tup=tup, unresolved=unresolved, decoded=decoded)
+    return plan(
+        thread_id=thread_id,
+        tup=tup,
+        appends=appends,
+        unresolved=unresolved,
+        decoded=decoded,
+    )
 
 
 def _planned_outcome(planned: ThreadRewrite | RewritePlan) -> ThreadRewrite:
@@ -411,6 +424,69 @@ class EventStore:
             ) from exc
         return tup, list(unresolved)
 
+    @functools.cached_property
+    def _append_channels(self) -> dict[str, DeltaChannel[Any]]:
+        """Each append channel of the topology: ``events``, ``causes`` and
+        each ``Reducer`` channel."""
+        return {
+            name: channel
+            for name, channel in self._compiled.channels.items()
+            if isinstance(channel, DeltaChannel)
+        }
+
+    def _read_thread(
+        self, config: RunnableConfig, method: str
+    ) -> tuple[CheckpointTuple | None, dict[str, AppendRead], list[UnrevivedIdentity]]:
+        """*config*'s latest checkpoint tuple, and the full value of each
+        append channel at that checkpoint, with every identity that the read
+        degraded.
+
+        A checkpoint holds no value for an append channel. The step writes of
+        its ancestors hold it, so :meth:`_read_checkpoint_tuple` alone does
+        not read the event log. Both reads run inside one
+        :meth:`_tolerant_read`. A failure is raised as in
+        :meth:`_read_checkpoint_tuple`.
+        """
+        thread_id = config.get("configurable", {}).get("thread_id")
+        specs = self._append_channels
+        appends: dict[str, AppendRead] = {}
+        try:
+            with self._tolerant_read() as unresolved:
+                tup = self._checkpointer.get_tuple(config)
+                if tup is not None:
+                    names = appends_to_replay(specs, tup.checkpoint)
+                    histories = self._checkpointer.get_delta_channel_history(
+                        config=tup.config, channels=names
+                    )
+                    appends = read_appends(specs, tup.checkpoint, histories)
+        except Exception as exc:
+            raise RuntimeError(
+                f"{method}() could not read thread {thread_id!r}'s checkpoint: {exc}"
+            ) from exc
+        return tup, appends, list(unresolved)
+
+    async def _aread_thread(
+        self, config: RunnableConfig, method: str
+    ) -> tuple[CheckpointTuple | None, dict[str, AppendRead], list[UnrevivedIdentity]]:
+        """Async sibling of :meth:`_read_thread`."""
+        thread_id = config.get("configurable", {}).get("thread_id")
+        specs = self._append_channels
+        appends: dict[str, AppendRead] = {}
+        try:
+            with self._tolerant_read() as unresolved:
+                tup = await self._checkpointer.aget_tuple(config)
+                if tup is not None:
+                    names = appends_to_replay(specs, tup.checkpoint)
+                    histories = await self._checkpointer.aget_delta_channel_history(
+                        config=tup.config, channels=names
+                    )
+                    appends = read_appends(specs, tup.checkpoint, histories)
+        except Exception as exc:
+            raise RuntimeError(
+                f"{method}() could not read thread {thread_id!r}'s checkpoint: {exc}"
+            ) from exc
+        return tup, appends, list(unresolved)
+
     def _read_pending_interrupts(
         self, config: RunnableConfig, method: str
     ) -> _PendingInterrupts:
@@ -729,7 +805,8 @@ class EventStore:
 
         Reads each thread's latest checkpoint through the serde's
         tolerant path and collects every identity that path degraded.
-        So it reports an identity in the settled ``events`` history, in
+        The read covers the step writes that hold the append channels of
+        that checkpoint. So it reports an identity in the settled ``events`` history, in
         a pending interrupt, in a completed sibling write, or nested in
         a field of a live event. A thread that already *answered* an
         interrupt on a deleted class is reported. :meth:`threads_paused_on`
@@ -759,7 +836,7 @@ class EventStore:
         found: dict[str, list[str]] = {}
         for tid in ids:
             cfg = self._thread_config(tid)
-            _tup, unresolved = self._read_checkpoint_tuple(cfg, "unrevivable_threads")
+            _tup, _appends, unresolved = self._read_thread(cfg, "unrevivable_threads")
             if unresolved:
                 found[tid] = self._unrevived_qualnames(unresolved)
         return found
@@ -773,12 +850,69 @@ class EventStore:
         found: dict[str, list[str]] = {}
         for tid in ids:
             cfg = self._thread_config(tid)
-            _tup, unresolved = await self._aread_checkpoint_tuple(
+            _tup, _appends, unresolved = await self._aread_thread(
                 cfg, "aunrevivable_threads"
             )
             if unresolved:
                 found[tid] = self._unrevived_qualnames(unresolved)
         return found
+
+    def snapshot_checkpoint(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """The latest checkpoint of the thread at *config*, with a snapshot
+        of each append channel. Writes nothing.
+
+        ``events``, ``causes`` and each ``Reducer`` channel are append
+        channels. A stored checkpoint holds no value for them. The step
+        writes of its ancestors hold it, so a copy of the latest checkpoint
+        row alone loses the event log. The returned checkpoint holds the full
+        value of each append channel under a new version. So a store that
+        holds only this checkpoint and its pending writes reads the full
+        thread, and a paused thread resumes there.
+
+        To store it, call ``put()`` with the ``channel_versions`` of the
+        checkpoint as ``new_versions``. Then call ``put_writes()`` for the
+        ``pending_writes`` of each task.
+
+        Returns ``None`` when the thread has no checkpoint. Raises
+        ``ValueError`` when the thread holds an identity that the serde of
+        the checkpointer cannot revive. Raises ``RuntimeError`` naming the
+        thread if the checkpoint cannot be read.
+        """
+        read = self._read_thread(config, "snapshot_checkpoint")
+        return self._snapshot("snapshot_checkpoint", config, *read)
+
+    async def asnapshot_checkpoint(
+        self, config: RunnableConfig
+    ) -> CheckpointTuple | None:
+        """Async version of :meth:`snapshot_checkpoint`."""
+        read = await self._aread_thread(config, "asnapshot_checkpoint")
+        return self._snapshot("asnapshot_checkpoint", config, *read)
+
+    def _snapshot(
+        self,
+        method: str,
+        config: RunnableConfig,
+        tup: CheckpointTuple | None,
+        appends: dict[str, AppendRead],
+        unresolved: list[UnrevivedIdentity],
+    ) -> CheckpointTuple | None:
+        """The tuple *tup* with a snapshot of each channel of *appends*."""
+        if unresolved:
+            thread_id = config.get("configurable", {}).get("thread_id")
+            names = ", ".join(self._unrevived_qualnames(unresolved))
+            raise ValueError(
+                f"{method}() cannot read thread {thread_id!r}: it names {names}, "
+                f"which the checkpointer's serde cannot revive. Map each "
+                f"identity onto a live class with @migrate_from, then rerun."
+            )
+        if tup is None:
+            return None
+        values = dict(tup.checkpoint["channel_values"])
+        values.update((name, read.value) for name, read in appends.items())
+        checkpoint = snapshot_appends(tup.checkpoint, values, appends)
+        for name in appends:
+            bump_version(checkpoint, name, self._checkpointer.get_next_version)
+        return tup._replace(checkpoint=checkpoint)
 
     def plan_rewrite(
         self,
@@ -849,8 +983,17 @@ class EventStore:
         ``PostgresSaver``, ``backup_live_set()`` and the ``backup`` command
         take it. Review ``plan_rewrite()`` before this call.
 
-        Historic checkpoints keep the old bytes. A ``drop`` removes the
-        stored event only. Reducer state is not recomputed. Each
+        ``events``, ``causes`` and each ``Reducer`` channel are append
+        channels. The latest checkpoint holds no value for them: the step
+        writes of its ancestors hold it. The rewrite reads these writes
+        and stores a snapshot of the full value of each append channel in
+        the latest checkpoint. So a later read of the thread does not
+        decode the old step writes, and a retired migration is not needed
+        for them.
+
+        Historic checkpoints and their step writes keep the old bytes. A
+        ``drop`` removes the stored event only. Reducer state is not
+        recomputed. Each
         rewritten thread is read and planned twice: once before the
         write, and once after it to prove that the thread did not move
         and that the saver stored the rewrite.
@@ -886,8 +1029,8 @@ class EventStore:
         """The latest checkpoint at *cfg*, and the plan of it."""
         decoded: list[DecodedValue] = []
         with serde._record_reads(decoded):
-            tup, unresolved = self._read_checkpoint_tuple(cfg, method)
-        return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
+            tup, appends, unresolved = self._read_thread(cfg, method)
+        return tup, _plan_read(plan, cfg, tup, appends, unresolved, decoded)
 
     @staticmethod
     def _rewrite_base_config(
@@ -1024,5 +1167,5 @@ class EventStore:
         """Async sibling of :meth:`_read_and_plan`."""
         decoded: list[DecodedValue] = []
         with serde._record_reads(decoded):
-            tup, unresolved = await self._aread_checkpoint_tuple(cfg, method)
-        return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
+            tup, appends, unresolved = await self._aread_thread(cfg, method)
+        return tup, _plan_read(plan, cfg, tup, appends, unresolved, decoded)

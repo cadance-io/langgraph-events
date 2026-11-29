@@ -11,7 +11,9 @@ when the saver holds a pool.
 The live set is the latest checkpoint of each thread in each checkpoint
 namespace, and the pending writes of that checkpoint. The rewrite
 overwrites only these rows. It stores each changed channel under a new
-blob version and keeps the old version, so the blobs need no copy.
+blob version and keeps the old version, so the blobs need no copy. It
+leaves the step writes of the ancestors, which hold the append channels,
+so they need no copy.
 
 A backup through ``get_tuple()`` cannot work: the serde migrates each
 record on read. So the backup, the restore and the drop read and write
@@ -107,6 +109,13 @@ SELECT (SELECT count(*) FROM {checkpoints}) AS kept_checkpoints,
 # holds the ``true`` marker of a delta snapshot. A primitive value stays
 # inline, and a consumed channel has no value. So the check covers each
 # version that the restore changes and that needs a blob.
+#
+# An append channel with no snapshot at the checkpoint is also absent, and
+# it has no blob: the step writes of the ancestors hold its value. LangGraph
+# counts the steps of such a channel since its last snapshot in the
+# ``counters_since_delta_snapshot`` metadata of the checkpoint. So an absent
+# channel with a counter needs no blob. A checkpoint that a release before
+# the append channels stored has no counter, so its blob stays checked.
 _MISSING_BLOBS_SQL = """
 SELECT count(*) AS missing FROM (
     SELECT DISTINCT b.thread_id, b.checkpoint_ns, v.channel, v.version
@@ -117,8 +126,13 @@ SELECT count(*) AS missing FROM (
     CROSS JOIN LATERAL jsonb_each_text(b.checkpoint -> 'channel_versions')
       AS v(channel, version)
     WHERE v.version IS DISTINCT FROM t.checkpoint -> 'channel_versions' ->> v.channel
-      AND coalesce(b.checkpoint -> 'channel_values' -> v.channel, 'true'::jsonb)
-        = 'true'::jsonb
+      AND (
+        b.checkpoint -> 'channel_values' -> v.channel = 'true'::jsonb
+        OR (
+          b.checkpoint -> 'channel_values' -> v.channel IS NULL
+          AND b.metadata -> 'counters_since_delta_snapshot' -> v.channel IS NULL
+        )
+      )
 ) AS needed
 WHERE NOT EXISTS (
     SELECT 1 FROM checkpoint_blobs AS bl

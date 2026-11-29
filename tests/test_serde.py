@@ -4251,14 +4251,14 @@ def describe_pending_reducer_write():
 
     def when_the_event_is_nested():
 
-        def it_revives_the_event_as_None():
+        def it_revives_the_event_as_a_dict_of_its_fields():
             stored = JsonPlusSerializer().dumps_typed(
                 _Contributions([Tally.Bumped(by=3)])
             )
 
             revived = NamespaceAwareSerde().loads_typed(stored)
 
-            assert revived == _Contributions([None])
+            assert revived == _Contributions([{"by": 3}])
 
     def when_a_stored_nested_event_was_renamed():
 
@@ -4294,3 +4294,37 @@ def describe_pending_reducer_write():
             )
 
             assert JsonPlusSerializer().loads_typed(stored) is None
+
+
+def describe_delta_snapshot():
+    # LangGraph stores the full value of a ``DeltaChannel`` in this wrapper.
+
+    def when_the_snapshot_holds_a_nested_event():
+
+        def it_revives_the_event_as_its_class():
+            from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+            serde = NamespaceAwareSerde()
+            stored = serde.dumps_typed(_DeltaSnapshot([Tally.Bumped(by=3)]))
+
+            assert serde.loads_typed(stored) == _DeltaSnapshot([Tally.Bumped(by=3)])
+
+    def when_the_snapshot_holds_a_renamed_event():
+
+        def it_revives_the_event_as_its_current_class():
+            from langgraph.checkpoint.serde.types import _DeltaSnapshot
+
+            class _OldNote(IntegrationEvent):
+                text: str = ""
+
+            stored = NamespaceAwareSerde(events=(_OldNote,)).dumps_typed(
+                _DeltaSnapshot([_OldNote(text="n")])
+            )
+
+            @migrate_from(_OldNote.__qualname__, in_module=_OldNote.__module__)
+            class _Note(IntegrationEvent):
+                text: str = ""
+
+            revived = NamespaceAwareSerde(events=(_Note,)).loads_typed(stored)
+
+            assert revived == _DeltaSnapshot([_Note(text="n")])

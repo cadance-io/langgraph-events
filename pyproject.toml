@@ -19,15 +19,17 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "langgraph>=0.2.0",
+    # The append channels are ``DeltaChannel``. 1.2.14 stores the writes of
+    # ``update_state`` on the new checkpoint and keeps the snapshot counters.
+    "langgraph>=1.2.14",
     # NamespaceAwareSerde extends JsonPlusSerializer and relies on its
     # per-instance ``_unpack_ext_hook`` attribute (and on ``_msgpack_default``
-    # / ``_option`` symbols). Floor pinned to 4.0.3: bundles the
-    # CVE-2026-27794 fix (GHSA-mhr3-j7m5-c7c9), is the version where the
-    # strict module-level ``_msgpack_ext_hook`` alias triggers #68, and is
-    # the first release exposing ``allowed_msgpack_modules`` on the
-    # constructor (which the regression tests rely on).
-    "langgraph-checkpoint>=4.0.3",
+    # / ``_option`` symbols). 4.1.0 is the first release with
+    # ``get_delta_channel_history`` and ``_DeltaSnapshot``. Floor pinned to
+    # 4.3.0: the first release that replays the writes of one step in the
+    # order of the run (``writes_sort_key``). An older release replays the
+    # writes of parallel handlers in another order.
+    "langgraph-checkpoint>=4.3.0",
 ]
 
 [project.urls]
@@ -40,9 +42,11 @@ Changelog = "https://github.com/cadance-io/langgraph-events/blob/main/CHANGELOG.
 agui = ["ag-ui-protocol>=1.0.0", "langchain-core>=1.0.0"]
 # The migration commands call a private method of each saver, so each extra
 # pins the range of the saver that the tests cover. The backup commands
-# import psycopg directly.
-postgres = ["langgraph-checkpoint-postgres>=3.1.2,<4", "psycopg>=3.2.0,<4"]
-sqlite = ["langgraph-checkpoint-sqlite>=3.1.1,<4"]
+# import psycopg directly. Each floor replays the writes of one step in the
+# order of the run. An older sqlite saver replays the writes of parallel
+# handlers in another order.
+postgres = ["langgraph-checkpoint-postgres>=3.2.0,<4", "psycopg>=3.2.0,<4"]
+sqlite = ["langgraph-checkpoint-sqlite>=3.1.2,<4"]
 
 [dependency-groups]
 dev = [
@@ -55,10 +59,10 @@ dev = [
     "pytest-cov>=4.0",
     "langchain-openai>=1.1.10",
     "ag-ui-protocol>=1.0.0",
-    "langgraph-checkpoint-postgres>=3.1.2",
+    "langgraph-checkpoint-postgres>=3.2.0",
     "psycopg[binary]>=3.3.6",
     "testcontainers[postgres]>=4.15.0",
-    "langgraph-checkpoint-sqlite>=3.1.1",
+    "langgraph-checkpoint-sqlite>=3.1.2",
 ]
 examples = [
     "langchain-openai>=0.2.0",
