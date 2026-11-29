@@ -10,12 +10,12 @@ The table gives the effect of each change on a thread that already has a checkpo
 |---|---|---|
 | Add a handler | It takes part at the next run. | None |
 | Add an event class | It is emitted and matched normally. | None |
-| Remove an event class | Its stored instances stay in the log, and no handler matches them. Under `NamespaceAwareSerde` a read of the thread raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Map the identity onto a tombstone. See [Recovering a delete-first deployment](retiring-interrupted.md#recovering-a-delete-first-deployment) |
+| Remove an event class | Its stored instances stay in the log, and no handler matches them. Under `NamespaceAwareSerde` a read of the thread raises `Cannot revive`. Under LangGraph's default serde the instance revives as a `dict` of its stored fields, with no error. | Map the identity onto a tombstone. See [Recovering a delete-first deployment](retiring-interrupted.md#recovering-a-delete-first-deployment) |
 | Remove an `Interrupted` subclass | A paused thread holds a pending `__interrupt__` write that names the class. The write cannot revive. | `abandon()` each paused thread first. See [Retiring an Interrupted subclass](retiring-interrupted.md) |
-| Move, rename or delete a value class | A stored value names a class that no longer imports. LangGraph returns raw data or `None`, with no error. | Declare `@migrate_value_from`. To delete the class, see [Removing a damaged value on purpose](#removing-a-damaged-value-on-purpose) |
+| Move, rename or delete a value class | A stored value names a class that no longer imports. LangGraph returns raw data, with no error. | Declare `@migrate_value_from`. To delete the class, see [Removing a damaged value on purpose](#removing-a-damaged-value-on-purpose) |
 | Remove a handler | An event that only the removed handler subscribed to is not delivered, and the run halts early. A thread paused inside the handler cannot resume. `resume()` raises `UnresumableError` by default. | Declare `@on(previously=...)`, or `abandon()` the paused thread |
 | Rename or move a handler | A thread paused inside the handler cannot resume. | Declare `@on(previously="old_name")`. See [Handler renames](#handler-renames) |
-| Rename or move an event class | Under `NamespaceAwareSerde` a read raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Declare `@migrate_from`. The [migration gate](migration-gate.md#the-migration-gate) reports an undeclared rename in CI |
+| Rename or move an event class | Under `NamespaceAwareSerde` a read raises `Cannot revive`. Under LangGraph's default serde the instance revives as a `dict` of its stored fields, with no error. | Declare `@migrate_from`. The [migration gate](migration-gate.md#the-migration-gate) reports an undeclared rename in CI |
 | Add a reducer | Its channel holds no history. Only the events after the next run contribute. | Rebuild the channel with [`replay_reducer`](#recovering-with-replay_reducer) |
 | Remove a reducer | Its channel value is dropped from the checkpoint, with no error. | None |
 
@@ -332,7 +332,7 @@ A reducer projection lives in a checkpoint channel value. Events already migrate
 | `ScalarReducer` holding one event, class renamed | Migrates | None |
 | `dict[str, list[Event]]` grouping reducer, event renamed | Migrates | None |
 | Plain dataclass channel, new field with a default | Revives with the dataclass default | None |
-| Plain dataclass channel, new required field | **Revives as `None`, with no error** | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
+| Plain dataclass channel, new required field | **Revives as a `dict` of the stored fields, with no error** | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
 | Pydantic model channel, new required field | **Revives malformed.** It passes `isinstance`, then raises `AttributeError` on access | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
 | Reducer output shape changed | Revives as the old shape, and a consumer fails downstream | [`replay_reducer`](#recovering-with-replay_reducer) |
 | Projection function semantics changed | Stale data, with no exception | [`replay_reducer`](#recovering-with-replay_reducer), the only fix |
@@ -340,16 +340,17 @@ A reducer projection lives in a checkpoint channel value. Events already migrate
 ### Recovering with `replay_reducer`
 
 ```python
-...  # checkpointer, config and my_reducer come from your app
+...  # graph, config and my_reducer come from your app
 from langgraph_events.serde import replay_reducer
 
 # In a startup migration script, run once during the deploy. The library
 # does not iterate the checkpointer for you.
-tup = checkpointer.get_tuple(config)
-events = tup.checkpoint["channel_values"]["events"]  # already migrated on read
+events = graph.get_state(config).events  # already migrated on read
 rebuilt = replay_reducer(my_reducer, events)
 # Write `rebuilt` back through the put API of the checkpointer.
 ```
+
+Read the event log through the graph. `events` is an [append channel](reducers.md#append-channels), so `channel_values` of a stored checkpoint does not hold it.
 
 `replay_reducer` is a thin wrapper around `BaseReducer.seed(events)`. The `ScalarReducer` default, the `FoldReducer` `default_factory`, the namespace filter and the `event_type` predicate all apply.
 
@@ -373,13 +374,13 @@ The library owns the read migrations for its own framework events. Every `Namesp
 - `CancelledOnSignal` and `HandlerCutOnSignal` have no framework migration. No release before 0.53.0 wrote them.
 - Before 0.6.0, LangGraph's own `JsonPlusSerializer` wrote each event in its constructor record form. `NamespaceAwareSerde` reads such a record of a framework event through these migrations, and a rewrite stores it in the form of `NamespaceAwareSerde`. A plan reads such a record as a rewrite until then. A record of your own class in that form stays with LangGraph's reader. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 - A framework event is always written under its own live identity. The `legacy_write=True` guards judge your own migrations only.
-- Only `NamespaceAwareSerde` applies these migrations. With LangGraph's plain `JsonPlusSerializer`, an old `RunPaused` or `HandlerRaised` revives as `None`, with no error. `EventGraph(checkpointer=...)` keeps the serializer of the checkpointer. Only `EventGraph.from_namespaces` puts a `NamespaceAwareSerde` on it. Otherwise, pass `serde=NamespaceAwareSerde(...)` to the checkpointer yourself.
+- Only `NamespaceAwareSerde` applies these migrations. With LangGraph's plain `JsonPlusSerializer`, an old `RunPaused` or `HandlerRaised` revives as a `dict` of its stored fields, with no error. `EventGraph(checkpointer=...)` keeps the serializer of the checkpointer. Only `EventGraph.from_namespaces` puts a `NamespaceAwareSerde` on it. Otherwise, pass `serde=NamespaceAwareSerde(...)` to the checkpointer yourself.
 - A migration of your own on an identity that the library migrates, for example a `split_event` on `HandlerRaised`, raises `ValueError` at construction. Declare it on a subclass of your own, which has its own identity.
 - A framework split keys on the framework class only, so a subclass of `HandlerRaised` that you declared is not split. If 0.40.0 stored your subclass, its payload carries the `abandoned_for_deadline` key. Drop the key with a `@transform_fields` on your subclass. If your subclass can carry `True`, map the value to a field of your own before you pop it.
 
 ### Rolling back to an older release
 
-An older release has no class for a new framework type. It fails on the first read with `Cannot revive langgraph_events._event.RunPausedOnDeadline`. Draining in-flight threads does not prevent this. The `events` channel is written whole at each checkpoint, so one step on the new release stores the whole history under the new identities. `rewrite_store()` also rewrites the old events. Before you roll back, give the serde of the older release read migrations that map each new type back to its old shape. For a rollback from 0.41.0 to 0.40.0:
+An older release has no class for a new framework type. It fails on the first read with `Cannot revive langgraph_events._event.RunPausedOnDeadline`. Draining in-flight threads does not prevent this. Each step on the new release stores its events under the new identities, and `rewrite_store()` also rewrites the old events. Before you roll back, give the serde of the older release read migrations that map each new type back to its old shape. For a rollback from 0.41.0 to 0.40.0:
 
 ```python
 ...  # Order: a namespace of your app
@@ -406,7 +407,7 @@ ROLLBACK_FROM_041 = (
 serde = NamespaceAwareSerde(ROLLBACK_FROM_041, namespaces=[Order])
 ```
 
-WARNING: a release that rewrote a value move stores the new module of the value. An older release cannot import that module, so it reads the value as raw data or `None`, with no error. Run [`restore`](migration-gate.md#backup-and-restore) before you roll back such a release.
+WARNING: a release that rewrote a value move stores the new module of the value. An older release cannot import that module, so it reads the value as raw data, with no error. Run [`restore`](migration-gate.md#backup-and-restore) before you roll back such a release.
 
 A rollback to 0.51.0 or older also loses each pending `FoldReducer` write of a later release. A pending write is the write of a task that completed in a superstep where a sibling task interrupted or failed. The later release stores the fold write under an ext code that the older serde does not know. The older serde reads it as `None`, and the fold then replaces its state with `None`, with no error. A read migration cannot fix this. Before the rollback, resume or abandon each thread paused with a pending `FoldReducer` write.
 
@@ -508,12 +509,12 @@ Put `@transform_fields(...)` on each event class that stores the value. This for
 A transform reaches only an event. To clear a channel that a reducer derives from events, replay the reducer while the member is back, and store the result:
 
 ```python
-...  # checkpointer, config and latest_color come from your app
+...  # graph, checkpointer, config and latest_color come from your app
 from langgraph_events.serde import replay_reducer
 
 tup = checkpointer.get_tuple(config)  # config names thread_id and checkpoint_ns
 checkpoint = tup.checkpoint
-rebuilt = replay_reducer(latest_color, checkpoint["channel_values"]["events"])
+rebuilt = replay_reducer(latest_color, graph.get_state(config).events)
 old = checkpoint["channel_versions"]["latest_color"]
 new = checkpointer.get_next_version(old, None)
 checkpoint["channel_values"]["latest_color"] = rebuilt

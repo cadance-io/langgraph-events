@@ -1944,7 +1944,7 @@ def _replay_latest_color(graph: EventGraph) -> None:
     tup = saver.get_tuple(_cfg("t1"))
     assert tup is not None
     checkpoint = tup.checkpoint
-    rebuilt = replay_reducer(_latest_color, list(graph.get_state(_cfg("t1")).events))
+    rebuilt = replay_reducer(_latest_color, graph.get_state(_cfg("t1")).events)
     old = checkpoint["channel_versions"]["latest_color"]
     new = saver.get_next_version(old, None)
     checkpoint["channel_values"]["latest_color"] = rebuilt

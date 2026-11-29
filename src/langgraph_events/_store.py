@@ -194,8 +194,9 @@ class _PendingInterrupts(NamedTuple):
 class EventStore:
     """Maintain the checkpoints of one topology, with no services.
 
-    Finds paused threads, abandons them, finds unrevivable threads, and
-    plans and applies a store rewrite. None of these runs a handler, so the
+    Finds paused threads, abandons them, finds unrevivable threads, reads
+    a checkpoint that needs no ancestor, and plans and applies a store
+    rewrite. None of these runs a handler, so the
     store needs the topology and the checkpointer only::
 
         store = EventStore(topology, saver)
@@ -773,7 +774,7 @@ class EventStore:
 
         No other serde degrades an identity, so the sweep would return
         an empty mapping while seeing nothing. The default LangGraph
-        serializer revives a deleted class as ``None`` with no error.
+        serializer revives a deleted class as a ``dict`` with no error.
         """
         from langgraph_events.serde._jsonplus import (  # noqa: PLC0415
             NamespaceAwareSerde,

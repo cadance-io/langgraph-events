@@ -476,6 +476,7 @@ def describe_snapshot_checkpoint():
             tup = await store.asnapshot_checkpoint(_cfg("t"))
 
             expected = store.snapshot_checkpoint(_cfg("t"))
-            assert tup.checkpoint["channel_values"] == (
-                expected.checkpoint["channel_values"]
+            assert (
+                tup.checkpoint["channel_values"]
+                == (expected.checkpoint["channel_values"])
             )
