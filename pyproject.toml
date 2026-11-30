@@ -19,7 +19,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # The append channels are ``DeltaChannel``. 1.2.14 stores the writes of
+    # The log and ``Reducer`` channels use ``DeltaChannel``. 1.2.14 stores the writes of
     # ``update_state`` on the new checkpoint and keeps the snapshot counters.
     "langgraph>=1.2.14",
     # NamespaceAwareSerde extends JsonPlusSerializer and relies on its

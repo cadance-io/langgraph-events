@@ -882,13 +882,14 @@ class EventStore:
 
         Returns ``None`` when the thread has no checkpoint. Raises
         ``RuntimeError`` naming the thread if the checkpoint cannot be read.
-        Raises ``ValueError`` when a store of the result would lose data:
+        Raises ``ValueError`` in these cases:
 
         - With any serde: ``events`` or ``_pending``, or a completed task
           write to one of them, holds an entry that is not an event.
-        - With a ``NamespaceAwareSerde`` only: the thread holds an identity
-          that the serde cannot revive, or a value class that revives as
-          raw data.
+        - With a ``NamespaceAwareSerde`` only: the read of the thread meets
+          an identity that the serde cannot revive, or a value class that
+          revives as raw data. A SQLite saver also reads the ancestor
+          checkpoints, so a value that a later step replaced is refused too.
 
         WARNING: another serde revives such an identity or value class as
         raw data with no error. Outside ``events`` and ``_pending``, the
