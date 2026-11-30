@@ -1045,6 +1045,7 @@ def _bucket_splits(
                 f"stored. Either the module/qualname has a typo, or the class "
                 f"was deleted after the migration was authored."
             )
+        _refuse_value_target(label, key, scope)
         for target in op.targets:
             _validate_split_target(label, target, scope)
         if key in source:
@@ -1129,7 +1130,17 @@ def _bucket_transforms(
             _refuse_fieldless_value(value, op)
             bucket = value_transform_table
         elif _resolves(*target, scope=scope):
-            _refuse_non_event(op, scope)
+            if not _is_event(target, scope):
+                raise ValueError(
+                    f"TransformFields({op.module}:{op.qualname!r}) names a class "
+                    f"that is neither an event nor a value class that this "
+                    f"serde stores by name, so the transform would never run. "
+                    f"Reach the value class from an event field or a channel "
+                    f"type, or pass it in values= of the serde. A class that "
+                    f"only a pydantic dump holds has no record: put the "
+                    f"transform on the class that holds the dump. "
+                    f"{_RESHAPING_A_VALUE}"
+                )
             bucket = transform_table
         else:
             raise ValueError(
@@ -1170,23 +1181,27 @@ def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
         )
 
 
-def _refuse_non_event(
-    op: TransformFields, scope: Mapping[tuple[str, str], type] | None
+def _is_event(
+    target: tuple[str, str], scope: Mapping[tuple[str, str], type] | None
+) -> bool:
+    """The resolvable identity *target* is an event class."""
+    found = _resolve_identity(*target, scope=scope)
+    return isinstance(found, type) and issubclass(found, Event)
+
+
+def _refuse_value_target(
+    label: str,
+    target: tuple[str, str],
+    scope: Mapping[tuple[str, str], type] | None,
 ) -> None:
-    """Raise when the live target of *op* is not an event class: it is
-    neither an event nor a value class that a checkpoint stores by name,
-    so the transform would never run."""
-    target = _resolve_identity(op.module, op.qualname, scope=scope)
-    if isinstance(target, type) and issubclass(target, Event):
-        return
-    raise ValueError(
-        f"TransformFields({op.module}:{op.qualname!r}) names a class that is "
-        f"neither an event nor a value class that this serde stores by name, "
-        f"so the transform would never run. Reach the value class from an "
-        f"event field or a channel type, or pass it in values= of the serde. "
-        f"A class that only a pydantic dump holds has no record: put the "
-        f"transform on the class that holds the dump. {_RESHAPING_A_VALUE}"
-    )
+    """Raise when the live *target* of a fill or a split is not an event:
+    the event hook never sees it, so the operation would never run."""
+    if not _is_event(target, scope):
+        raise ValueError(
+            f"{label} names a class that is not an event, so it would never "
+            f"run. For a value class, use @transform_fields to add or reshape "
+            f"its stored fields. {_RESHAPING_A_VALUE}"
+        )
 
 
 def _declared_by(first_name: str, second_name: str) -> str:
@@ -1230,6 +1245,9 @@ def _bucket_addfields(
             bucket = origin_addfield_table
             live_identity = rename_table[target]
         elif _resolves(*target, scope=scope):
+            _refuse_value_target(
+                f"AddField({op.module}:{op.qualname!r}, {op.field!r})", target, scope
+            )
             bucket = addfield_table
             live_identity = target
         else:

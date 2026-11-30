@@ -76,9 +76,9 @@ _UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
+from langgraph_events.serde._value_shapes import ValueShape  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
     FieldCodec,
-    StoredFields,
     ValueRead,
     ValueReader,
     ValueScope,
@@ -383,9 +383,9 @@ def _value_transform_remedy(exc: _CallableError) -> str:
     return (
         f"The transform {op.module}:{op.qualname} via {via} "
         f"must accept the fields of every era, including the fields that the "
-        f"current release writes, and return a dict. Guard a key that can be "
-        f"absent or None. See 'Reshaping the fields of a value class' in "
-        f"docs/event-migrations.md."
+        f"current release writes, and return a dict that LangGraph can encode. "
+        f"Guard a key that can be absent or None. See 'Reshaping the fields of "
+        f"a value class' in docs/event-migrations.md."
     )
 
 
@@ -876,17 +876,26 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """Each value class this serde reaches."""
         return frozenset(self._value_scope.classes)
 
-    def value_fields(self) -> dict[ValueIdentity, frozenset[str]]:
-        """The stored field names of each value class this serde reaches.
-        An enum stores none."""
+    def value_shapes(self) -> dict[ValueIdentity, ValueShape]:
+        """The stored shape of each value class this serde reaches. The
+        shape of an enum holds no field."""
         return {
-            identity: StoredFields.of(cls).accepted
+            identity: ValueShape.of(cls)[0]
             for identity, cls in self._value_scope.classes.items()
         }
 
-    def _read_value_record(self, record: ormsgpack.Ext) -> tuple[object, Any]:
-        """The value that the stored *record* revives as, and the fields
-        that LangGraph receives for it after every value migration.
+    def unverified_value_places(self) -> tuple[str, ...]:
+        """Each place in a pydantic dump whose stored fields a shape does
+        not hold, as ``<module>:<name> at <path>``."""
+        return tuple(
+            f"{identity.label} at {path}"
+            for identity, cls in sorted(self._value_scope.classes.items())
+            for path in ValueShape.of(cls)[1]
+        )
+
+    def _read_value_record(self, record: ormsgpack.Ext) -> Any:  # noqa: ANN401 - any stored fields
+        """The packed fields that LangGraph receives for the stored *record*
+        after every value migration.
 
         Raises:
             ValueError: when the read fails, with the message of the read.
@@ -902,7 +911,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
             errors, spy, self._tables, self._scope, values=self._value_reader
         )
         try:
-            value = ormsgpack.unpackb(
+            ormsgpack.unpackb(
                 ormsgpack.packb(record, option=_option),
                 ext_hook=hook,
                 option=ormsgpack.OPT_NON_STR_KEYS,
@@ -914,7 +923,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         stored = ormsgpack.unpackb(
             received[-1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
         )
-        return value, stored[2]
+        return stored[2]
 
     def _unreached_values(self, marker: str) -> tuple[ValueIdentity, ...]:
         """Each value class with the decorator *marker* that this serde does

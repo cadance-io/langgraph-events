@@ -30,13 +30,17 @@ from langgraph.checkpoint.serde.jsonplus import (
 from langgraph_events._event import Event, Namespace
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde.migrations._core import (
+    _BACKFILL_ATTR,
     _RESHAPING_A_VALUE,
+    _SPLIT_ATTR,
     _TRANSFORM_ATTR,
     _VALUE_SOURCES_ATTR,
     Migration,
     MoveValue,
+    TransformError,
     TransformFields,
     ValueIdentity,
+    _CallableError,
     _transform_kwargs,
     _unreachable_migrate_from_siblings,
     live_value_class,
@@ -251,6 +255,7 @@ class ValueScope:
                         f"transform on the dataclass, pydantic model or event "
                         f"that holds it. {_RESHAPING_A_VALUE}"
                     )
+                _refuse_event_decorators(value, where)
                 is_enum = issubclass(value, enum.Enum)
                 # An enum in a model dump with no identity is not an error:
                 # a read can still validate the raw value into the field.
@@ -362,6 +367,19 @@ class ValueScope:
                 )
 
 
+def _refuse_event_decorators(value: type, where: str) -> None:
+    """Raise when *value* has a decorator that only an event can use. The
+    serde never collects it from a value class."""
+    for marker, name in ((_BACKFILL_ATTR, "backfill"), (_SPLIT_ATTR, "split_event")):
+        if marker in value.__dict__:
+            raise ValueError(
+                f"{where}: {value.__qualname__} has @{name}, but it is a value "
+                f"class, not an event, so the decorator does nothing. Use "
+                f"@transform_fields to add or reshape its stored fields. "
+                f"{_RESHAPING_A_VALUE}"
+            )
+
+
 class StoredFields(NamedTuple):
     """The field names that LangGraph stores for a value class, and the
     names its constructor requires. An enum stores none."""
@@ -372,7 +390,13 @@ class StoredFields(NamedTuple):
     @classmethod
     def of(cls, value: type) -> StoredFields:
         """The stored fields of *value*: the init fields of a dataclass,
-        the fields of a ``NamedTuple``, the dump keys of a pydantic model."""
+        the fields of a ``NamedTuple`` or a ``TypedDict``, the dump keys of a
+        pydantic model."""
+        if typing.is_typeddict(value):
+            return cls(
+                frozenset(_value_field_hints(value)),
+                frozenset(getattr(value, "__required_keys__", ())),
+            )
         if issubclass(value, enum.Enum):
             return cls(frozenset(), frozenset())
         if _is_named_tuple(value):
@@ -419,13 +443,20 @@ class ValueRead(NamedTuple):
     resolved: tuple[str, str]
     source: tuple[int, bytes]
     lost: tuple[tuple[str, str], ...] = ()
-    transformed: bool = False
+    reshaped: tuple[bytes, bytes] | None = None
+    """The packed fields before and after a transform that changed bytes."""
 
     @property
     def touched(self) -> bool:
         """A rewrite stores this value under another identity, or with
-        other fields."""
-        return self.stored != self.resolved or self.transformed
+        other fields. A changed order of keys or of set members is not a
+        change, so a rewrite settles. A changed type is one."""
+        if self.stored != self.resolved:
+            return True
+        if self.reshaped is None:
+            return False
+        before, after = self.reshaped
+        return _canonical(before) != _canonical(after)
 
 
 class FieldCodec(NamedTuple):
@@ -583,10 +614,16 @@ class ValueReader:
         names. It is the same object when nothing inside it changed, so an
         unchanged record is never repacked."""
         changed = False
+        failed: list[_CallableError] = []
 
         def nested(inner_code: int, payload: bytes) -> ormsgpack.Ext:
             nonlocal changed
-            relabelled = self._relabel(inner_code, payload, met, reshape=reshape)
+            try:
+                relabelled = self._relabel(inner_code, payload, met, reshape=reshape)
+            except _CallableError as error:
+                # ormsgpack replaces the error of a hook with its own.
+                failed.append(error)
+                raise
             changed = changed or relabelled is not payload
             return ormsgpack.Ext(inner_code, relabelled)
 
@@ -595,6 +632,8 @@ class ValueReader:
                 data, ext_hook=nested, option=ormsgpack.OPT_NON_STR_KEYS
             )
         except ormsgpack.MsgpackDecodeError:
+            if failed:
+                raise failed[0] from None
             return data
         identity = _named_record(code, record)
         resolved = None if identity is None else self.moves.get(identity, identity)
@@ -602,51 +641,92 @@ class ValueReader:
             record[0:2] = resolved
             changed = True
         payload = ormsgpack.packb(record, option=_option) if changed else data
-        transformed = False
+        reshaped = None
         if reshape is not None and resolved is not None and resolved in self.transforms:
-            fields = self._reshape(
+            reshaped = self._reshape(
                 self.transforms[resolved], payload, record[2], reshape
             )
-            if fields is not None:
-                record[2] = fields
+            if reshaped is not None:
+                record[2] = ormsgpack.unpackb(
+                    reshaped[1],
+                    ext_hook=ormsgpack.Ext,
+                    option=ormsgpack.OPT_NON_STR_KEYS,
+                )
                 payload = ormsgpack.packb(record, option=_option)
-                transformed = True
         if identity is not None and resolved is not None:
-            met.append(
-                ValueRead(identity, resolved, (code, payload), transformed=transformed)
-            )
+            met.append(ValueRead(identity, resolved, (code, payload), (), reshaped))
         return payload
 
     @staticmethod
     def _reshape(
         op: TransformFields, payload: bytes, stored: object, codec: FieldCodec
-    ) -> dict[str, Any] | None:
-        """The fields of the record *payload* after *op*, in their packed
-        form, or ``None`` when *op* changed nothing. *stored* is the packed
-        form of the fields that *payload* holds.
+    ) -> tuple[bytes, bytes] | None:
+        """The packed fields of the record *payload* before and after *op*,
+        or ``None`` when the bytes are the same. *stored* is the packed form
+        of the fields that *payload* holds. LangGraph always receives the
+        fields that *op* returned.
 
-        Changed is the rule of an event transform: the fields encode to
-        other bytes, and they differ from the stored fields. The second test
-        clears a transform that only reorders the keys, and a set that was
-        written in another order. It reads the stored fields again, because
-        a transform can change a nested dict in place.
+        Raises:
+            TransformError: when *op* raises, returns a non-dict, or returns
+                a value that does not encode.
         """
         fields = codec.revive(payload)[2]
         if not isinstance(fields, dict):
             return None
+        result = _transform_kwargs(op, fields)
+        try:
+            after = codec.encode(result)
+        except (TypeError, ValueError) as error:
+            raise TransformError(op, error) from error
         before = ormsgpack.packb(stored, option=_option)
-        after = codec.encode(_transform_kwargs(op, fields))
-        if after == before:
-            return None
-        reshaped = codec.revive(after)
-        if reshaped == codec.revive(before):
-            return None
-        return cast(
-            "dict[str, Any]",
-            ormsgpack.unpackb(
-                after, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
-            ),
+        return None if after == before else (before, after)
+
+
+_SET_NAMES = (["builtins", "set"], ["builtins", "frozenset"])
+
+
+class _ExtForm(str):
+    """The canonical form of one ext record."""
+
+    __slots__ = ()
+
+
+def _canonical(packed: bytes) -> str:
+    """A form of *packed* that compares by stored value and stored type.
+
+    The order of dict keys and of set members does not count. ``1``,
+    ``True`` and ``1.0`` differ.
+    """
+    return _form(
+        ormsgpack.unpackb(packed, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS)
+    )
+
+
+def _ext_form(code: int, data: bytes) -> _ExtForm:
+    try:
+        record = ormsgpack.unpackb(
+            data, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS
         )
+    except ormsgpack.MsgpackDecodeError:
+        return _ExtForm(f"ext {code} {data!r}")
+    if (
+        code == EXT_CONSTRUCTOR_SINGLE_ARG
+        and isinstance(record, list)
+        and record[:2] in _SET_NAMES
+        and isinstance(record[2], list)
+    ):
+        return _ExtForm(f"{record[1]} {sorted(_form(item) for item in record[2])}")
+    return _ExtForm(f"ext {code} {_form(record)}")
+
+
+def _form(node: object) -> str:
+    if isinstance(node, _ExtForm):
+        return node
+    if isinstance(node, dict):
+        return f"map {sorted((_form(k), _form(v)) for k, v in node.items())}"
+    if isinstance(node, list):
+        return f"array {[_form(item) for item in node]}"
+    return f"{type(node).__name__} {node!r}"
 
 
 def _stored_body(read: ValueRead) -> bytes:

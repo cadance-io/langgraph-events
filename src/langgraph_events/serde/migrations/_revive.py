@@ -7,6 +7,7 @@ behind it.
 
 import annotationlib
 import dataclasses
+import enum
 import inspect
 import threading
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,8 @@ from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
-from langgraph_events.serde._values import StoredFields, _is_pydantic_model
+from langgraph_events.serde._value_shapes import ValueShape, shape_problems
+from langgraph_events.serde._values import _is_pydantic_model
 from langgraph_events.serde.migrations._core import (
     _resolve_identity,
     _resolve_rename,
@@ -136,62 +138,62 @@ def value_shape_failure(
     serde: NamespaceAwareSerde,
     identity: ValueIdentity,
     live: type,
-    recorded: frozenset[str],
+    shapes: frozenset[ValueShape],
 ) -> str | None:
-    """Why a stored value of *identity* reaches LangGraph with fields that
-    the live class *live* does not accept, or without a field it requires.
-    ``None`` when both stored shapes pass.
+    """Why a stored value of *identity* loses a field, or lacks a required
+    one, when it revives as the live class *live*. ``None`` when each of
+    *shapes* passes.
 
-    Two shapes go through the real read path, value moves and value
-    transforms included. The recorded shape holds a ``None`` for each field
-    the live class requires and for each recorded field it no longer
-    accepts. The live shape holds a ``None`` for each field the current
-    release writes, so a transform that is not idempotent fails. A pydantic
-    model drops an unknown field with no error, so the names are judged,
-    not the construction.
+    Each payload of each shape goes through the real read path, value moves
+    and value transforms included. The shape of the current code is one of
+    them, so a transform that is not idempotent fails. Pydantic drops an
+    unknown field with no error, so the field names are judged, at each
+    place of a pydantic dump, not the construction.
     """
-    stored = StoredFields.of(live)
-    if not stored.accepted:
+    if issubclass(live, enum.Enum):
         return None
-    shapes = (
-        (
-            "a stored value of the recorded shape",
-            stored.required | (recorded - stored.accepted),
-        ),
-        ("a value that the current release writes", stored.accepted),
-    )
-    for shape, names in shapes:
-        payload: list[object] = [*identity, dict.fromkeys(sorted(names))]
-        code = EXT_CONSTRUCTOR_KW_ARGS
-        if _is_pydantic_model(live):
-            code = EXT_PYDANTIC_V2
-            payload.append("model_validate_json")
-        record = ormsgpack.Ext(code, ormsgpack.packb(payload, option=_option))
-        try:
-            _value, fields = serde._read_value_record(record)
-        except Exception as exc:  # report every failure, do not abort the sweep
-            return (
-                f"The read of {shape} raised {type(exc).__name__}: {exc}. The "
-                f"gate sends None for each field, so a transform must accept "
-                f"None"
-            )
-        names_read = frozenset(fields) if isinstance(fields, dict) else frozenset()
-        extra = sorted(names_read - stored.accepted)
-        missing = sorted(stored.required - names_read)
-        problems = [
-            *([f"holds the fields {extra}, which it does not accept"] if extra else []),
-            *([f"lacks the required fields {missing}"] if missing else []),
-        ]
-        if problems:
-            return (
-                f"After every migration, {shape} reaches "
-                f"{live.__qualname__} and {' and '.join(problems)}. LangGraph "
-                f"drops an unknown field with no error. Add @transform_fields "
-                f"to {live.__qualname__}, or make its transform return the "
-                f"live fields. See 'Reshaping the fields of a value class' in "
-                f"docs/event-migrations.md"
-            )
+    current = ValueShape.of(live)[0]
+    for shape in sorted(shapes):
+        label = (
+            "a value that the current release writes"
+            if shape == current
+            else f"a stored value of the recorded shape {shape.text}"
+        )
+        for payload in shape.payloads():
+            try:
+                fields = serde._read_value_record(
+                    _value_record(identity, live, payload)
+                )
+            except Exception as exc:  # report every failure, do not abort the sweep
+                return (
+                    f"The read of {label} raised {type(exc).__name__}: {exc}. The "
+                    f"gate sends None for each plain value and for each optional "
+                    f"class, so a transform must accept None"
+                )
+            problems = shape_problems(live, fields)
+            if problems:
+                return (
+                    f"After every migration, {label} does not fit: "
+                    f"{'. '.join(problems)}. LangGraph drops an unknown field "
+                    f"with no error. Add @transform_fields to {live.__qualname__}, "
+                    f"or make its transform return the live fields at each place. "
+                    f"See 'Reshaping the fields of a value class' in "
+                    f"docs/event-migrations.md"
+                )
     return None
+
+
+def _value_record(
+    identity: ValueIdentity, live: type, fields: dict[str, Any]
+) -> ormsgpack.Ext:
+    """The record that LangGraph stores for a value of *identity*."""
+    payload: list[object] = [*identity, fields]
+    if not _is_pydantic_model(live):
+        return ormsgpack.Ext(
+            EXT_CONSTRUCTOR_KW_ARGS, ormsgpack.packb(payload, option=_option)
+        )
+    payload.append("model_validate_json")
+    return ormsgpack.Ext(EXT_PYDANTIC_V2, ormsgpack.packb(payload, option=_option))
 
 
 def _resolve_failure(
