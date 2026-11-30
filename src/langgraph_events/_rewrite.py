@@ -392,8 +392,9 @@ def _history_refusal(
     if unresolved:
         names = ", ".join(dict.fromkeys(u.qualname for u in unresolved))
         return (
-            f"history names {names}, which the serde cannot revive; add a "
-            f"tombstone first"
+            f"history names {names}, which the serde cannot revive. Add a "
+            f"tombstone for a deleted class, or fix the transform or the split "
+            f"that raised for it"
         )
     return _entries_not_events(values) or _writes_not_events(pending)
 

@@ -549,50 +549,89 @@ def legacy_speed(fields: dict[str, Any]) -> dict[str, Any]:
 
 @transform_fields(legacy_speed)
 class Shipping(BaseModel):  # the old class had ``express: bool``
-    speed: Literal["standard", "express"]
+    speed: Literal["standard", "express"] | None = None
     address: str
 ```
 
-1. Run `baseline update`. The baseline records the key `transform shop.orders:Shipping via shop.orders:legacy_speed` in `migrations`.
-2. Deploy. The serde runs the transform on the stored fields before LangGraph builds the class. This applies at any depth: in an event field, in a channel, in a dataclass and in the dump of another pydantic model.
-3. Run `rewrite --apply --expect <fingerprint>`. A changed field is a change, so the rewrite stores the new fields.
-4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
+The transform runs on the stored fields of each record of the class, before LangGraph builds it. A record is a value that LangGraph stores under its own name: a dataclass, a `NamedTuple` or a pydantic model in an event field, in a channel, or in a field of a dataclass. The transform follows the rules of a class-stage [event transform](#dropping-merging-or-retyping-a-field):
 
-The transform follows the rules of a class-stage [event transform](#dropping-merging-or-retyping-a-field):
-
-- It receives a copy of the stored fields. Each stored value in it is revived, for example a `UUID`, an enum member or a dataclass. A pydantic model inside the dump of a pydantic model is a plain `dict`, because the dump stores it that way.
+- It receives a copy of the stored fields, with each stored value revived, for example a `UUID` or an enum member.
 - The return value replaces the stored fields.
 - It must be idempotent, because it also reads the values that the current release writes.
 - It needs a stable name, and a class has one transform.
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
-- A transform that raises, or returns a non-dict, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>` and a remedy.
+- A transform that raises, or returns a non-dict, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
 
-With a [move](#moving-a-value-class), the read relabels the old identity first. So the transform keys on the live class and runs on values from every era. A transform keyed on the old identity of a move is refused, because no live class or rename resolves it.
+A read that changes nothing is not a change: a transform that rebuilds the dict in another key order, or a set that was written in another order, leaves the record untouched. So a second rewrite plan is `unchanged`.
 
-A pydantic model stores each nested model as a plain `dict` in its dump, and the dump does not name the class of the dict. The serde finds the transformed class from the field annotations of the model:
+### A value inside a pydantic dump
 
-| Annotation of the field in a pydantic model | Effect |
-|---|---|
-| `T`, `T \| None` | The transform of `T` runs on the dict |
-| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]`, also with `\| None` | The transform of `T` runs on each dict |
-| Any other annotation that can hold `T`, for example `dict[str, T]` or `T \| Other` | `NamespaceAwareSerde` raises `ValueError` at construction and names the field |
-| A transformed dataclass, or a dataclass that holds a transformed class | `NamespaceAwareSerde` raises `ValueError` at construction. Only a pydantic model `T` is placed inside a dump |
+A pydantic model stores each nested model and dataclass in its dump as a plain dict, with no class name. So a transform cannot find the nested class there. The transform of the named record that holds the dump must call it. A named record is the outermost pydantic model that LangGraph stores under its own name.
 
-A dataclass and an event store each nested value as its own record, so these rules do not apply to them.
+```python
+def legacy_order(fields: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(fields.get("shipping"), dict):  # None when the gate probes it
+        fields["shipping"] = legacy_speed(fields["shipping"])
+    fields["returns"] = [legacy_speed(r) for r in fields.get("returns") or []]
+    return fields
 
-`NamespaceAwareSerde` also raises `ValueError` at construction in these cases:
+
+@transform_fields(legacy_order)
+class Order(BaseModel):
+    shipping: Shipping  # a plain dict in the dump of Order
+    returns: list[Shipping] = []
+```
+
+The same rule holds at any depth. When `Cart` holds `Order` in its dump, and `Order` holds `Shipping`, the record is `Cart`. Its transform reaches `fields["order"]["shipping"]`:
+
+```python
+def legacy_cart(fields: dict[str, Any]) -> dict[str, Any]:
+    order = fields.get("order")
+    if isinstance(order, dict):
+        fields["order"] = legacy_order(order)
+    return fields
+```
+
+A model that holds itself, for example a tree node with `children: list[Node]`, is its own record. Its transform must call itself on each child.
+
+`NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add.
+
+`Shipping` keeps its own `@transform_fields` for the values that an event field holds directly. Both transforms read the same stored shape.
+
+### Refusals
+
+`NamespaceAwareSerde` raises `ValueError` at construction in these cases:
 
 | Case | Reason |
 |---|---|
-| `@transform_fields` on an enum or a `NamedTuple` | The stored record holds no field names |
-| A transform keyed on a class that is neither an event nor a value class that the serde reaches | The transform would never run. Reach the class from an event field or a channel type, or pass it in `values=` |
+| `@transform_fields` on an enum | LangGraph stores a member by its value, with no field names |
+| `@transform_fields` on a `TypedDict` | LangGraph stores a `TypedDict` as a plain dict with no class name. Put the transform on the class that holds it |
+| A transform keyed on a class that is neither an event nor a value class stored by name | The transform would never run |
+| A transform keyed on the old identity of a [move](#moving-a-value-class) | A move relabels the old identity first, so key the transform on the live class |
 | `legacy_write=True` | A transform runs on read and has no inverse. See [Rolling deploys](#rolling-deploys) |
 
-A value class with `@transform_fields` that the serde does not reach does nothing. The serde warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`.
+### Reaching the class
 
-WARNING: the baseline records the name of a value class and no field. So `check` does not report a value field that changed with no transform, and its `revive` rule does not run a value transform. Test the transform on a stored value of the old shape. See [Testing your migrations](#testing-your-migrations).
+The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
 
-A read of a record whose bytes hold the module and the name of a transformed class, or of a model that holds one in its dump, revives the fields, runs the transform and encodes the result. This applies to the values that the current release writes too. The read of any other record pays one byte search.
+```python
+from langgraph_events import EventGraph, EventTopology
+
+topology = EventTopology.from_namespaces(Shop)  # the same namespaces as the graph
+saver.serde = topology.serde(values=[Shipping])
+graph = EventGraph.of(topology, checkpointer=saver)
+```
+
+LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value class that `allowed_msgpack_modules` does not name. The read still revives the class. To allow the classes and stop the log, see step 2 of [Moving a value class](#moving-a-value-class).
+
+### The lifecycle
+
+1. Run `baseline update`. The baseline records the key `transform shop.orders:Shipping via shop.orders:legacy_speed` in `migrations`, and the stored fields of each value class in `values`.
+2. Run `check`. The `revive` rule sends two stored shapes of each recorded value class through the real read path, transforms included. The first holds each recorded field that the live class no longer accepts. The second holds each field that the current release writes. A shape that reaches LangGraph with a field the class does not accept, or without a required field, fails the rule. So a field dropped with no transform fails, and so does a transform that is not idempotent. The rule sends `None` for each field, so guard each value that the transform reads.
+3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
+4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
+
+A read of a record whose bytes hold the module and the name of a class with a transform revives the fields and runs the transform. This applies to the values that the current release writes too. The read of any other value record pays one byte search.
 
 ## What is not migrated
 

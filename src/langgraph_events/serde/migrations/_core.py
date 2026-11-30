@@ -16,6 +16,7 @@ import re
 import sys
 import typing
 from dataclasses import dataclass, fields, is_dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -684,9 +685,14 @@ class MigrationTables:
     addfield_table: dict[tuple[str, str], tuple[AddField, ...]]
     origin_addfield_table: dict[tuple[str, str], tuple[AddField, ...]]
     transform_table: dict[tuple[str, str], TransformFields]
+    """The class-stage transforms of live event classes."""
     origin_transform_table: dict[tuple[str, str], TransformFields]
     split_table: dict[tuple[str, str], SplitEvent]
     value_move_table: dict[tuple[str, str], type]
+    value_transform_table: dict[tuple[str, str], TransformFields]
+    """The transforms of value classes that a checkpoint stores by name.
+    The value reader runs them on the raw record, before LangGraph builds
+    the class."""
 
     def _named(self) -> tuple[tuple[str, dict[tuple[str, str], Any]], ...]:
         return (
@@ -697,6 +703,7 @@ class MigrationTables:
             ("origin TransformFields", self.origin_transform_table),
             ("SplitEvent", self.split_table),
             ("MoveValue", self.value_move_table),
+            ("value TransformFields", self.value_transform_table),
         )
 
     def keys(self) -> frozenset[MigrationKey]:
@@ -705,7 +712,9 @@ class MigrationTables:
             *self.addfield_table.values(), *self.origin_addfield_table.values()
         )
         transforms = itertools.chain(
-            self.transform_table.values(), self.origin_transform_table.values()
+            self.transform_table.values(),
+            self.origin_transform_table.values(),
+            self.value_transform_table.values(),
         )
         return frozenset(
             (
@@ -737,9 +746,9 @@ class MigrationTables:
         """These client tables plus lge's *framework* tables.
 
         lge owns the read migrations of its own identities. A client entry
-        on one of them is refused, in any table: a second split would be
-        ignored, and a class-stage transform runs before lge's split, so it
-        could drop the field that the split reads.
+        on one of them is refused, in any table, event or value: a second
+        split would be ignored, and a class-stage event transform runs
+        before lge's split, so it could drop the field that the split reads.
         """
         owned = {key for _, table in framework._named() for key in table}
         for kind, table in self._named():
@@ -777,20 +786,23 @@ class MigrationTables:
                 "read-only compatibility. See 'Consolidating N classes into "
                 "one' in docs/event-migrations.md."
             )
-        # A transform has no inverse. A write relabelled under the oldest
-        # historic identity would carry the CURRENT shape, which the old
-        # release's class does not accept, and the transform only runs on
-        # read.
-        if self.transform_table or self.origin_transform_table:
+        # A transform has no inverse. A write carries the CURRENT shape of
+        # an event or a value, which the old release's class does not
+        # accept, and the transform only runs on read.
+        if (
+            self.transform_table
+            or self.origin_transform_table
+            or self.value_transform_table
+        ):
             raise ValueError(
                 "legacy_write=True cannot be combined with a TransformFields "
                 "(transform_fields, migrate_from(transform=...) or a "
-                "hand-authored TransformFields). A transform runs on read and "
-                "has no inverse, so an old release cannot read what this one "
-                "writes. Drain in-flight threads before the cutover, or drop "
-                "legacy_write and accept read-only compatibility. See "
-                "'Dropping, merging or retyping a field' in "
-                "docs/event-migrations.md."
+                "hand-authored TransformFields), on an event or on a value "
+                "class. A transform runs on read and has no inverse, so an "
+                "old release cannot read what this one writes. Drain "
+                "in-flight threads before the cutover, or drop legacy_write "
+                "and accept read-only compatibility. See 'Dropping, merging "
+                "or retyping a field' in docs/event-migrations.md."
             )
         # A split has no inverse either: an old release has no class for
         # the target, and select only runs on read.
@@ -851,6 +863,7 @@ class MigrationTables:
 def _flatten_and_validate(
     migrations: Sequence[Migration],
     scope: Mapping[tuple[str, str], type] | None = None,
+    values: Mapping[ValueIdentity, type] = MappingProxyType({}),
 ) -> MigrationTables:
     """Collapse all operations into per-purpose lookup tables.
 
@@ -928,8 +941,8 @@ def _flatten_and_validate(
     addfield_table, origin_addfield_table = _bucket_addfields(
         addfield_ops, rename_table, scope
     )
-    transform_table, origin_transform_table = _bucket_transforms(
-        transform_ops, rename_table, scope
+    transform_table, origin_transform_table, value_transform_table = _bucket_transforms(
+        transform_ops, rename_table, scope, values
     )
     split_table = _bucket_splits(split_ops, rename_table, scope)
     return MigrationTables(
@@ -940,6 +953,7 @@ def _flatten_and_validate(
         origin_transform_table,
         split_table,
         _value_move_table(value_moves),
+        value_transform_table,
     )
 
 
@@ -1079,23 +1093,27 @@ def _validate_split_target(
 def _bucket_transforms(
     transform_ops: Sequence[tuple[TransformFields, str]],
     rename_table: dict[tuple[str, str], tuple[str, str]],
-    scope: Mapping[tuple[str, str], type] | None = None,
+    scope: Mapping[tuple[str, str], type] | None,
+    values: Mapping[ValueIdentity, type],
 ) -> tuple[
+    dict[tuple[str, str], TransformFields],
     dict[tuple[str, str], TransformFields],
     dict[tuple[str, str], TransformFields],
 ]:
     """Bucket TransformFields ops by target kind and validate each one.
 
-    Returns ``(post_rename_table, origin_table)``, the same shape as
-    :func:`_bucket_addfields`. A target that is a rename source goes into
-    the origin table, a live target into the post-rename table, and any
-    other target is rejected. The stage is explicit in the table, so a
-    live identity with no rename runs its transform once, not once per
-    lookup. One transform per identity: the read path runs one per stage,
-    so a second would be ignored in silence.
+    Returns ``(post_rename_table, origin_table, value_table)``. A target
+    that is a rename source goes into the origin table. A live event goes
+    into the post-rename table. A value class of *values*, which a
+    checkpoint stores by name, goes into the value table. Any other target
+    is rejected. The stage is explicit in the table, so a live identity
+    with no rename runs its transform once, not once per lookup. One
+    transform per identity: the read path runs one per stage, so a second
+    would be ignored in silence.
     """
     transform_table: dict[tuple[str, str], TransformFields] = {}
     origin_transform_table: dict[tuple[str, str], TransformFields] = {}
+    value_transform_table: dict[tuple[str, str], TransformFields] = {}
     source: dict[tuple[str, str], str] = {}
     for op, migration_name in transform_ops:
         target = (op.module, op.qualname)
@@ -1107,7 +1125,11 @@ def _bucket_transforms(
             )
         if target in rename_table:
             bucket = origin_transform_table
+        elif (value := values.get(ValueIdentity(*target))) is not None:
+            _refuse_fieldless_value(value, op)
+            bucket = value_transform_table
         elif _resolves(*target, scope=scope):
+            _refuse_non_event(op, scope)
             bucket = transform_table
         else:
             raise ValueError(
@@ -1128,7 +1150,43 @@ def _bucket_transforms(
             )
         bucket[target] = op
         source[target] = migration_name
-    return transform_table, origin_transform_table
+    return transform_table, origin_transform_table, value_transform_table
+
+
+_RESHAPING_A_VALUE = (
+    "See 'Reshaping the fields of a value class' in docs/event-migrations.md."
+)
+
+
+def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
+    """Raise when *value* stores no field names, so no transform can
+    reshape it: an enum stores its value only."""
+    if issubclass(value, enum.Enum):
+        raise ValueError(
+            f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__} "
+            f"is an enum. LangGraph stores a member by its value, with no "
+            f"field names, so a transform cannot reshape it. To replace a "
+            f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
+        )
+
+
+def _refuse_non_event(
+    op: TransformFields, scope: Mapping[tuple[str, str], type] | None
+) -> None:
+    """Raise when the live target of *op* is not an event class: it is
+    neither an event nor a value class that a checkpoint stores by name,
+    so the transform would never run."""
+    target = _resolve_identity(op.module, op.qualname, scope=scope)
+    if isinstance(target, type) and issubclass(target, Event):
+        return
+    raise ValueError(
+        f"TransformFields({op.module}:{op.qualname!r}) names a class that is "
+        f"neither an event nor a value class that this serde stores by name, "
+        f"so the transform would never run. Reach the value class from an "
+        f"event field or a channel type, or pass it in values= of the serde. "
+        f"A class that only a pydantic dump holds has no record: put the "
+        f"transform on the class that holds the dump. {_RESHAPING_A_VALUE}"
+    )
 
 
 def _declared_by(first_name: str, second_name: str) -> str:
