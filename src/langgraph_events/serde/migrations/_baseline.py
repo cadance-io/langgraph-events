@@ -1,16 +1,18 @@
 """The committed baseline: what earlier releases could have stored.
 
-Version 5. A read accepts versions 1 to 5. An update always gives version 5.
+Version 6. A read accepts versions 1 to 6. An update always gives version 6.
 :meth:`Baseline.updated` computes every value a write stores.
 """
 
 import dataclasses
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from langgraph_events._identity import Identity
+from langgraph_events.serde._value_shapes import ValueShape
 from langgraph_events.serde.migrations._core import (
     MigrationKey,
     MigrationSet,
@@ -20,7 +22,6 @@ from langgraph_events.serde.migrations._core import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from langgraph_events.serde.migrations._target import Snapshot
@@ -29,8 +30,8 @@ Fields = frozenset[str] | None
 """The init fields recorded for one identity. ``None`` when the record
 predates version 3, which recorded no fields."""
 
-BASELINE_VERSION = 5
-_SUPPORTED_BASELINE_VERSIONS = (1, 2, 3, 4, 5)
+BASELINE_VERSION = 6
+_SUPPORTED_BASELINE_VERSIONS = (1, 2, 3, 4, 5, 6)
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,28 @@ class ValuesUnrecorded:
 
 
 @dataclass(frozen=True)
+class ValueFieldsUnrecorded:
+    """A baseline of version 5. It recorded each value class, but no field.
+
+    This is not "no field": the gate cannot judge a stored value shape
+    that the code no longer holds. The next update records the fields of
+    the classes the code reaches today.
+    """
+
+    version: int
+    identities: frozenset[ValueIdentity]
+
+
+Shapes = frozenset[ValueShape] | None
+"""Each stored shape recorded for one value class. ``None`` for a class whose
+shape was never recorded. The shape of an enum holds no field."""
+
+Values = Mapping[ValueIdentity, Shapes] | ValueFieldsUnrecorded | ValuesUnrecorded
+"""The value classes of a baseline, with the shapes of each one from
+version 6."""
+
+
+@dataclass(frozen=True)
 class CodeRecord:
     """What the code held when a version 4 baseline was written.
 
@@ -90,6 +113,9 @@ class CodeRecord:
 
     migrations: tuple[MigrationRecord, ...]
     live: Mapping[Identity, frozenset[str]]
+    value_live: Mapping[ValueIdentity, ValueShape]
+    """The stored shape of each reached value class. Empty before
+    version 6."""
 
     @property
     def keys(self) -> frozenset[MigrationKey]:
@@ -120,14 +146,24 @@ class CodeRecord:
                 pruned[key.identity] = self.live[key.identity]
         return pruned
 
-    def moved_away(self, current: MigrationSet) -> frozenset[ValueIdentity]:
-        """The value sources of each move of this code that *current* no
-        longer holds. The deploy of this code rewrote their records."""
-        return frozenset(
-            ValueIdentity(key.module, key.qualname)
-            for key in current.deleted_since(self.keys)
-            if key.kind == "move"
-        )
+    def prune_values(
+        self, history: Mapping[ValueIdentity, Shapes], current: MigrationSet
+    ) -> dict[ValueIdentity, Shapes]:
+        """The value *history* after the deploy of this code rewrote the
+        store.
+
+        The source of each move that *current* no longer holds leaves the
+        history. A value whose transform *current* no longer holds keeps
+        the live shape of this code.
+        """
+        pruned = dict(history)
+        for key in current.deleted_since(self.keys):
+            identity = ValueIdentity(key.module, key.qualname)
+            if key.kind == "move":
+                pruned.pop(identity, None)
+            elif key.kind == "transform" and identity in self.value_live:
+                pruned[identity] = frozenset({self.value_live[identity]})
+        return pruned
 
 
 @dataclass(frozen=True)
@@ -138,7 +174,7 @@ class Baseline:
     retired: Mapping[Identity, Fields]
     handlers: frozenset[str]
     code: CodeRecord | MigrationsUnrecorded
-    values: frozenset[ValueIdentity] | ValuesUnrecorded
+    values: Values
 
     @classmethod
     def read(cls, path: Path) -> Baseline:
@@ -148,7 +184,7 @@ class Baseline:
             ValueError: when the file has an unsupported version or shape.
         """
         if not path.exists():
-            return cls({}, {}, frozenset(), CodeRecord((), {}), frozenset())
+            return cls({}, {}, frozenset(), CodeRecord((), {}, {}), {})
         try:
             raw: object = json.loads(path.read_text())
         except json.JSONDecodeError as error:
@@ -186,6 +222,7 @@ class Baseline:
             _check_v4_shape(raw, path)
         if version >= 5:
             _check_v5_shape(raw, path)
+        values = raw.get("values", [])
         return cls(
             events=_fields_by_identity(raw["events"]),
             retired=_fields_by_identity(raw.get("retired", [])),
@@ -197,15 +234,18 @@ class Baseline:
                         Identity(e["module"], e["qualname"]): frozenset(e["live"])
                         for e in raw["events"]
                     },
+                    {
+                        ValueIdentity(e["module"], e["name"]): ValueShape.read(
+                            e["live"]
+                        )
+                        for e in values
+                        if "live" in e
+                    },
                 )
                 if version >= 4
                 else MigrationsUnrecorded(version)
             ),
-            values=(
-                frozenset(ValueIdentity(e["module"], e["name"]) for e in raw["values"])
-                if version >= 5
-                else ValuesUnrecorded(version)
-            ),
+            values=_read_values(values, version),
         )
 
     def write(self, path: Path) -> None:
@@ -233,6 +273,7 @@ class Baseline:
         if isinstance(self.code, MigrationsUnrecorded):
             raise TypeError("A baseline of version 1 to 3 is never written.")
         live = self.code.live
+        value_live = self.code.value_live
         payload = {
             "version": BASELINE_VERSION,
             "events": [
@@ -248,11 +289,22 @@ class Baseline:
         }
         if isinstance(self.values, ValuesUnrecorded):
             return {**payload, "version": self.values.version}
+        if isinstance(self.values, ValueFieldsUnrecorded):
+            return {
+                **payload,
+                "version": self.values.version,
+                "values": [
+                    {"module": identity.module, "name": identity.name}
+                    for identity in sorted(self.values.identities)
+                ],
+            }
         return {
             **payload,
             "values": [
-                {"module": identity.module, "name": identity.name}
-                for identity in sorted(self.values)
+                _value_entry(identity, shapes, value_live.get(identity))
+                for identity, shapes in sorted(
+                    self.values.items(), key=lambda item: item[0]
+                )
             ],
         }
 
@@ -286,13 +338,11 @@ class Baseline:
         """
         live = code.live_fields()
         history = self.history
-        value_history = (
-            set() if isinstance(self.values, ValuesUnrecorded) else set(self.values)
-        )
+        value_live = code.serde.value_shapes()
+        value_history = self.value_history
         if previous is not None and isinstance(previous.code, CodeRecord):
             history = previous.code.prune(history, code.migrations)
-            for source in previous.code.moved_away(code.migrations):
-                value_history.discard(source)
+            value_history = previous.code.prune_values(value_history, code.migrations)
         holds = {record.key: record.hold for record in self.records}
         return Baseline(
             events={
@@ -307,8 +357,16 @@ class Baseline:
                     for key in sorted(code.migrations.keys)
                 ),
                 live,
+                value_live,
             ),
-            values=frozenset(value_history | code.serde.value_identities()),
+            values={
+                **value_history,
+                **{
+                    identity: frozenset({shape})
+                    | (value_history.get(identity) or set())
+                    for identity, shape in value_live.items()
+                },
+            },
         )
 
     def held(self, key: MigrationKey, hold: Hold) -> Baseline:
@@ -332,6 +390,7 @@ class Baseline:
                     sorted((*others, MigrationRecord(key, hold)), key=lambda r: r.key)
                 ),
                 code.live,
+                code.value_live,
             ),
         )
 
@@ -376,7 +435,7 @@ class Baseline:
         """The version line of an older file, then one line per migration
         that only one baseline records."""
         lines: list[str] = []
-        if isinstance(self.values, ValuesUnrecorded):
+        if isinstance(self.values, (ValuesUnrecorded, ValueFieldsUnrecorded)):
             lines.append(f"~ version {self.values.version} -> {BASELINE_VERSION}")
         mine_keys, their_keys = self.recorded_keys, other.recorded_keys
         if isinstance(mine_keys, MigrationsUnrecorded):
@@ -391,14 +450,37 @@ class Baseline:
         return lines
 
     def _value_changes(self, other: Baseline) -> list[str]:
-        """One line per value identity that only one baseline records."""
-        if isinstance(other.values, ValuesUnrecorded):
+        """One line per value identity that only one baseline records, and
+        per recorded shape that differs."""
+        if not isinstance(other.values, Mapping):
             return []
-        mine = frozenset() if isinstance(self.values, ValuesUnrecorded) else self.values
-        return [
-            *(f"- value {i.label}" for i in sorted(mine - other.values)),
-            *(f"+ value {i.label}" for i in sorted(other.values - mine)),
+        mine, theirs = self.value_history, other.value_history
+        lines = [
+            *(f"- value {i.label}" for i in sorted(mine.keys() - theirs.keys())),
+            *(f"+ value {i.label}" for i in sorted(theirs.keys() - mine.keys())),
         ]
+        for identity in sorted(mine.keys() & theirs.keys()):
+            before = mine[identity] or frozenset()
+            after = theirs[identity] or frozenset()
+            lines.extend(
+                f"- value {identity.label} shape {s.text}"
+                for s in sorted(before - after)
+            )
+            lines.extend(
+                f"+ value {identity.label} shape {s.text}"
+                for s in sorted(after - before)
+            )
+        return lines
+
+    @property
+    def value_history(self) -> dict[ValueIdentity, Shapes]:
+        """Every recorded value class with its shapes. ``None`` for a class
+        that a baseline of version 5 recorded with no shape."""
+        if isinstance(self.values, ValuesUnrecorded):
+            return {}
+        if isinstance(self.values, ValueFieldsUnrecorded):
+            return dict.fromkeys(self.values.identities)
+        return dict(self.values)
 
     @property
     def history(self) -> Mapping[Identity, Fields]:
@@ -422,6 +504,37 @@ def _entry(identity: Identity, fields: Fields) -> dict[str, Any]:
     if fields is not None:
         entry["fields"] = sorted(fields)
     return entry
+
+
+def _value_entry(
+    identity: ValueIdentity, shapes: Shapes, live: ValueShape | None
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"module": identity.module, "name": identity.name}
+    if live is not None:
+        entry["live"] = live.template
+    earlier = sorted(s for s in shapes or () if s != live)
+    if earlier:
+        entry["earlier"] = [shape.template for shape in earlier]
+    return entry
+
+
+def _read_values(entries: list[dict[str, Any]], version: int) -> Values:
+    identities = [ValueIdentity(e["module"], e["name"]) for e in entries]
+    if version < 5:
+        return ValuesUnrecorded(version)
+    if version == 5:
+        return ValueFieldsUnrecorded(version, frozenset(identities))
+    return {
+        identity: frozenset(
+            ValueShape.read(template)
+            for template in (
+                *e.get("earlier", []),
+                *([e["live"]] if "live" in e else []),
+            )
+        )
+        or None
+        for identity, e in zip(identities, entries, strict=True)
+    }
 
 
 def _record_entry(record: MigrationRecord) -> dict[str, Any]:

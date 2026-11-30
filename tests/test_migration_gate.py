@@ -80,8 +80,8 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.base import BaseCheckpointSaver
 
 _NO_VALUES_LINE = (
-    "The committed baseline records no value class, so run this update on "
-    "code that moves no value class."
+    "The committed baseline records no value field, so run this update on "
+    "code that moves no value class and changes no value field."
 )
 
 
@@ -216,7 +216,7 @@ def describe_check():
                 (finding,) = check(target).findings
 
                 assert finding == BaselineStale(
-                    ("~ version 3 -> 5",), (), values_unrecorded=True
+                    ("~ version 3 -> 6",), (), values_unrecorded=True
                 )
 
         def when_the_baseline_records_no_value_class():

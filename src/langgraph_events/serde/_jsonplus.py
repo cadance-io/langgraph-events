@@ -76,12 +76,16 @@ _UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
+from langgraph_events.serde._value_shapes import ValueShape  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
+    FieldCodec,
     ValueRead,
     ValueReader,
     ValueScope,
 )
 from langgraph_events.serde.migrations._core import (  # noqa: E402
+    _TRANSFORM_ATTR,
+    _VALUE_SOURCES_ATTR,
     PROGRAM,
     TARGET_PLACEHOLDER,
     MigrationSet,
@@ -365,6 +369,26 @@ def _same_bytes(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return False
 
 
+def _encode_fields(fields: object) -> bytes:
+    """*fields* packed as LangGraph packs the fields of a value. LangGraph
+    writes an event inside a value as a plain dataclass record."""
+    return ormsgpack.packb(fields, default=_msgpack_default, option=_option)
+
+
+def _value_transform_remedy(exc: _CallableError) -> str:
+    """The second sentence of a failed value transform. A value has no
+    split, so the operation is a transform."""
+    op = exc.op
+    via = _callable_id(op.transform if isinstance(op, TransformFields) else op.select)
+    return (
+        f"The transform {op.module}:{op.qualname} via {via} "
+        f"must accept the fields of every era, including the fields that the "
+        f"current release writes, and return a dict that LangGraph can encode. "
+        f"Guard a key that can be absent or None. See 'Reshaping the fields of "
+        f"a value class' in docs/event-migrations.md."
+    )
+
+
 def _make_ext_hook(
     errors: list[str],
     fallback: Callable[[int, bytes], Any],
@@ -411,7 +435,33 @@ def _make_ext_hook(
     *values* reads every record that LangGraph owns. With no move and
     no *reads*, its hook is *fallback* itself.
     """
-    read_value = values.hook(fallback, reads, encode)
+
+    def revive_fields(payload: bytes) -> Any:  # noqa: ANN401 - any stored record
+        # LangGraph wrote the value, events inside it included, so its own
+        # hook reads the fields. Nested values were already reshaped.
+        return ormsgpack.unpackb(
+            payload, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
+        )
+
+    read_value = values.hook(
+        fallback, reads, FieldCodec(revive_fields, _encode_fields), encode
+    )
+
+    def _read_value(code: int, data: bytes) -> object:
+        try:
+            return read_value(code, data)
+        except _CallableError as exc:
+            if unresolved is not None:
+                # As for an event: a retirement or rewrite read degrades, so
+                # the plan refuses the thread with a reason.
+                placeholder = UnrevivedIdentity(exc.op.module, exc.op.qualname)
+                unresolved.append(placeholder)
+                return placeholder
+            errors.append(
+                f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
+                f"{exc}. {_value_transform_remedy(exc)}"
+            )
+            raise
 
     def _ext_hook(code: int, data: bytes) -> object:
         start = 0 if reads is None else len(reads)
@@ -470,7 +520,7 @@ def _make_ext_hook(
                 reformat=True,
             )
         if code != EXT_NAMESPACE_AWARE_EVENT:
-            return read_value(code, data)
+            return _read_value(code, data)
         return _revive(
             *ormsgpack.unpackb(
                 data, ext_hook=_ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
@@ -668,7 +718,14 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # event is always written under its own live identity.
         value_scope = ValueScope.reach(scope.values(), channel_types, values)
         client = _flatten_and_validate(
-            (*decorated, *value_scope.decorated_moves(), *migrations), scope
+            (
+                *decorated,
+                *value_scope.decorated_moves(),
+                *value_scope.decorated_transforms(),
+                *migrations,
+            ),
+            scope,
+            values=value_scope.classes,
         )
         if legacy_write:
             client.refuse_legacy_write()
@@ -681,7 +738,10 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # key set: the identities revivable with no migration at all.
         self._scope = scope
         self._value_scope = value_scope
-        self._value_reader = ValueReader.build(client.value_move_table)
+        value_scope.refuse_unplaced(client.value_transform_table)
+        self._value_reader = ValueReader.build(
+            client.value_move_table, client.value_transform_table
+        )
         self._live_identities = frozenset(scope)
         self._legacy_write = legacy_write
         self._oldest_historic = oldest_historic
@@ -700,13 +760,18 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 f"in events=.",
                 UnreachableMigrationWarning,
             )
-        for cls in self._unreached_value_classes():
-            warn_user(
-                f"{cls.__qualname__} is decorated with @migrate_value_from, but "
-                f"no event field or channel type of this serde reaches it, so "
-                f"its move does nothing. Pass it in values=.",
-                UnreachableMigrationWarning,
-            )
+        for decorator, identities in (
+            ("@migrate_value_from", self.unreached_value_moves()),
+            ("@transform_fields", self.unreached_value_transforms()),
+        ):
+            for identity in identities:
+                warn_user(
+                    f"{identity.label} is a value class decorated with "
+                    f"{decorator}, but no event field or channel type of this "
+                    f"serde reaches it, so the decorator does nothing. Pass it "
+                    f"in values=.",
+                    UnreachableMigrationWarning,
+                )
 
     @contextlib.contextmanager
     def tolerate_unresolved(self) -> Iterator[list[UnrevivedIdentity]]:
@@ -811,20 +876,75 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """Each value class this serde reaches."""
         return frozenset(self._value_scope.classes)
 
-    def _unreached_value_classes(self) -> list[type]:
-        """Each ``@migrate_value_from`` class that the walk does not reach."""
-        modules = {module for module, _qualname in self._scope}
-        return self._value_scope.unreached_siblings(modules)
+    def value_shapes(self) -> dict[ValueIdentity, ValueShape]:
+        """The stored shape of each value class this serde reaches. The
+        shape of an enum holds no field."""
+        return {
+            identity: ValueShape.of(cls)[0]
+            for identity, cls in self._value_scope.classes.items()
+        }
 
-    def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
-        """The identity of each ``@migrate_value_from`` class that this serde
-        does not reach, so that its move does nothing."""
+    def unverified_value_places(self) -> tuple[str, ...]:
+        """Each place in a pydantic dump whose stored fields a shape does
+        not hold, as ``<module>:<name> at <path>``."""
+        return tuple(
+            f"{identity.label} at {path}"
+            for identity, cls in sorted(self._value_scope.classes.items())
+            for path in ValueShape.of(cls)[1]
+        )
+
+    def _read_value_record(self, record: ormsgpack.Ext) -> Any:  # noqa: ANN401 - any stored fields
+        """The packed fields that LangGraph receives for the stored *record*
+        after every value migration.
+
+        Raises:
+            ValueError: when the read fails, with the message of the read.
+        """
+        received: list[bytes] = []
+
+        def spy(code: int, data: bytes) -> Any:  # noqa: ANN401 - any stored value
+            received.append(data)
+            return self._unpack_ext_hook(code, data)
+
+        errors: list[str] = []
+        hook = _make_ext_hook(
+            errors, spy, self._tables, self._scope, values=self._value_reader
+        )
+        try:
+            ormsgpack.unpackb(
+                ormsgpack.packb(record, option=_option),
+                ext_hook=hook,
+                option=ormsgpack.OPT_NON_STR_KEYS,
+            )
+        except ValueError as exc:
+            if errors:
+                raise ValueError(errors[-1]) from exc
+            raise
+        stored = ormsgpack.unpackb(
+            received[-1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+        )
+        return stored[2]
+
+    def _unreached_values(self, marker: str) -> tuple[ValueIdentity, ...]:
+        """Each value class with the decorator *marker* that this serde does
+        not reach, so that the decorator does nothing."""
+        modules = {module for module, _qualname in self._scope}
         return tuple(
             sorted(
                 ValueIdentity(cls.__module__, cls.__name__)
-                for cls in self._unreached_value_classes()
+                for cls in self._value_scope.unreached(marker, modules)
             )
         )
+
+    def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
+        """Each ``@transform_fields`` value class that this serde does not
+        reach, so that its transform does nothing."""
+        return self._unreached_values(_TRANSFORM_ATTR)
+
+    def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
+        """Each ``@migrate_value_from`` class that this serde does not
+        reach, so that its move does nothing."""
+        return self._unreached_values(_VALUE_SOURCES_ATTR)
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:
         """The init fields of every live event class this serde speaks for.

@@ -7,6 +7,7 @@ behind it.
 
 import annotationlib
 import dataclasses
+import enum
 import inspect
 import threading
 from typing import TYPE_CHECKING, Any
@@ -18,12 +19,17 @@ import ormsgpack
 # tripwire). Importing ``_jsonplus`` first means its LangGraph-drift smoke
 # fence runs before the line below, so the actionable error is still preserved.
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
-from langgraph.checkpoint.serde.jsonplus import EXT_CONSTRUCTOR_KW_ARGS, _option
+from langgraph.checkpoint.serde.jsonplus import (
+    EXT_CONSTRUCTOR_KW_ARGS,
+    EXT_PYDANTIC_V2,
+    _option,
+)
 
 from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
+from langgraph_events.serde._value_shapes import ValueShape, shape_problems
 from langgraph_events.serde._values import _is_pydantic_model
 from langgraph_events.serde.migrations._core import (
     _resolve_identity,
@@ -36,6 +42,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
+    from langgraph_events.serde.migrations._core import ValueIdentity
 
 
 def synthesize_legacy_payload(
@@ -125,6 +132,68 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
         f"LangGraph blocks {live.__qualname__}. "
         f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules"
     )
+
+
+def value_shape_failure(
+    serde: NamespaceAwareSerde,
+    identity: ValueIdentity,
+    live: type,
+    shapes: frozenset[ValueShape],
+) -> str | None:
+    """Why a stored value of *identity* loses a field, or lacks a required
+    one, when it revives as the live class *live*. ``None`` when each of
+    *shapes* passes.
+
+    Each payload of each shape goes through the real read path, value moves
+    and value transforms included. The shape of the current code is one of
+    them, so a transform that is not idempotent fails. Pydantic drops an
+    unknown field with no error, so the field names are judged, at each
+    place of a pydantic dump, not the construction.
+    """
+    if issubclass(live, enum.Enum):
+        return None
+    current = ValueShape.of(live)[0]
+    for shape in sorted(shapes):
+        label = (
+            "a value that the current release writes"
+            if shape == current
+            else f"a stored value of the recorded shape {shape.text}"
+        )
+        for payload in shape.payloads():
+            try:
+                fields = serde._read_value_record(
+                    _value_record(identity, live, payload)
+                )
+            except Exception as exc:  # report every failure, do not abort the sweep
+                return (
+                    f"The read of {label} raised {type(exc).__name__}: {exc}. The "
+                    f"gate sends None for each plain value and for each optional "
+                    f"class, so a transform must accept None"
+                )
+            problems = shape_problems(live, fields)
+            if problems:
+                return (
+                    f"After every migration, {label} does not fit: "
+                    f"{'. '.join(problems)}. LangGraph drops an unknown field "
+                    f"with no error. Add @transform_fields to {live.__qualname__}, "
+                    f"or make its transform return the live fields at each place. "
+                    f"See 'Reshaping the fields of a value class' in "
+                    f"docs/event-migrations.md"
+                )
+    return None
+
+
+def _value_record(
+    identity: ValueIdentity, live: type, fields: dict[str, Any]
+) -> ormsgpack.Ext:
+    """The record that LangGraph stores for a value of *identity*."""
+    payload: list[object] = [*identity, fields]
+    if not _is_pydantic_model(live):
+        return ormsgpack.Ext(
+            EXT_CONSTRUCTOR_KW_ARGS, ormsgpack.packb(payload, option=_option)
+        )
+    payload.append("model_validate_json")
+    return ormsgpack.Ext(EXT_PYDANTIC_V2, ormsgpack.packb(payload, option=_option))
 
 
 def _resolve_failure(
