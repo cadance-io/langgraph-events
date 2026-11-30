@@ -470,7 +470,14 @@ def _make_ext_hook(
                 reformat=True,
             )
         if code != EXT_NAMESPACE_AWARE_EVENT:
-            return read_value(code, data)
+            try:
+                return read_value(code, data)
+            except _CallableError as exc:
+                errors.append(
+                    f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
+                    f"{exc}. {_revival_remedy(exc.op.qualname, exc)}"
+                )
+                raise
         return _revive(
             *ormsgpack.unpackb(
                 data, ext_hook=_ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
@@ -668,7 +675,13 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # event is always written under its own live identity.
         value_scope = ValueScope.reach(scope.values(), channel_types, values)
         client = _flatten_and_validate(
-            (*decorated, *value_scope.decorated_moves(), *migrations), scope
+            (
+                *decorated,
+                *value_scope.decorated_moves(),
+                *value_scope.decorated_transforms(),
+                *migrations,
+            ),
+            scope,
         )
         if legacy_write:
             client.refuse_legacy_write()
@@ -681,7 +694,12 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # key set: the identities revivable with no migration at all.
         self._scope = scope
         self._value_scope = value_scope
-        self._value_reader = ValueReader.build(client.value_move_table)
+        self._value_reader = ValueReader.build(
+            client.value_move_table,
+            client.transform_table,
+            value_scope.value_transforms(client.transform_table, scope),
+            value_scope,
+        )
         self._live_identities = frozenset(scope)
         self._legacy_write = legacy_write
         self._oldest_historic = oldest_historic
@@ -705,6 +723,14 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 f"{cls.__qualname__} is decorated with @migrate_value_from, but "
                 f"no event field or channel type of this serde reaches it, so "
                 f"its move does nothing. Pass it in values=.",
+                UnreachableMigrationWarning,
+            )
+        for identity in self.unreached_value_transforms():
+            warn_user(
+                f"{identity.label} is a value class decorated with "
+                f"@transform_fields, but no event field or channel type of "
+                f"this serde reaches it, so its transform does nothing. Pass "
+                f"it in values=.",
                 UnreachableMigrationWarning,
             )
 
@@ -815,6 +841,17 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """Each ``@migrate_value_from`` class that the walk does not reach."""
         modules = {module for module, _qualname in self._scope}
         return self._value_scope.unreached_siblings(modules)
+
+    def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
+        """The identity of each ``@transform_fields`` value class that this
+        serde does not reach, so that its transform does nothing."""
+        modules = {module for module, _qualname in self._scope}
+        return tuple(
+            sorted(
+                ValueIdentity(cls.__module__, cls.__name__)
+                for cls in self._value_scope.unreached_transforms(modules)
+            )
+        )
 
     def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
         """The identity of each ``@migrate_value_from`` class that this serde
