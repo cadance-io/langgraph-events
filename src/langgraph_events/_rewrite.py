@@ -13,15 +13,11 @@ A delta channel is a ``DeltaChannel``. A checkpoint holds no value for
 it, or a snapshot of its full value. The step writes of the ancestors hold
 the rest. :func:`read_deltas` builds the full value of each delta
 channel from that history. :func:`snapshot_deltas` stores each full value
-in the checkpoint, so a later read of the checkpoint needs no ancestor.
+in a copy of the checkpoint, so a later read of the copy needs no ancestor.
 """
 
 from dataclasses import dataclass, field, fields, is_dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
-
-# LangGraph stores the full value of a ``DeltaChannel`` in this wrapper. It
-# is private to LangGraph, and ``serde/_jsonplus.py`` guards its import.
-from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langgraph_events._causes import dropped, resolve
 from langgraph_events._event import Event, Resumed
@@ -34,6 +30,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.base import (
         ChannelVersions,
         Checkpoint,
+        CheckpointMetadata,
         CheckpointTuple,
         DeltaChannelHistory,
     )
@@ -45,6 +42,13 @@ if TYPE_CHECKING:
         StoredRead,
         UnrevivedIdentity,
     )
+
+    _NextVersion = Callable[[Any, None], Any]
+    """``get_next_version`` of the saver."""
+
+_SNAPSHOT_COUNTERS = "counters_since_delta_snapshot"
+"""The metadata entry in which LangGraph counts, for each delta channel, the
+steps since its last snapshot. LangGraph drops the entry when it is empty."""
 
 _INTERRUPT_CHANNEL = "__interrupt__"
 """The pending-write channel the rewrite writes back in place."""
@@ -152,6 +156,7 @@ class RewritePlan:
 
     result: ThreadRewrite
     checkpoint: Checkpoint
+    metadata: CheckpointMetadata
     new_versions: dict[str, Any]
     interrupt_writes: tuple[tuple[str, str, Any], ...]
 
@@ -211,18 +216,84 @@ def read_deltas(
     return reads
 
 
-def snapshot_deltas(
-    checkpoint: Checkpoint, values: Mapping[str, Any], deltas: Iterable[str]
-) -> Checkpoint:
-    """A copy of *checkpoint* with the channel values *values*. Each channel
-    of *deltas* holds a snapshot of its full value in *values*, so a read of
-    the copy needs no ancestor.
+@dataclass(frozen=True)
+class ThreadRead:
+    """The latest checkpoint tuple of one thread, and what one read of it gave.
 
-    A saver stores a blob only for a channel with a new version. The caller
-    gives each channel of *deltas* a new version with :func:`bump_version`.
+    ``deltas`` is the :func:`read_deltas` of the checkpoint. The read ran
+    inside ``serde.tolerate_unresolved()`` and ``serde._record_reads()``.
+    ``unresolved`` and ``decoded`` are those two collectors. A serde other
+    than ``NamespaceAwareSerde`` fills neither.
     """
-    snapshots = {name: _DeltaSnapshot(values[name]) for name in deltas}
-    return _copy_checkpoint(checkpoint, {**values, **snapshots})
+
+    tup: CheckpointTuple
+    deltas: Mapping[str, DeltaRead]
+    unresolved: Sequence[UnrevivedIdentity]
+    decoded: Sequence[DecodedValue]
+
+    @property
+    def values(self) -> dict[str, Any]:
+        """The full value of each channel. The delta channels come first, as
+        in the state of the graph, so a refusal names ``events`` before a
+        channel that copies its entries."""
+        stored: dict[str, Any] = self.tup.checkpoint["channel_values"]
+        return {name: read.value for name, read in self.deltas.items()} | {
+            name: value for name, value in stored.items() if name not in self.deltas
+        }
+
+    @property
+    def records(self) -> list[StoredRead]:
+        """Each stored record that the read decoded."""
+        return [record for _value, records in self.decoded for record in records]
+
+    @property
+    def pending(self) -> list[tuple[str, str, Any]]:
+        """Each pending write of the checkpoint."""
+        return list(self.tup.pending_writes or ())
+
+
+def snapshot_deltas(
+    read: ThreadRead, values: Mapping[str, Any], next_version: _NextVersion
+) -> tuple[Checkpoint, CheckpointMetadata, dict[str, Any]]:
+    """A copy of the checkpoint of *read* with the channel values *values*,
+    its metadata, and the new version of each delta channel of *read*.
+
+    Each delta channel holds a snapshot of its full value in *values*, so a
+    read of the copy needs no ancestor. A saver stores a blob only for a
+    channel with a new version, so each snapshot gets one. The metadata
+    counts no step since the last snapshot for these channels, as LangGraph
+    writes it after a snapshot.
+    """
+    from langgraph_events.serde._jsonplus import _DeltaSnapshot  # noqa: PLC0415
+
+    snapshots = {name: _DeltaSnapshot(values[name]) for name in read.deltas}
+    checkpoint = _copy_checkpoint(read.tup.checkpoint, {**values, **snapshots})
+    versions = {
+        name: bump_version(checkpoint, name, next_version) for name in snapshots
+    }
+    metadata: dict[str, Any] = dict(read.tup.metadata)
+    counters = {
+        name: counter
+        for name, counter in (metadata.pop(_SNAPSHOT_COUNTERS, None) or {}).items()
+        if name not in snapshots
+    }
+    if counters:
+        metadata[_SNAPSHOT_COUNTERS] = counters
+    return checkpoint, cast("CheckpointMetadata", metadata), versions
+
+
+def snapshot_refusal(read: ThreadRead) -> str | None:
+    """Why a snapshot of *read* must not be stored, or ``None``.
+
+    The history refusals are those of :func:`plan_thread`. A store of the
+    snapshot encodes each value of the thread again. So a value class that
+    revived as raw data anywhere in *read* is also refused.
+    """
+    reason = _history_refusal(read.unresolved, read.values, read.pending)
+    labels = _lost_names(read.records, set())
+    if reason is None and labels:
+        reason = _raw_data_reason(labels, "the history of the thread")
+    return reason
 
 
 def validate_drop(
@@ -359,15 +430,20 @@ def _written_loss(
             return f"get_tuple() returned {place} as a copy, so no check can run"
         labels = _lost_names(records, drop_identities)
         if labels:
-            return (
-                f"{', '.join(labels)} in {place} reads back as raw data, so the "
-                f"write removes the class name or changes the value. Fix the "
-                f"class or add its live module to allowed_msgpack_modules, then "
-                f"rerun. To remove the "
-                f"value, see 'Removing a damaged value on purpose' in "
-                f"docs/event-migrations.md"
-            )
+            return _raw_data_reason(labels, place)
     return None
+
+
+def _raw_data_reason(labels: Sequence[str], place: str) -> str:
+    """The refusal of a write that stores the raw data of *labels* again."""
+    return (
+        f"{', '.join(labels)} in {place} reads back as raw data, so the "
+        f"write removes the class name or changes the value. Fix the "
+        f"class or add its live module to allowed_msgpack_modules, then "
+        f"rerun. To remove the "
+        f"value, see 'Removing a damaged value on purpose' in "
+        f"docs/event-migrations.md"
+    )
 
 
 def _interrupt_payloads(writes: Sequence[tuple[str, str, Any]]) -> list[Any]:
@@ -422,36 +498,27 @@ def _clear_resumed(entry: object, drop: tuple[type[Event], ...]) -> object:
 def plan_thread(
     *,
     thread_id: str,
-    tup: CheckpointTuple,
-    deltas: Mapping[str, DeltaRead],
-    unresolved: Sequence[UnrevivedIdentity],
-    decoded: Sequence[DecodedValue],
+    read: ThreadRead,
     serde: NamespaceAwareSerde,
     drop: tuple[type[Event], ...],
-    next_version: Callable[[Any, None], Any],
+    next_version: _NextVersion,
 ) -> ThreadRewrite | RewritePlan:
     """Decide what to do with one thread, and build the checkpoint to
     store when the answer is ``"rewrite"``.
 
-    *tup* and *deltas*, the :func:`read_deltas` of its checkpoint, were
-    read inside ``serde.tolerate_unresolved()`` and
-    ``serde._record_reads(decoded)``; *unresolved* and *decoded* are those
-    two collectors. This function runs after both blocks closed, so its
+    This function runs after the two blocks of *read* closed, so its
     verification reads are strict. ``drop`` matches the stored identity
     exactly, not the class hierarchy: the rule ``validate_drop`` and the
     byte scan apply.
     """
     from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
 
-    reads = [record for _value, records in decoded for record in records]
+    tup, deltas, decoded = read.tup, read.deltas, read.decoded
+    reads = read.records
     pairs = _migrated_pairs(reads)
     lost_values: tuple[str, ...] = ()
     stored: dict[str, Any] = tup.checkpoint["channel_values"]
-    # The delta channels come first, as in the state of the graph, so a
-    # refusal names ``events`` before a channel that copies its entries.
-    values = {name: read.value for name, read in deltas.items()} | {
-        name: value for name, value in stored.items() if name not in deltas
-    }
+    values = read.values
     dropped = _count_drops(values, drop)
     drop_identities = {(cls.__module__, cls.__qualname__) for cls in drop}
     present = any(read.resolved in drop_identities for read in reads)
@@ -459,8 +526,8 @@ def plan_thread(
     def refused(reason: str) -> ThreadRewrite:
         return ThreadRewrite(thread_id, "refused", pairs, dropped, reason, lost_values)
 
-    pending = list(tup.pending_writes or ())
-    reason = _history_refusal(unresolved, values, pending)
+    pending = read.pending
+    reason = _history_refusal(read.unresolved, values, pending)
     if reason is not None:
         return refused(reason)
     lost_values = _lost_names(reads, drop_identities)
@@ -475,8 +542,7 @@ def plan_thread(
     new_values, changed = _drop_from_log(values, drop)
     # A snapshot of each delta channel, so that no later read of this
     # checkpoint decodes the step writes that hold the old bytes.
-    checkpoint = snapshot_deltas(tup.checkpoint, new_values, deltas)
-    changed |= set(deltas)
+    checkpoint, metadata, snapshots = snapshot_deltas(read, new_values, next_version)
     built = frozenset(
         id(value)
         for read in reads
@@ -497,6 +563,7 @@ def plan_thread(
         built,
         moved,
         next_version,
+        snapshots,
     )
     reason = reason or _written_loss(
         decoded, drop_identities, stored, deltas, new_versions, interrupt_writes
@@ -506,6 +573,7 @@ def plan_thread(
     return RewritePlan(
         ThreadRewrite(thread_id, "rewrite", pairs, dropped, lost_values=lost_values),
         checkpoint=checkpoint,
+        metadata=metadata,
         new_versions=new_versions,
         interrupt_writes=interrupt_writes,
     )
@@ -686,15 +754,18 @@ def _verify_and_bump(
     forbidden: set[tuple[str, str]],
     built: frozenset[int],
     moved: frozenset[int],
-    next_version: Callable[[Any, None], Any],
+    next_version: _NextVersion,
+    snapshots: Mapping[str, Any],
 ) -> tuple[str | None, dict[str, Any]]:
     """Verify every value ``put`` will encode, and bump the version of
     each channel whose value changed, carries an event, or holds a value
     of *moved*. A saver stores a blob only for a bumped channel. *built*
-    holds the ``id()`` of each field value a migration built. Returns the
-    refusal reason, or ``None`` and the ``new_versions`` for ``put``."""
+    holds the ``id()`` of each field value a migration built. *snapshots*
+    holds the new version of each channel that :func:`snapshot_deltas`
+    bumped. Returns the refusal reason, or ``None`` and the ``new_versions``
+    for ``put``."""
     historic = set(serde._tables.rename_table)
-    new_versions: dict[str, Any] = {}
+    new_versions = dict(snapshots)
     for channel, value in checkpoint["channel_values"].items():
         where = f"channel {channel!r}"
         problem, identities = _verify_value(
@@ -702,6 +773,8 @@ def _verify_and_bump(
         )
         if problem is not None:
             return problem, {}
+        if channel in new_versions:
+            continue
         if channel in changed or identities or id(value) in moved:
             new_versions[channel] = bump_version(checkpoint, channel, next_version)
     for _task_id, channel, value in interrupt_writes:
@@ -818,7 +891,7 @@ def _copy_checkpoint(checkpoint: Checkpoint, values: dict[str, Any]) -> Checkpoi
 
 
 def bump_version(
-    checkpoint: Checkpoint, channel: str, next_version: Callable[[Any, None], Any]
+    checkpoint: Checkpoint, channel: str, next_version: _NextVersion
 ) -> str | int | float:
     """Give *channel* of *checkpoint* a new version, in place, and return it.
     Each node that saw the old version sees the new one."""

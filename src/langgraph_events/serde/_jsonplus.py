@@ -42,7 +42,9 @@ try:
         _msgpack_default,
         _option,
     )
-    from langgraph.checkpoint.serde.types import _DeltaSnapshot
+    from langgraph.checkpoint.serde.types import (
+        _DeltaSnapshot as _DeltaSnapshot,  # noqa: PLC0414 - re-export
+    )
 except ImportError as exc:  # pragma: no cover - smoke fence on LangGraph drift
     raise ImportError(
         "langgraph_events.serde.NamespaceAwareSerde depends on private "
@@ -783,7 +785,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         ``loads_typed`` call inside the block. So the caller knows which
         records each returned value holds.
 
-        For ``EventStore.plan_rewrite()`` and ``rewrite_store()`` only.
+        For the thread reads of ``EventStore`` only.
         Reentrant like :meth:`tolerate_unresolved`, and with the same
         per-instance-state caveat: do not read through this serde from
         another thread or task while the block is open.

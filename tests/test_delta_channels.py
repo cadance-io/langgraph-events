@@ -1,6 +1,8 @@
 """The delta channels store each step's writes, not the full list again."""
 
+import enum
 import sqlite3
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -21,7 +23,7 @@ from langgraph_events import (
 from langgraph_events.serde import NamespaceAwareSerde, migrate_from
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
 
     from langgraph.checkpoint.base import BaseCheckpointSaver
 
@@ -89,6 +91,20 @@ class Answered(IntegrationEvent):
     """The resume value that answers ``Gate``."""
 
 
+class Level(enum.StrEnum):
+    LOW = "low"
+    HIGH = "high"
+
+
+class Rated(IntegrationEvent):
+    level: Level = Level.LOW
+
+
+@on(Started)
+def _rate(event: Started) -> Rated:
+    return Rated(level=Level.HIGH)
+
+
 @pytest.fixture(params=["memory", "sqlite", "postgres"])
 def saver(request: pytest.FixtureRequest) -> Iterator[BaseCheckpointSaver]:
     """Each saver that the library supports, on a new empty store."""
@@ -102,6 +118,27 @@ def saver(request: pytest.FixtureRequest) -> Iterator[BaseCheckpointSaver]:
         from langgraph.checkpoint.postgres import PostgresSaver
 
         with PostgresSaver.from_conn_string(
+            request.getfixturevalue("postgres_url")
+        ) as postgres:
+            yield postgres
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+async def async_saver(
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[BaseCheckpointSaver]:
+    """Each async saver that the library supports, on a new empty store."""
+    if request.param == "memory":
+        yield MemorySaver()
+    elif request.param == "sqlite":
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as sqlite:
+            yield sqlite
+    else:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+        async with AsyncPostgresSaver.from_conn_string(
             request.getfixturevalue("postgres_url")
         ) as postgres:
             yield postgres
@@ -214,6 +251,27 @@ def _releases(saver: BaseCheckpointSaver) -> tuple[Any, Any, Any]:
     return release(_OldPlaced), release(renamed(_Placed)), release(_Retired)
 
 
+def _local_merge_build(saver: BaseCheckpointSaver) -> EventGraph:
+    """One build of a graph whose ``Reducer`` takes a local merge function.
+    Each call makes a new function, as each process of a release does."""
+
+    def merge(left: list[str], right: list[str]) -> list[str]:
+        return [*left, *right]
+
+    kept = Reducer[Started, str](
+        "kept", event_type=Started, fn=lambda e: [e.data], reducer=merge
+    )
+
+    @on(Asked)
+    def gate(event: Asked) -> Gate:
+        return Gate()
+
+    saver.serde = NamespaceAwareSerde(
+        events=(Started, Processed, Ended, Asked, Gate, Answered)
+    )
+    return EventGraph([_first, _second, gate], reducers=[kept], checkpointer=saver)
+
+
 def _fan_orders(saver: BaseCheckpointSaver) -> tuple[list[str], list[str]]:
     """One step of eight parallel handlers. Returns the handler of each
     ``Branched`` event in the order of the run, then in the order that a read
@@ -301,6 +359,22 @@ def describe_delta_channels():
             ]
             assert state["notes"] == ["0", "1", "2"]
 
+    def when_a_second_build_gives_a_Reducer_a_new_local_merge_function():
+        def it_resumes_the_thread_and_reads_each_contribution(
+            saver: BaseCheckpointSaver,
+        ):
+            first = _local_merge_build(saver)
+            first.invoke(Started(data="0"), config=_cfg("t"))
+            first.invoke(Asked(), config=_cfg("t"))
+            second = _local_merge_build(saver)
+            before = second.compiled.get_state(_cfg("t")).values["kept"]
+
+            second.resume(Answered(), config=_cfg("t"))
+            second.invoke(Started(data="1"), config=_cfg("t"))
+
+            assert before == ["0"]
+            assert second.compiled.get_state(_cfg("t")).values["kept"] == ["0", "1"]
+
     def when_a_message_reducer_channel_is_read_again():
         def it_keeps_the_id_of_each_message(saver: BaseCheckpointSaver):
             saver.serde = NamespaceAwareSerde(events=(Said, Replied))
@@ -339,6 +413,24 @@ def describe_rewrite_store():
             assert [live.rsplit(".", 1)[-1] for _stored, live in thread.migrated] == [
                 "_Placed"
             ]
+
+        def it_resets_the_snapshot_counter_of_each_delta_channel(
+            saver: BaseCheckpointSaver,
+        ):
+            old, migrating, _retired = _releases(saver)
+            _run_turns(old(), "t", turns=3)
+            before = saver.get_tuple(_cfg("t"))
+            assert before is not None
+            assert set(before.metadata["counters_since_delta_snapshot"]) == {
+                "events",
+                "causes",
+            }
+
+            migrating().event_store.rewrite_store(thread_ids=["t"])
+
+            after = saver.get_tuple(_cfg("t"))
+            assert after is not None
+            assert "counters_since_delta_snapshot" not in after.metadata
 
         def when_the_migration_is_retired():
             def it_reads_the_renamed_events(saver: BaseCheckpointSaver):
@@ -424,6 +516,17 @@ def describe_snapshot_checkpoint():
             ]
             assert values["notes"] == ["0", "1", "2"]
 
+        def it_resets_the_snapshot_counter_of_each_delta_channel(
+            saver: BaseCheckpointSaver,
+        ):
+            graph = _graph(saver)
+            _run_turns(graph, "t", turns=3)
+
+            tup = graph.event_store.snapshot_checkpoint(_cfg("t"))
+
+            assert tup is not None
+            assert "counters_since_delta_snapshot" not in tup.metadata
+
         def it_leaves_the_source_store_unchanged(saver: BaseCheckpointSaver):
             graph = _graph(saver)
             _run_turns(graph, "t", turns=3)
@@ -467,16 +570,46 @@ def describe_snapshot_checkpoint():
             with pytest.raises(ValueError, match="_OldPlaced"):
                 retired().event_store.snapshot_checkpoint(_cfg("t"))
 
+    def when_the_history_holds_a_value_class_that_revives_as_raw_data():
+        def it_raises_and_names_the_class(
+            saver: BaseCheckpointSaver, monkeypatch: pytest.MonkeyPatch
+        ):
+            saver.serde = NamespaceAwareSerde(events=(Started, Rated))
+            graph = EventGraph([_rate], checkpointer=saver)
+            graph.invoke(Started(data="x"), config=_cfg("t"))
+
+            class Narrowed(enum.StrEnum):
+                LOW = "low"
+
+            monkeypatch.setattr(sys.modules[__name__], "Level", Narrowed)
+
+            with pytest.raises(ValueError, match="Level in the history of the thread"):
+                graph.event_store.snapshot_checkpoint(_cfg("t"))
+
+    def when_the_default_serializer_revives_a_log_entry_as_raw_data():
+        def it_raises_and_names_the_channel(
+            saver: BaseCheckpointSaver, monkeypatch: pytest.MonkeyPatch
+        ):
+            graph = EventGraph([_rate], checkpointer=saver)
+            graph.invoke(Started(data="x"), config=_cfg("t"))
+            monkeypatch.delattr(sys.modules[__name__], "Rated")
+
+            with pytest.raises(ValueError, match="channel 'events' holds 1 entry"):
+                graph.event_store.snapshot_checkpoint(_cfg("t"))
+
     def when_the_caller_uses_the_async_method():
-        async def it_returns_the_same_channel_values():
-            graph = _graph(MemorySaver())
-            _run_turns(graph, "t", turns=2)
-            store = graph.event_store
+        async def it_reads_each_event_from_a_copy_of_the_result(
+            async_saver: BaseCheckpointSaver,
+        ):
+            graph = _graph(async_saver)
+            for turn in range(2):
+                await graph.ainvoke(Started(data=str(turn)), config=_cfg("t"))
 
-            tup = await store.asnapshot_checkpoint(_cfg("t"))
+            tup = await graph.event_store.asnapshot_checkpoint(_cfg("t"))
 
-            expected = store.snapshot_checkpoint(_cfg("t"))
-            assert (
-                tup.checkpoint["channel_values"]
-                == (expected.checkpoint["channel_values"])
-            )
+            copy = _graph(MemorySaver())
+            _copy_latest(tup, copy.compiled.checkpointer)
+            assert list(copy.get_state(_cfg("t")).events) == [
+                *_turn_events(0),
+                *_turn_events(1),
+            ]

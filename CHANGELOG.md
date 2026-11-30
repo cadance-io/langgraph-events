@@ -24,12 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `EventStore.snapshot_checkpoint(config)` and `asnapshot_checkpoint()` return the latest checkpoint of a thread with a snapshot of each delta channel. They write nothing. A store that holds only this checkpoint and its pending writes reads the full thread, and a paused thread resumes there.
+- `EventStore.snapshot_checkpoint(config)` and `asnapshot_checkpoint()` return the latest checkpoint of a thread with a snapshot of each delta channel. They write nothing. A store that holds only this checkpoint and its pending writes reads the full thread, and a paused thread resumes there. They raise `ValueError` when the thread holds a log entry that is not an event. Under `NamespaceAwareSerde`, they also raise for an identity that the serde cannot revive and for a value class that revives as raw data.
 - `NamespaceAwareSerde` encodes and decodes a snapshot of a `DeltaChannel` with its own hooks. So an event in a snapshot keeps its class, its namespace and its migrations.
 
 ### Changed
 
-- `plan_rewrite()`, `rewrite_store()` and `unrevivable_threads()` read the step writes that hold the delta channels of the latest checkpoint. A rewrite stores a snapshot of each delta channel in the latest checkpoint of each thread that it rewrites. A later read of the thread starts at the snapshot, so a retired migration is not needed for the old step writes. The rewrite does not apply the pending writes of the latest checkpoint, so a paused thread resumes with each write applied once.
+- `plan_rewrite()`, `rewrite_store()` and `unrevivable_threads()` read the step writes that hold the delta channels of the latest checkpoint. A rewrite stores a snapshot of each delta channel in the latest checkpoint of each thread that it rewrites. A later read of the thread starts at the snapshot, so a retired migration is not needed for the old step writes. The `counters_since_delta_snapshot` metadata of the checkpoint counts no step for a channel with a new snapshot, as after a snapshot of LangGraph. The rewrite does not apply the pending writes of the latest checkpoint, so a paused thread resumes with each write applied once.
 
 ### Fixed
 
