@@ -370,7 +370,7 @@ def describe_rewrite_store():
                 assert [thread.status for thread in report.threads] == ["unchanged"]
 
     def when_a_thread_is_paused_beside_a_completed_handler():
-        def it_resumes_with_each_event_once(saver: BaseCheckpointSaver):
+        def it_applies_each_pending_write_once(saver: BaseCheckpointSaver):
             old, migrating, retired = _releases(saver)
             graph = old()
             graph.invoke(Started(data="x"), config=_cfg("t"))
@@ -434,7 +434,7 @@ def describe_snapshot_checkpoint():
             assert saver.get_tuple(_cfg("t")) == before
 
         def when_the_thread_is_paused_beside_a_completed_handler():
-            def it_resumes_with_each_event_once(saver: BaseCheckpointSaver):
+            def it_applies_each_pending_write_once(saver: BaseCheckpointSaver):
                 release, _migrating, _retired = _releases(saver)
                 graph = release()
                 graph.invoke(Started(data="x"), config=_cfg("t"))
