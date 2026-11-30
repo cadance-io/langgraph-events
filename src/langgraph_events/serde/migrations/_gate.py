@@ -323,6 +323,29 @@ class ValueMoveOutOfScope:
 
 
 @dataclass(frozen=True)
+class ValueTransformOutOfScope:
+    """A value class with ``@transform_fields`` that the serde does not
+    reach."""
+
+    code: ClassVar[str] = "value-transform-out-of-scope"
+    identity: ValueIdentity
+
+    @property
+    def subject(self) -> str:
+        return self.identity.label
+
+    def lines(self, invocation: Invocation) -> tuple[str, ...]:
+        """The explanation, then the fix and the next command."""
+        return (
+            "The value class declares @transform_fields, but no event field or "
+            "channel type of the serde reaches it, so its transform does "
+            "nothing and a stored value keeps its old fields.",
+            f"Pass the class in values= of the serde, then run: "
+            f"{invocation.baseline_update()}",
+        )
+
+
+@dataclass(frozen=True)
 class UnrevivableValue:
     """A recorded value identity that LangGraph cannot rebuild as its live
     class: the allowlist blocks it, or a field is ``init=False``."""
@@ -401,6 +424,7 @@ Finding = (
     | AnonymousCallable
     | MigrationOutOfScope
     | ValueMoveOutOfScope
+    | ValueTransformOutOfScope
     | Uncovered
     | Unrevivable
     | UncoveredValue
@@ -492,6 +516,9 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
     )
     findings.extend(MigrationOutOfScope(i) for i in code.migrations_out_of_scope())
     findings.extend(ValueMoveOutOfScope(i) for i in code.serde.unreached_value_moves())
+    findings.extend(
+        ValueTransformOutOfScope(i) for i in code.serde.unreached_value_transforms()
+    )
     findings.extend(_coverage_and_revival(code, judged))
     findings.extend(_value_findings(code, judged))
     findings.extend(

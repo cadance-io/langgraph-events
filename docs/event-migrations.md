@@ -13,6 +13,7 @@ The table gives the effect of each change on a thread that already has a checkpo
 | Remove an event class | Its stored instances stay in the log, and no handler matches them. Under `NamespaceAwareSerde` a read of the thread raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Map the identity onto a tombstone. See [Recovering a delete-first deployment](retiring-interrupted.md#recovering-a-delete-first-deployment) |
 | Remove an `Interrupted` subclass | A paused thread holds a pending `__interrupt__` write that names the class. The write cannot revive. | `abandon()` each paused thread first. See [Retiring an Interrupted subclass](retiring-interrupted.md) |
 | Move, rename or delete a value class | A stored value names a class that no longer imports. LangGraph returns raw data or `None`, with no error. | Declare `@migrate_value_from`. To delete the class, see [Removing a damaged value on purpose](#removing-a-damaged-value-on-purpose) |
+| Drop, merge or retype a field of a dataclass or a pydantic value class | LangGraph calls the constructor with the stored fields. When the constructor refuses them, a pydantic model falls back to `model_construct`, which drops an unknown field with no error. | Declare `@transform_fields` on the value class. See [Reshaping the fields of a value class](#reshaping-the-fields-of-a-value-class) |
 | Remove a handler | An event that only the removed handler subscribed to is not delivered, and the run halts early. A thread paused inside the handler cannot resume. `resume()` raises `UnresumableError` by default. | Declare `@on(previously=...)`, or `abandon()` the paused thread |
 | Rename or move a handler | A thread paused inside the handler cannot resume. | Declare `@on(previously="old_name")`. See [Handler renames](#handler-renames) |
 | Rename or move an event class | Under `NamespaceAwareSerde` a read raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Declare `@migrate_from`. The [migration gate](migration-gate.md#the-migration-gate) reports an undeclared rename in CI |
@@ -505,7 +506,7 @@ Put `@transform_fields(...)` on each event class that stores the value. This for
 3. In release 2, delete `BLUE` and the transform, then run `baseline update --previous <file>`. The thread reads `None` in `color` and keeps `note`. For a deleted member, the recipe ends here. The class keeps its `values` entry.
 4. If you deleted a whole class, `check` now reports `uncovered-value`, because `values` is cumulative. Delete the entry of the class from `values` in the baseline file by hand, as for a tombstone. No command removes it. The gate then passes.
 
-A transform reaches only an event. To clear a channel that a reducer derives from events, replay the reducer while the member is back, and store the result:
+The transform above reaches only an event. To clear a channel that a reducer derives from events, replay the reducer while the member is back, and store the result:
 
 ```python
 ...  # checkpointer, config and latest_color come from your app
@@ -528,9 +529,74 @@ checkpointer.put(
 
 WARNING: if you skip the replay, the channel keeps the value, and the value is damaged again after release 2. A channel that no reducer derives from events has no such path, so a damaged value there stays refused until the class or member is back.
 
+## Reshaping the fields of a value class
+
+A value class can keep its name when one of its fields is dropped, merged or retyped. LangGraph revives a stored value with the constructor of the class and the stored fields. When a pydantic constructor refuses them, LangGraph falls back to `model_construct`, which drops an unknown field with no error. An event transform runs after this revive, so it cannot see the old field. Put `@transform_fields` on the value class itself:
+
+```python
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+from langgraph_events.serde import transform_fields
+
+
+def legacy_speed(fields: dict[str, Any]) -> dict[str, Any]:
+    if "express" in fields:  # tolerate a value that the current release wrote
+        fields["speed"] = "express" if fields.pop("express") else "standard"
+    return fields
+
+
+@transform_fields(legacy_speed)
+class Shipping(BaseModel):  # the old class had ``express: bool``
+    speed: Literal["standard", "express"]
+    address: str
+```
+
+1. Run `baseline update`. The baseline records the key `transform shop.orders:Shipping via shop.orders:legacy_speed` in `migrations`.
+2. Deploy. The serde runs the transform on the stored fields before LangGraph builds the class. This applies at any depth: in an event field, in a channel, in a dataclass and in the dump of another pydantic model.
+3. Run `rewrite --apply --expect <fingerprint>`. A changed field is a change, so the rewrite stores the new fields.
+4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
+
+The transform follows the rules of a class-stage [event transform](#dropping-merging-or-retyping-a-field):
+
+- It receives a copy of the stored fields. Each stored value in it is revived, for example a `UUID`, an enum member or a dataclass. A pydantic model inside the dump of a pydantic model is a plain `dict`, because the dump stores it that way.
+- The return value replaces the stored fields.
+- It must be idempotent, because it also reads the values that the current release writes.
+- It needs a stable name, and a class has one transform.
+- For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
+- A transform that raises, or returns a non-dict, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>` and a remedy.
+
+With a [move](#moving-a-value-class), the read relabels the old identity first. So the transform keys on the live class and runs on values from every era. A transform keyed on the old identity of a move is refused, because no live class or rename resolves it.
+
+A pydantic model stores each nested model as a plain `dict` in its dump, and the dump does not name the class of the dict. The serde finds the transformed class from the field annotations of the model:
+
+| Annotation of the field in a pydantic model | Effect |
+|---|---|
+| `T`, `T \| None` | The transform of `T` runs on the dict |
+| `list[T]`, `tuple[T, ...]`, `set[T]`, `frozenset[T]`, also with `\| None` | The transform of `T` runs on each dict |
+| Any other annotation that can hold `T`, for example `dict[str, T]` or `T \| Other` | `NamespaceAwareSerde` raises `ValueError` at construction and names the field |
+| A transformed dataclass, or a dataclass that holds a transformed class | `NamespaceAwareSerde` raises `ValueError` at construction. Only a pydantic model `T` is placed inside a dump |
+
+A dataclass and an event store each nested value as its own record, so these rules do not apply to them.
+
+`NamespaceAwareSerde` also raises `ValueError` at construction in these cases:
+
+| Case | Reason |
+|---|---|
+| `@transform_fields` on an enum or a `NamedTuple` | The stored record holds no field names |
+| A transform keyed on a class that is neither an event nor a value class that the serde reaches | The transform would never run. Reach the class from an event field or a channel type, or pass it in `values=` |
+| `legacy_write=True` | A transform runs on read and has no inverse. See [Rolling deploys](#rolling-deploys) |
+
+A value class with `@transform_fields` that the serde does not reach does nothing. The serde warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`.
+
+WARNING: the baseline records the name of a value class and no field. So `check` does not report a value field that changed with no transform, and its `revive` rule does not run a value transform. Test the transform on a stored value of the old shape. See [Testing your migrations](#testing-your-migrations).
+
+A read of a record whose bytes hold the module and the name of a transformed class, or of a model that holds one in its dump, revives the fields, runs the transform and encodes the result. This applies to the values that the current release writes too. The read of any other record pays one byte search.
+
 ## What is not migrated
 
-- **The fields of a non-Event payload**, such as a Pydantic model, a plain dataclass or a LangGraph `Interrupt` wrapper, go through LangGraph's default serde. A move of the class is migrated, see [Moving a value class](#moving-a-value-class). A change to its fields is not. An event nested inside `Interrupt.value` is migrated.
+- **The fields of a non-Event payload**, such as a Pydantic model, a plain dataclass or a LangGraph `Interrupt` wrapper, go through LangGraph's default serde. A move of the class is migrated, see [Moving a value class](#moving-a-value-class). A change to the fields of a dataclass or a pydantic model is migrated with `@transform_fields`, see [Reshaping the fields of a value class](#reshaping-the-fields-of-a-value-class). A change to the fields of any other class is not. An event nested inside `Interrupt.value` is migrated.
 - **A value class deleted with no successor** has no separate retirement operation. Keep the class, declare a move onto a class that replaces it, or follow [Removing a damaged value on purpose](#removing-a-damaged-value-on-purpose), which ends with a hand-deleted `values` entry.
 - **A reducer channel rename** is a LangGraph channel-routing concern. See [What changes safely](#what-changes-safely).
 - **A payload that `ormsgpack` refuses to encode** raises at the source, with no fallback. The library has no extension point for the encoder.
