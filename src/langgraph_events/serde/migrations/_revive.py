@@ -18,13 +18,17 @@ import ormsgpack
 # tripwire). Importing ``_jsonplus`` first means its LangGraph-drift smoke
 # fence runs before the line below, so the actionable error is still preserved.
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
-from langgraph.checkpoint.serde.jsonplus import EXT_CONSTRUCTOR_KW_ARGS, _option
+from langgraph.checkpoint.serde.jsonplus import (
+    EXT_CONSTRUCTOR_KW_ARGS,
+    EXT_PYDANTIC_V2,
+    _option,
+)
 
 from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
-from langgraph_events.serde._values import _is_pydantic_model
+from langgraph_events.serde._values import StoredFields, _is_pydantic_model
 from langgraph_events.serde.migrations._core import (
     _resolve_identity,
     _resolve_rename,
@@ -36,6 +40,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
+    from langgraph_events.serde.migrations._core import ValueIdentity
 
 
 def synthesize_legacy_payload(
@@ -125,6 +130,68 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
         f"LangGraph blocks {live.__qualname__}. "
         f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules"
     )
+
+
+def value_shape_failure(
+    serde: NamespaceAwareSerde,
+    identity: ValueIdentity,
+    live: type,
+    recorded: frozenset[str],
+) -> str | None:
+    """Why a stored value of *identity* reaches LangGraph with fields that
+    the live class *live* does not accept, or without a field it requires.
+    ``None`` when both stored shapes pass.
+
+    Two shapes go through the real read path, value moves and value
+    transforms included. The recorded shape holds a ``None`` for each field
+    the live class requires and for each recorded field it no longer
+    accepts. The live shape holds a ``None`` for each field the current
+    release writes, so a transform that is not idempotent fails. A pydantic
+    model drops an unknown field with no error, so the names are judged,
+    not the construction.
+    """
+    stored = StoredFields.of(live)
+    if not stored.accepted:
+        return None
+    shapes = (
+        (
+            "a stored value of the recorded shape",
+            stored.required | (recorded - stored.accepted),
+        ),
+        ("a value that the current release writes", stored.accepted),
+    )
+    for shape, names in shapes:
+        payload: list[object] = [*identity, dict.fromkeys(sorted(names))]
+        code = EXT_CONSTRUCTOR_KW_ARGS
+        if _is_pydantic_model(live):
+            code = EXT_PYDANTIC_V2
+            payload.append("model_validate_json")
+        record = ormsgpack.Ext(code, ormsgpack.packb(payload, option=_option))
+        try:
+            _value, fields = serde._read_value_record(record)
+        except Exception as exc:  # report every failure, do not abort the sweep
+            return (
+                f"The read of {shape} raised {type(exc).__name__}: {exc}. The "
+                f"gate sends None for each field, so a transform must accept "
+                f"None"
+            )
+        names_read = frozenset(fields) if isinstance(fields, dict) else frozenset()
+        extra = sorted(names_read - stored.accepted)
+        missing = sorted(stored.required - names_read)
+        problems = [
+            *([f"holds the fields {extra}, which it does not accept"] if extra else []),
+            *([f"lacks the required fields {missing}"] if missing else []),
+        ]
+        if problems:
+            return (
+                f"After every migration, {shape} reaches "
+                f"{live.__qualname__} and {' and '.join(problems)}. LangGraph "
+                f"drops an unknown field with no error. Add @transform_fields "
+                f"to {live.__qualname__}, or make its transform return the "
+                f"live fields. See 'Reshaping the fields of a value class' in "
+                f"docs/event-migrations.md"
+            )
+    return None
 
 
 def _resolve_failure(

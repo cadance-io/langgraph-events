@@ -79,7 +79,7 @@ def test_migration_gate() -> None:
 | `coverage` | `Uncovered` | A recorded identity has no live class and no migration. The finding names live classes with the same last name, a likely rename. | Add the migration, then `baseline update` |
 | `coverage` | `UncoveredValue` (`uncovered-value`) | A recorded value class is not defined at its identity, and no move names it. An import left at the old module does not cover it. The finding names a live class with the same name, a likely move. | Add `@migrate_value_from`, then `baseline update`. For a class that you deleted on purpose, follow [Removing a damaged value on purpose](event-migrations.md#removing-a-damaged-value-on-purpose) |
 | `revive` | `Unrevivable` | A synthesized payload of the recorded shape fails the real read path. | Add or fix the migration, then `baseline update` |
-| `revive` | `UnrevivableValue` (`unrevivable-value`) | LangGraph cannot rebuild a recorded value: its allowlist blocks the live class, for example because it names only the old module, or the dataclass constructor does not accept exactly the stored fields. | Fix the class or `allowed_msgpack_modules`, then `baseline update` |
+| `revive` | `UnrevivableValue` (`unrevivable-value`) | LangGraph cannot rebuild a recorded value: its allowlist blocks the live class, for example because it names only the old module, or the dataclass constructor does not accept exactly the stored fields. Or a stored shape of the value reaches LangGraph, after every value migration, with a field that the live class does not accept or without a field that it requires. The rule sends two shapes: one with each recorded field that the class no longer accepts, and one with each field that the current release writes. So a dropped field with no transform fails, and so does a transform that is not idempotent. | Fix the class or `allowed_msgpack_modules`, or add or fix `@transform_fields` on the value class, then `baseline update`. See [Reshaping the fields of a value class](event-migrations.md#reshaping-the-fields-of-a-value-class) |
 | `handlers` | `HandlerMissing` | A recorded handler node name has no live handler and no `@on(previously=...)` alias. | Declare the alias, then `baseline update` |
 | `release` | `SurvivedRelease` | The previous release shipped this migration, and the code still holds it. | Delete the migration, then `baseline update --previous` |
 
@@ -137,7 +137,7 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "events": [{"module": "myapp.orders", "qualname": "Order.Place.Placed",
               "fields": ["legacy_total", "order_id", "tracking"], "live": ["order_id", "tracking"]}],
   "retired": [{"module": "myapp.orders", "qualname": "Order.ApprovalRequired", "fields": ["order_id"]}],
@@ -145,7 +145,9 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
   "migrations": [{"label": "rename myapp.orders:Order.ApprovalRequired"},
                  {"label": "fill myapp.orders:Order.Place.Placed[tracking]",
                   "hold": {"reason": "a paused thread refuses the rewrite", "against": "lge-b1-3f0c2a9e41b7d655"}}],
-  "values": [{"module": "myapp.money", "name": "Currency"}]
+  "values": [{"module": "myapp.money", "name": "Currency", "fields": [], "live": []},
+             {"module": "myapp.orders", "name": "Shipping",
+              "fields": ["address", "express", "speed"], "live": ["address", "speed"]}]
 }
 ```
 
@@ -157,9 +159,9 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
 | `retired` | Every identity an update dropped from `events`, with the fields last recorded for it. No `fields` key when the last record predates version 3. An identity that is live again leaves `retired`. A retired identity must revive through a migration onto a surviving class or a tombstone |
 | `handlers` | The handler node names. An update rebuilds it. `EventGraph.resumable_node_names` returns each handler node name and each `@on(previously=...)` alias |
 | `migrations` | The label of every migration of your own that the code holds, and any hold. The framework migrations of the library are not in it |
-| `values` | Each value class that a checkpoint can store by name. Cumulative. It holds names and no shape, so a deleted enum member passes `check`. The `rewrite` plan names a thread that holds the member under `reads as raw data`. The plan does not fail, and its verdict can stay `clean` |
+| `values` | Each value class that a checkpoint can store by name. Cumulative. `fields` holds every field name that a release stored, and `live` the field names of the current class, as for an event. An enum records no field. A value has no field list when a version 5 file recorded it and the code no longer reaches it. A value transform that the previous release shipped and the code dropped resets `fields` to `live`. An enum member is not a field, so a deleted member passes `check`. The `rewrite` plan names a thread that holds the member under `reads as raw data`. The plan does not fail, and its verdict can stay `clean` |
 
-`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1, 2, 3 or 4 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 5. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values. So the gate cannot see a value class that moved before the first version 5 baseline. Write the version 5 baseline on the old code first.
+`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1 to 5 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 6. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values, and a file of version 5 recorded no value fields. So the gate cannot see a value class that moved, or a value field that changed, before the first version 6 baseline. Write the version 6 baseline on the old code first.
 
 ## Lifecycle of a read-time migration
 

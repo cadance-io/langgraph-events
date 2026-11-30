@@ -392,7 +392,8 @@ class EventStore:
                 tup = self._checkpointer.get_tuple(config)
         except Exception as exc:
             raise RuntimeError(
-                f"{method}() could not read thread {thread_id!r}'s checkpoint: {exc}"
+                f"{method}() could not read the checkpoint of thread "
+                f"{thread_id!r}: {exc}"
             ) from exc
         return tup, list(unresolved)
 
@@ -407,7 +408,8 @@ class EventStore:
                 tup = await self._checkpointer.aget_tuple(config)
         except Exception as exc:
             raise RuntimeError(
-                f"{method}() could not read thread {thread_id!r}'s checkpoint: {exc}"
+                f"{method}() could not read the checkpoint of thread "
+                f"{thread_id!r}: {exc}"
             ) from exc
         return tup, list(unresolved)
 

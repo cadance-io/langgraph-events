@@ -7,6 +7,7 @@ command, rendered with the caller's own arguments.
 
 import shlex
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -26,6 +27,7 @@ from langgraph_events.serde.migrations._core import (
 from langgraph_events.serde.migrations._revive import (
     revival_failure,
     value_revival_failure,
+    value_shape_failure,
 )
 
 if TYPE_CHECKING:
@@ -113,8 +115,9 @@ class BaselineStale:
     ``changed`` pairs each deleted key with a new key of the code of the
     same kind on the same identity: the key of one migration can have
     changed, for example when a factory argument changed.
-    ``values_unrecorded`` is true for a committed file of version 1 to 4,
-    which never recorded values. A version 5 file with an empty list is false.
+    ``values_unrecorded`` is true for a committed file of version 1 to 5,
+    which recorded no value field. A version 6 file with an empty list is
+    false.
     """
 
     code: ClassVar[str] = "baseline-stale"
@@ -133,8 +136,9 @@ class BaselineStale:
         changes = tuple(f"  {change}" for change in self.changes)
         values = (
             (
-                "The committed baseline records no value class, so run this "
-                "update on code that moves no value class.",
+                "The committed baseline records no value field, so run this "
+                "update on code that moves no value class and changes no value "
+                "field.",
             )
             if self.values_unrecorded
             else ()
@@ -508,7 +512,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
                 committed.changes_to(want),
                 deleted,
                 _changed(deleted, committed, code),
-                values_unrecorded=isinstance(committed.values, ValuesUnrecorded),
+                values_unrecorded=not isinstance(committed.values, Mapping),
             )
         )
     findings.extend(
@@ -680,7 +684,7 @@ def _value_findings(
     moves = code.serde._client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
-    for identity in sorted(judged.values):
+    for identity, fields in sorted(judged.value_history.items()):
         live = moves.get(identity) or live_value_class(*identity)
         if live is None:
             findings.append(
@@ -693,6 +697,8 @@ def _value_findings(
             )
             continue
         failure = value_revival_failure(code.serde, live)
+        if failure is None and fields is not None:
+            failure = value_shape_failure(code.serde, identity, live, fields)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
     return findings

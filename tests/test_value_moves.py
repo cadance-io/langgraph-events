@@ -1184,11 +1184,13 @@ def describe_baseline_values():
             update_baseline(MigrationTarget(graph=_plain_graph, baseline=path))
 
             raw = json.loads(path.read_text())
-            assert raw["version"] == 5
+            assert raw["version"] == 6
+            card = ["priority", "ref_id"]
+            ref = ["id", "priority", "tags"]
             assert raw["values"] == [
-                {"module": _HERE, "name": "Card"},
-                {"module": _HERE, "name": "Priority"},
-                {"module": _HERE, "name": "Ref"},
+                {"module": _HERE, "name": "Card", "fields": card, "live": card},
+                {"module": _HERE, "name": "Priority", "fields": [], "live": []},
+                {"module": _HERE, "name": "Ref", "fields": ref, "live": ref},
             ]
 
     def when_the_baseline_is_version_4():
@@ -1204,7 +1206,7 @@ def describe_baseline_values():
             report = check(target)
 
             stale = [f for f in report.findings if isinstance(f, BaselineStale)]
-            assert "~ version 4 -> 5" in stale[0].changes
+            assert "~ version 4 -> 6" in stale[0].changes
 
         def when_it_is_the_previous_baseline():
             def it_runs_the_release_rule(tmp_path: Path):
