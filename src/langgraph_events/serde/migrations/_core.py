@@ -2107,7 +2107,7 @@ def replay_reducer[V](reducer: _Replayable[V], events: Iterable[Event]) -> V:
 
     The library does not iterate the checkpointer for you — saver
     semantics vary across MemorySaver / Sqlite / Postgres. Read the event
-    log through the graph. The ``events`` channel is an append channel, so
+    log through the graph. The ``events`` channel is a delta channel, so
     ``channel_values`` of a stored checkpoint does not hold it. Typical
     recipe::
 

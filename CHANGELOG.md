@@ -9,31 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-`events`, `causes` and each `Reducer` channel are now append channels: each is a LangGraph `DeltaChannel`. A checkpoint stores the writes of its step for such a channel, not the full list again. Before, each checkpoint stored the full list again, so the storage of a thread grew with the square of its length. See [Append channels](docs/reducers.md#append-channels).
+`events`, `causes` and each `Reducer` channel are now delta channels: each is a LangGraph `DeltaChannel`. A checkpoint stores the writes of its step for such a channel, not the full list again. Before, each checkpoint stored the full list again, so the storage of a thread grew with the square of its length. See [Delta channels](docs/reducers.md#delta-channels).
 
 | Before | Now | Fix |
 |---|---|---|
 | A checkpoint held the full value of `events`, `causes` and each `Reducer` channel, `message_reducer` too | A checkpoint holds no value for these channels, or a snapshot. The step writes of its ancestors hold the rest. `graph.get_state()` and each handler parameter give the full value, as before | Read these channels through the graph, not through `get_tuple().checkpoint["channel_values"]`. The `replay_reducer` recipes read `graph.get_state(config).events` |
-| An older release could read a checkpoint of a newer release that changed no event class | WARNING: the switch is one-way. A release before this one reads each append channel of a new checkpoint as empty, with no error | Back up the store before the upgrade. To roll back, restore that backup. A thread that an older release stored needs no migration |
-| A copy of the latest checkpoint row and its blobs held the full thread | The copy loses the append channels | Copy the result of `graph.event_store.snapshot_checkpoint(config)` |
-| `prune(strategy="keep_latest")` of a saver kept a readable thread | LangGraph refuses it with `NotImplementedError` on a thread with an append channel. A delete by hand of the older checkpoints or of their `checkpoint_writes` rows empties each append channel, with no error | Do not prune the checkpoints of a thread. The storage no longer grows with the square of the length |
+| An older release could read a checkpoint of a newer release that changed no event class | WARNING: the switch is one-way. A release before this one reads each delta channel of a new checkpoint as empty, with no error | Back up the store before the upgrade. To roll back, restore that backup. A thread that an older release stored needs no migration |
+| A copy of the latest checkpoint row and its blobs held the full thread | The copy loses the delta channels | Copy the result of `graph.event_store.snapshot_checkpoint(config)` |
+| `prune(strategy="keep_latest")` of a saver kept a readable thread | LangGraph refuses it with `NotImplementedError` on a thread with a delta channel. A delete by hand of the older checkpoints or of their `checkpoint_writes` rows empties each delta channel, with no error | Do not prune the checkpoints of a thread. The storage no longer grows with the square of the length |
 | A run stored the whole event log again, so one step under a new release stored each old event under its live identity | A run stores only its new events. An old event keeps its stored bytes until a rewrite, also on a thread that runs each day | Run `rewrite --apply` before you retire a read-time migration, as for a thread at rest. `plan_rewrite()` reports each such thread |
 | `langgraph>=0.2.0`, `langgraph-checkpoint>=4.0.3`, `langgraph-checkpoint-postgres>=3.1.2`, `langgraph-checkpoint-sqlite>=3.1.1` | `langgraph>=1.2.14`, `langgraph-checkpoint>=4.3.0`, `langgraph-checkpoint-postgres>=3.2.0`, `langgraph-checkpoint-sqlite>=3.1.2`. An older checkpoint release or sqlite saver replays the writes of parallel handlers in another order than the run | Upgrade the four packages together |
 | Under LangGraph's default serializer, a class that no longer imports, or that no longer takes its stored fields, revived as `None` | `langgraph-checkpoint` 4.3 revives it as raw data: a `dict` of its stored fields. The refusal of `rewrite` for such an entry in `events` says `revives as dict` | None. `NamespaceAwareSerde` still raises `Cannot revive` for an event |
-| A custom saver had three rules for a rewrite | It has a fourth rule: `get_tuple()` returns the pending writes of a checkpoint in the order of `writes_sort_key`. LangGraph rebuilds each append channel from them | See [Checkpointers](docs/migration-gate.md#checkpointers) |
+| A custom saver had three rules for a rewrite | It has a fourth rule: `get_tuple()` returns the pending writes of a checkpoint in the order of `writes_sort_key`. LangGraph rebuilds each delta channel from them | See [Checkpointers](docs/migration-gate.md#checkpointers) |
 
 ### Added
 
-- `EventStore.snapshot_checkpoint(config)` and `asnapshot_checkpoint()` return the latest checkpoint of a thread with a snapshot of each append channel. They write nothing. A store that holds only this checkpoint and its pending writes reads the full thread, and a paused thread resumes there.
+- `EventStore.snapshot_checkpoint(config)` and `asnapshot_checkpoint()` return the latest checkpoint of a thread with a snapshot of each delta channel. They write nothing. A store that holds only this checkpoint and its pending writes reads the full thread, and a paused thread resumes there.
 - `NamespaceAwareSerde` encodes and decodes a snapshot of a `DeltaChannel` with its own hooks. So an event in a snapshot keeps its class, its namespace and its migrations.
 
 ### Changed
 
-- `plan_rewrite()`, `rewrite_store()` and `unrevivable_threads()` read the step writes that hold the append channels of the latest checkpoint. A rewrite stores a snapshot of each append channel in the latest checkpoint of each thread that it rewrites. A later read of the thread starts at the snapshot, so a retired migration is not needed for the old step writes. The rewrite does not apply the pending writes of the latest checkpoint, so a paused thread resumes with each write applied once.
+- `plan_rewrite()`, `rewrite_store()` and `unrevivable_threads()` read the step writes that hold the delta channels of the latest checkpoint. A rewrite stores a snapshot of each delta channel in the latest checkpoint of each thread that it rewrites. A later read of the thread starts at the snapshot, so a retired migration is not needed for the old step writes. The rewrite does not apply the pending writes of the latest checkpoint, so a paused thread resumes with each write applied once.
 
 ### Fixed
 
-- `restore` no longer refuses a backup with `names N blob versions that checkpoint_blobs no longer holds` after a rewrite of a thread with an append channel. An append channel with no snapshot at the checkpoint has no blob.
+- `restore` no longer refuses a backup with `names N blob versions that checkpoint_blobs no longer holds` after a rewrite of a thread with a delta channel. A delta channel with no snapshot at the checkpoint has no blob.
 
 ## [0.57.0] - 2026-11-24
 

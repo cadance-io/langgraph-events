@@ -12,7 +12,7 @@ The live set is the latest checkpoint of each thread in each checkpoint
 namespace, and the pending writes of that checkpoint. The rewrite
 overwrites only these rows. It stores each changed channel under a new
 blob version and keeps the old version, so the blobs need no copy. It
-leaves the step writes of the ancestors, which hold the append channels,
+leaves the step writes of the ancestors, which hold the delta channels,
 so they need no copy.
 
 A backup through ``get_tuple()`` cannot work: the serde migrates each
@@ -110,12 +110,12 @@ SELECT (SELECT count(*) FROM {checkpoints}) AS kept_checkpoints,
 # inline, and a consumed channel has no value. So the check covers each
 # version that the restore changes and that needs a blob.
 #
-# An append channel with no snapshot at the checkpoint is also absent, and
+# A delta channel with no snapshot at the checkpoint is also absent, and
 # it has no blob: the step writes of the ancestors hold its value. LangGraph
 # counts the steps of such a channel since its last snapshot in the
 # ``counters_since_delta_snapshot`` metadata of the checkpoint. So an absent
 # channel with a counter needs no blob. A checkpoint that a release before
-# the append channels stored has no counter, so its blob stays checked.
+# the delta channels stored has no counter, so its blob stays checked.
 _MISSING_BLOBS_SQL = """
 SELECT count(*) AS missing FROM (
     SELECT DISTINCT b.thread_id, b.checkpoint_ns, v.channel, v.version

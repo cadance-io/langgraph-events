@@ -204,7 +204,7 @@ def read_payloads(graph: EventGraph, config: dict[str, Any]) -> list[bytes]:
     decodes.
 
     The read covers the checkpoint, its pending writes, and the step writes
-    that hold its append channels.
+    that hold its delta channels.
     """
     from langgraph.channels.delta import DeltaChannel
 

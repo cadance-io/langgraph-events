@@ -6,7 +6,7 @@ of the same id, or that ``put_writes`` replaces an ``__interrupt__`` write.
 The two flags turn each promise off.
 
 The saver has no ``get_delta_channel_history`` of its own. The base class
-walks ``get_tuple()`` for the append channels, so ``get_tuple()`` returns
+walks ``get_tuple()`` for the delta channels, so ``get_tuple()`` returns
 the pending writes in the order of ``writes_sort_key``, as LangGraph asks.
 """
 

@@ -9,10 +9,10 @@ module owns the pure step in between: decide whether the thread needs a
 write, drop the stored events the caller named, and build the
 checkpoint the graph will store. It never touches a store.
 
-An append channel is a ``DeltaChannel``. A checkpoint holds no value for
+A delta channel is a ``DeltaChannel``. A checkpoint holds no value for
 it, or a snapshot of its full value. The step writes of the ancestors hold
-the rest. :func:`read_appends` builds the full value of each append
-channel from that history. :func:`snapshot_appends` stores each full value
+the rest. :func:`read_deltas` builds the full value of each delta
+channel from that history. :func:`snapshot_deltas` stores each full value
 in the checkpoint, so a later read of the checkpoint needs no ancestor.
 """
 
@@ -157,12 +157,12 @@ class RewritePlan:
 
 
 @dataclass(frozen=True)
-class AppendRead:
-    """The full value of one append channel at one checkpoint.
+class DeltaRead:
+    """The full value of one delta channel at one checkpoint.
 
     ``sources`` holds each stored value that the read decoded to build
     ``value``, oldest first: the seed, then each step write. The seed is a
-    snapshot, or the full list that a release before the append channels
+    snapshot, or the full list that a release before the delta channels
     stored.
     """
 
@@ -170,10 +170,10 @@ class AppendRead:
     sources: tuple[Any, ...]
 
 
-def appends_to_replay(
+def deltas_to_replay(
     specs: Mapping[str, DeltaChannel[Any]], checkpoint: Checkpoint
 ) -> list[str]:
-    """Each append channel whose value at *checkpoint* is in the step writes
+    """Each delta channel whose value at *checkpoint* is in the step writes
     of its ancestors. A channel with no version was never written."""
     return [
         name
@@ -183,45 +183,45 @@ def appends_to_replay(
     ]
 
 
-def read_appends(
+def read_deltas(
     specs: Mapping[str, DeltaChannel[Any]],
     checkpoint: Checkpoint,
     histories: Mapping[str, DeltaChannelHistory],
-) -> dict[str, AppendRead]:
-    """The full value of each written append channel at *checkpoint*.
+) -> dict[str, DeltaRead]:
+    """The full value of each written delta channel at *checkpoint*.
 
     *histories* is the answer of ``get_delta_channel_history`` of the saver
-    for :func:`appends_to_replay`. It holds no pending write of *checkpoint*
+    for :func:`deltas_to_replay`. It holds no pending write of *checkpoint*
     itself. Such a write belongs to the next step, and a resume applies it.
     """
-    reads: dict[str, AppendRead] = {}
+    reads: dict[str, DeltaRead] = {}
     for name, spec in specs.items():
         if name not in checkpoint["channel_versions"]:
             continue
         if name in checkpoint["channel_values"]:
             stored = checkpoint["channel_values"][name]
-            reads[name] = AppendRead(spec.from_checkpoint(stored).get(), (stored,))
+            reads[name] = DeltaRead(spec.from_checkpoint(stored).get(), (stored,))
             continue
         history = histories[name]
         seed = (history["seed"],) if "seed" in history else ()
         channel = spec.from_checkpoint(seed[0] if seed else spec.typ())
         channel.replay_writes(history["writes"])
         writes = tuple(value for _task_id, _channel, value in history["writes"])
-        reads[name] = AppendRead(channel.get(), (*seed, *writes))
+        reads[name] = DeltaRead(channel.get(), (*seed, *writes))
     return reads
 
 
-def snapshot_appends(
-    checkpoint: Checkpoint, values: Mapping[str, Any], appends: Iterable[str]
+def snapshot_deltas(
+    checkpoint: Checkpoint, values: Mapping[str, Any], deltas: Iterable[str]
 ) -> Checkpoint:
     """A copy of *checkpoint* with the channel values *values*. Each channel
-    of *appends* holds a snapshot of its full value in *values*, so a read of
+    of *deltas* holds a snapshot of its full value in *values*, so a read of
     the copy needs no ancestor.
 
     A saver stores a blob only for a channel with a new version. The caller
-    gives each channel of *appends* a new version with :func:`bump_version`.
+    gives each channel of *deltas* a new version with :func:`bump_version`.
     """
-    snapshots = {name: _DeltaSnapshot(values[name]) for name in appends}
+    snapshots = {name: _DeltaSnapshot(values[name]) for name in deltas}
     return _copy_checkpoint(checkpoint, {**values, **snapshots})
 
 
@@ -301,8 +301,8 @@ def _records_of(
 def _source_records(
     source: object, decoded: Sequence[DecodedValue]
 ) -> list[StoredRead] | None:
-    """The reads of the decode that returned *source*, a stored value of an
-    append channel. A saver that stores the checkpoint in one blob decodes
+    """The reads of the decode that returned *source*, a stored value of a
+    delta channel. A saver that stores the checkpoint in one blob decodes
     the seed inside that blob. Then the reads of the blob stand for it."""
     records = _records_of(source, decoded)
     if records is not None:
@@ -321,21 +321,21 @@ def _written_loss(
     decoded: Sequence[DecodedValue],
     drop_identities: set[tuple[str, str]],
     values: dict[str, Any],
-    appends: Mapping[str, AppendRead],
+    deltas: Mapping[str, DeltaRead],
     written_channels: Iterable[str],
     interrupt_writes: Sequence[tuple[str, str, Any]],
 ) -> str | None:
     """Why a value that this rewrite stores loses a class name, or ``None``.
 
     *values* holds the stored channel values of the checkpoint. The rewrite
-    stores an append channel from each source of its read in *appends*.
+    stores a delta channel from each source of its read in *deltas*.
 
     A saver that stores the checkpoint in one blob writes every channel. A
     bare scalar can bypass the serde, and it holds no class. Any other
     written value that the serde did not decode is refused.
     """
     places: list[tuple[str, object]] = [
-        (f"channel {c!r}", values[c]) for c in written_channels if c not in appends
+        (f"channel {c!r}", values[c]) for c in written_channels if c not in deltas
     ]
     for value, _records in decoded:
         if isinstance(value, dict) and value.get("channel_values") is values:
@@ -343,8 +343,8 @@ def _written_loss(
     sources = [
         (f"channel {c!r}", source)
         for c in written_channels
-        if c in appends
-        for source in appends[c].sources
+        if c in deltas
+        for source in deltas[c].sources
     ]
     pending = [(f"the pending {w[1]} write", w[2]) for w in interrupt_writes]
     read = [
@@ -423,7 +423,7 @@ def plan_thread(
     *,
     thread_id: str,
     tup: CheckpointTuple,
-    appends: Mapping[str, AppendRead],
+    deltas: Mapping[str, DeltaRead],
     unresolved: Sequence[UnrevivedIdentity],
     decoded: Sequence[DecodedValue],
     serde: NamespaceAwareSerde,
@@ -433,7 +433,7 @@ def plan_thread(
     """Decide what to do with one thread, and build the checkpoint to
     store when the answer is ``"rewrite"``.
 
-    *tup* and *appends*, the :func:`read_appends` of its checkpoint, were
+    *tup* and *deltas*, the :func:`read_deltas` of its checkpoint, were
     read inside ``serde.tolerate_unresolved()`` and
     ``serde._record_reads(decoded)``; *unresolved* and *decoded* are those
     two collectors. This function runs after both blocks closed, so its
@@ -447,10 +447,10 @@ def plan_thread(
     pairs = _migrated_pairs(reads)
     lost_values: tuple[str, ...] = ()
     stored: dict[str, Any] = tup.checkpoint["channel_values"]
-    # The append channels come first, as in the state of the graph, so a
+    # The delta channels come first, as in the state of the graph, so a
     # refusal names ``events`` before a channel that copies its entries.
-    values = {name: read.value for name, read in appends.items()} | {
-        name: value for name, value in stored.items() if name not in appends
+    values = {name: read.value for name, read in deltas.items()} | {
+        name: value for name, value in stored.items() if name not in deltas
     }
     dropped = _count_drops(values, drop)
     drop_identities = {(cls.__module__, cls.__qualname__) for cls in drop}
@@ -473,10 +473,10 @@ def plan_thread(
 
     interrupt_writes = tuple(w for w in pending if w[1] == _INTERRUPT_CHANNEL)
     new_values, changed = _drop_from_log(values, drop)
-    # A snapshot of each append channel, so that no later read of this
+    # A snapshot of each delta channel, so that no later read of this
     # checkpoint decodes the step writes that hold the old bytes.
-    checkpoint = snapshot_appends(tup.checkpoint, new_values, appends)
-    changed |= set(appends)
+    checkpoint = snapshot_deltas(tup.checkpoint, new_values, deltas)
+    changed |= set(deltas)
     built = frozenset(
         id(value)
         for read in reads
@@ -499,7 +499,7 @@ def plan_thread(
         next_version,
     )
     reason = reason or _written_loss(
-        decoded, drop_identities, stored, appends, new_versions, interrupt_writes
+        decoded, drop_identities, stored, deltas, new_versions, interrupt_writes
     )
     if reason is not None:
         return refused(reason)

@@ -1,4 +1,4 @@
-"""The append channels store each step's writes, not the full list again."""
+"""The delta channels store each step's writes, not the full list again."""
 
 import sqlite3
 from typing import TYPE_CHECKING, Any
@@ -232,7 +232,7 @@ def _type_names(graph: EventGraph, tid: str) -> list[str]:
     return [type(event).__name__ for event in graph.get_state(_cfg(tid)).events]
 
 
-def describe_append_channels():
+def describe_delta_channels():
     def when_a_thread_runs_many_turns():
         def it_reads_back_each_event_in_order(saver: BaseCheckpointSaver):
             graph = _graph(saver)
@@ -279,7 +279,7 @@ def describe_append_channels():
                 assert sorted(ran) == [f"fan_{index}" for index in range(8)]
                 assert stored == ran
 
-    def when_a_release_before_the_append_channels_stored_the_thread():
+    def when_a_release_before_the_delta_channels_stored_the_thread():
         def it_keeps_the_stored_events_and_appends_the_new_events(
             saver: BaseCheckpointSaver,
         ):

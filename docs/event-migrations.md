@@ -350,7 +350,7 @@ rebuilt = replay_reducer(my_reducer, events)
 # Write `rebuilt` back through the put API of the checkpointer.
 ```
 
-Read the event log through the graph. `events` is an [append channel](reducers.md#append-channels), so `channel_values` of a stored checkpoint does not hold it.
+Read the event log through the graph. `events` is a [delta channel](reducers.md#delta-channels), so `channel_values` of a stored checkpoint does not hold it.
 
 `replay_reducer` is a thin wrapper around `BaseReducer.seed(events)`. The `ScalarReducer` default, the `FoldReducer` `default_factory`, the namespace filter and the `event_type` predicate all apply.
 

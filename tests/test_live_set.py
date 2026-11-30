@@ -765,7 +765,7 @@ def describe_restore_live_set():
             backup_live_set(postgres_store.releases.current)
             postgres_store.rewrite()
             # Only the pending writes of the latest checkpoint are in the live
-            # set. The step writes of its ancestors hold the append channels.
+            # set. The step writes of its ancestors hold the delta channels.
             rows.execute(
                 "UPDATE checkpoint_writes SET blob = '\\x00'::bytea "
                 "WHERE checkpoint_id = (SELECT max(checkpoint_id) FROM checkpoints)"

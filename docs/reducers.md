@@ -372,20 +372,20 @@ graph.invoke(SeedEvent(), config=config)
 
 A pre-seeded value bypasses the event log. `log.filter()` does not reflect it.
 
-## Append channels { #append-channels }
+## Delta channels { #delta-channels }
 
-`events`, `causes` and each `Reducer` channel only append. Each of them is a LangGraph `DeltaChannel`. `message_reducer` is a `Reducer`, so its channel is one too. A checkpoint stores the writes of its step for such a channel, not the full list again. So the storage of a thread grows with the number of its events, not with the square of that number. A read replays the stored writes on the last snapshot. LangGraph stores a snapshot of the full value after each 1000 updates of a channel.
+`events`, `causes` and each `Reducer` channel are delta channels. A delta channel is a LangGraph `DeltaChannel`. `message_reducer` is a `Reducer`, so its channel is one too. A checkpoint stores the writes of its step for such a channel, not the full list again. So the storage of a thread grows with the number of its events, not with the square of that number. A read replays the stored writes on the last snapshot. LangGraph stores a snapshot of the full value after each 1000 updates of a channel.
 
 A `ScalarReducer` channel and a `FoldReducer` channel hold one value that does not grow. A checkpoint stores that value whole.
 
 What this means for your code:
 
 - `graph.get_state(config)` and each handler parameter give the full value, as before.
-- `checkpointer.get_tuple(config).checkpoint["channel_values"]` holds no value for an append channel, or a snapshot of it. Read an append channel through the graph.
-- A copy of the latest checkpoint row alone loses the append channels. `graph.event_store.snapshot_checkpoint(config)` returns the latest checkpoint with a snapshot of each append channel, and writes nothing. Store it with `put()`, with the `channel_versions` of the checkpoint as `new_versions`. Then store its `pending_writes` with `put_writes()`.
+- `checkpointer.get_tuple(config).checkpoint["channel_values"]` holds no value for a delta channel, or a snapshot of it. Read a delta channel through the graph.
+- A copy of the latest checkpoint row alone loses the delta channels. `graph.event_store.snapshot_checkpoint(config)` returns the latest checkpoint with a snapshot of each delta channel, and writes nothing. Store it with `put()`, with the `channel_versions` of the checkpoint as `new_versions`. Then store its `pending_writes` with `put_writes()`.
 - The merge function of a `Reducer` runs again on each read, once per stored write, in the order of the run. It must be deterministic.
-- WARNING: `prune(strategy="keep_latest")` of a LangGraph saver deletes the ancestors that hold the writes. LangGraph refuses it with `NotImplementedError` on a thread with an append channel. Do not delete the checkpoints or the `checkpoint_writes` rows of a thread by hand. If you do, each append channel reads as empty, with no error.
-- WARNING: the switch is one-way. A release before the append channels reads each append channel of a newer checkpoint as empty, with no error. To roll back, restore a backup of the store that you took before the upgrade. A thread that an older release stored needs no migration: its full list is the start value, and the new writes follow it.
+- WARNING: `prune(strategy="keep_latest")` of a LangGraph saver deletes the ancestors that hold the writes. LangGraph refuses it with `NotImplementedError` on a thread with a delta channel. Do not delete the checkpoints or the `checkpoint_writes` rows of a thread by hand. If you do, each delta channel reads as empty, with no error.
+- WARNING: the switch is one-way. A release before the delta channels reads each delta channel of a newer checkpoint as empty, with no error. To roll back, restore a backup of the store that you took before the upgrade. A thread that an older release stored needs no migration: its full list is the start value, and the new writes follow it.
 
 ## Recovering from projection changes { #replay_reducer }
 
