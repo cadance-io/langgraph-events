@@ -560,9 +560,9 @@ The transform runs on the stored fields of each record of the class, before Lang
 - It must be idempotent, because it also reads the values that the current release writes.
 - It needs a stable name, and a class has one transform.
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
-- A transform that raises, or returns a non-dict, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
+- A transform that raises, returns a non-dict, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
 
-A read that changes nothing is not a change: a transform that rebuilds the dict in another key order, or a set that was written in another order, leaves the record untouched. So a second rewrite plan is `unchanged`.
+LangGraph always receives the fields that the transform returns. A rewrite stores the record again only when a value or a type changed. `1` and `True` are different types. A changed order of keys or of set members is not a change, so a second rewrite plan is `unchanged`.
 
 ### A value inside a pydantic dump
 
@@ -596,6 +596,8 @@ A model that holds itself, for example a tree node with `children: list[Node]`, 
 
 `NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add.
 
+The `revive` rule of `check` proves that the transform of the record handles each place. Serde construction only proves that the record has a transform.
+
 `Shipping` keeps its own `@transform_fields` for the values that an event field holds directly. Both transforms read the same stored shape.
 
 ### Refusals
@@ -608,7 +610,17 @@ A model that holds itself, for example a tree node with `children: list[Node]`, 
 | `@transform_fields` on a `TypedDict` | LangGraph stores a `TypedDict` as a plain dict with no class name. Put the transform on the class that holds it |
 | A transform keyed on a class that is neither an event nor a value class stored by name | The transform would never run |
 | A transform keyed on the old identity of a [move](#moving-a-value-class) | A move relabels the old identity first, so key the transform on the live class |
+| `@backfill` or `@split_event`, or their operations, on a class that is not an event | They run on an event only. Use `@transform_fields` to add or reshape a field |
 | `legacy_write=True` | A transform runs on read and has no inverse. See [Rolling deploys](#rolling-deploys) |
+
+### What the gate does not verify
+
+The shape of a place comes from its annotation. `check` places a dataclass, a `TypedDict` or a pydantic model under `T`, `T | Other`, `list`, `tuple`, `Sequence`, `dict` and `Mapping`. It passes, and prints `not verified <class> at <place>`, in these cases:
+
+- The dump holds a value class in another form, for example a `NamedTuple`, a pydantic root model, or a generic container.
+- A template would hold more than 2000 fields. The gate then cuts the deepest places.
+
+Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`.
 
 ### Reaching the class
 
@@ -626,8 +638,15 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
 
 ### The lifecycle
 
-1. Run `baseline update`. The baseline records the key `transform shop.orders:Shipping via shop.orders:legacy_speed` in `migrations`, and the stored fields of each value class in `values`.
-2. Run `check`. The `revive` rule sends two stored shapes of each recorded value class through the real read path, transforms included. The first holds each recorded field that the live class no longer accepts. The second holds each field that the current release writes. A shape that reaches LangGraph with a field the class does not accept, or without a required field, fails the rule. So a field dropped with no transform fails, and so does a transform that is not idempotent. The rule sends `None` for each field, so guard each value that the transform reads.
+1. Run `baseline update`. The baseline records the key `transform shop.orders:Shipping via shop.orders:legacy_speed` in `migrations`, and the stored shape of each value class in `values`.
+2. Run `check`. The baseline holds each shape that a release stored for a value class, as a payload template. The shape of a pydantic model includes the fields of each class that its dump holds, at each place. The `revive` rule sends each shape through the real read path, transforms included, and judges the field names at each place. Each of these changes fails the rule:
+    - A field was dropped or renamed, and no transform removes the old name. This includes a class that only a pydantic dump holds.
+    - A required field was added, and no transform adds it.
+    - The transform of a record misses a place in its dump, for example `returns[]`.
+    - A place changed its container, for example from `Shipping` to `list[Shipping]`.
+    - A transform is not idempotent.
+
+    The rule sends `None` for each plain value. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
 

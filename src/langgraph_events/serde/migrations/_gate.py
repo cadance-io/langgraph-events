@@ -444,13 +444,15 @@ class GateReport:
 
     ``release_not_run`` says why the release rule did not run. ``held``
     lists each migration whose hold applies. An expired hold is in the
-    ``SurvivedRelease`` finding of its migration.
+    ``SurvivedRelease`` finding of its migration. ``unverified`` lists each
+    place in a pydantic dump whose stored fields the gate cannot judge.
     """
 
     findings: tuple[Finding, ...]
     rules_run: frozenset[Rule]
     release_not_run: ReleaseNotRun | None
     held: tuple[MigrationRecord, ...]
+    unverified: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -477,6 +479,11 @@ class GateReport:
                     f"  held  {record.key.label}: {record.hold.reason} "
                     f"(made against {record.hold.against})"
                 )
+        lines.extend(
+            f"  not verified  {place}: the gate cannot judge the fields that the "
+            f"dump stores there"
+            for place in self.unverified
+        )
         return "\n".join(lines)
 
 
@@ -548,6 +555,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         held=tuple(
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
+        unverified=code.serde.unverified_value_places(),
     )
 
 
@@ -684,7 +692,9 @@ def _value_findings(
     moves = code.serde._client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
-    for identity, fields in sorted(judged.value_history.items()):
+    for identity, shapes in sorted(
+        judged.value_history.items(), key=lambda item: item[0]
+    ):
         live = moves.get(identity) or live_value_class(*identity)
         if live is None:
             findings.append(
@@ -697,8 +707,8 @@ def _value_findings(
             )
             continue
         failure = value_revival_failure(code.serde, live)
-        if failure is None and fields is not None:
-            failure = value_shape_failure(code.serde, identity, live, fields)
+        if failure is None and shapes is not None:
+            failure = value_shape_failure(code.serde, identity, live, shapes)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
     return findings

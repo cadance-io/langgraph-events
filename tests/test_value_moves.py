@@ -1185,12 +1185,12 @@ def describe_baseline_values():
 
             raw = json.loads(path.read_text())
             assert raw["version"] == 6
-            card = ["priority", "ref_id"]
-            ref = ["id", "priority", "tags"]
+            card = {"priority": None, "ref_id": None}
+            ref = {"id": None, "priority": None, "tags": None}
             assert raw["values"] == [
-                {"module": _HERE, "name": "Card", "fields": card, "live": card},
-                {"module": _HERE, "name": "Priority", "fields": [], "live": []},
-                {"module": _HERE, "name": "Ref", "fields": ref, "live": ref},
+                {"module": _HERE, "name": "Card", "live": card},
+                {"module": _HERE, "name": "Priority", "live": {}},
+                {"module": _HERE, "name": "Ref", "live": ref},
             ]
 
     def when_the_baseline_is_version_4():
