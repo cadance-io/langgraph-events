@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `EventGraph(on_undeclared_raise="raise" | "emit")`, also on `EventGraph.of`. The default
+  `"raise"` keeps the current behavior: an exception outside `raises=` propagates out of the
+  run, and the other handlers of the same step lose their events. With `"emit"`, the exception
+  becomes a `HandlerRaised`, as a declared one does, after the retry policy of the handler.
+  The other handlers of the step keep their events, and a catcher can record the failure.
+- `"emit"` needs a handler that covers `Exception`, such as `@on(HandlerRaised)`. Without one,
+  construction raises `TypeError`.
+- Under `"emit"`, a LangGraph `GraphBubbleUp`, such as a raw `interrupt()`, still propagates
+  unless `raises=` names it. A check that runs before the handler body, such as an async handler
+  under `invoke()`, still propagates. An undeclared exception of a handler whose event descends
+  from a `HandlerRaised` also propagates, so a failing recovery does not reach its catcher again
+  on each round.
+
 ## [0.57.0] - 2026-11-24
 
 ### Breaking

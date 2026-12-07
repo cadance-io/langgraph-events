@@ -907,6 +907,9 @@ class Dismissed(SystemEvent):
 class HandlerRaised(SystemEvent):
     """Emitted when a handler raises an exception declared in its ``raises=`` clause.
 
+    Under ``EventGraph(on_undeclared_raise="emit")``, it is also emitted for
+    an exception that ``raises=`` does not declare.
+
     Subscribe via ``@on(HandlerRaised, exception=SomeError)`` for a specific
     exception type, or ``@on(HandlerRaised)`` to catch any declared raise::
 

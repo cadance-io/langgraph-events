@@ -377,8 +377,9 @@ for config in store.threads_paused_on(ApprovalRequested, thread_ids=ids):
   `reducers`. A requirement that no service matches raises `TypeError`. The error names the
   missing type and the fields that `services=` holds, so a near-miss name shows.
 - `EventGraph(handlers, ...)` builds the same graph as
-  `EventGraph.of(EventTopology(handlers, reducers=...), ...)`. It checks `on_unresumable`, then
-  `services=`, then builds the topology.
+  `EventGraph.of(EventTopology(handlers, reducers=...), ...)`. It checks `on_unresumable` and
+  `on_undeclared_raise`, then `services=`, then builds the topology. With
+  `on_undeclared_raise="emit"`, it then checks that a handler covers `Exception`.
 - `graph.event_store` is `EventStore(graph.topology, checkpointer)`. A settle runs no handler, so
   the store needs no service. A graph with no checkpointer has no store, and
   `graph.event_store` raises `ValueError`.

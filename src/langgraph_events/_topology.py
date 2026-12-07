@@ -5,7 +5,7 @@ import functools
 import inspect
 import types
 import typing
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict, cast
 
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
@@ -915,7 +915,10 @@ class EventTopology:
         return self._registry.select(include_reducers)
 
     def _handler_node(
-        self, bound: BoundHandler, model_provider: Callable[[], NamespaceModel]
+        self,
+        bound: BoundHandler,
+        model_provider: Callable[[], NamespaceModel],
+        on_undeclared_raise: Literal["raise", "emit"],
     ) -> RunnableLambda:
         """The node that runs *bound* with its services. An injected
         ``Reflection`` reads the model that *model_provider* gives."""
@@ -925,6 +928,7 @@ class EventTopology:
             readables=self._registry.readables,
             return_contract=self._return_contracts.get(bound.meta.name),
             model_provider=model_provider,
+            on_undeclared_raise=on_undeclared_raise,
         )
 
     def _compile(
@@ -936,6 +940,7 @@ class EventTopology:
         max_rounds: int = 100,
         recursion_limit: int | None = None,
         store: BaseStore | None = None,
+        on_undeclared_raise: Literal["raise", "emit"] = "raise",
     ) -> CompiledStateGraph:
         """Compile the topology into a LangGraph ``CompiledStateGraph``.
 
@@ -989,7 +994,12 @@ class EventTopology:
             ((m, _refusing_node(m)) for m in handler_metas)
             if bound is None
             else (
-                (b.meta, self._handler_node(b, model_provider or self.namespaces))
+                (
+                    b.meta,
+                    self._handler_node(
+                        b, model_provider or self.namespaces, on_undeclared_raise
+                    ),
+                )
                 for b in bound
             )
         )
@@ -1209,6 +1219,40 @@ class EventTopology:
         Raises ``TypeError`` at compile time (first ``invoke()`` / ``compile()``)
         if any declared exception is uncovered.
         """
+        catchers = self._catchers()
+        for meta in self._handler_metas:
+            for exc_type in meta.raises:
+                if not _any_catcher_covers(catchers, exc_type):
+                    declared = ", ".join(t.__name__ for t in meta.raises)
+                    raise TypeError(
+                        f"{meta.label} declares raises=({declared}), "
+                        f"but no handler subscribes to catch {exc_type.__name__}. "
+                        f"Add a handler decorated with "
+                        f"@on(HandlerRaised, exception={exc_type.__name__}) "
+                        f"(or @on(HandlerRaised) to catch all), or remove the "
+                        f"type from raises=. Note: catchers with non-exception "
+                        f"field matchers (e.g. source_event=SomeType) do not "
+                        f"count toward coverage."
+                    )
+
+    def _verify_catches_exception(self) -> None:
+        """Ensure a catcher covers ``Exception``, as
+        ``EventGraph(on_undeclared_raise="emit")`` needs.
+
+        Coverage follows :meth:`_verify_raises_coverage`. Raises ``TypeError``.
+        """
+        if not _any_catcher_covers(self._catchers(), Exception):
+            raise TypeError(
+                "on_undeclared_raise='emit' turns any handler exception into "
+                "HandlerRaised, but no handler catches Exception. Add a handler "
+                "decorated with @on(HandlerRaised). Note: catchers with "
+                "non-exception field matchers (e.g. source_event=SomeType) do "
+                "not count toward coverage."
+            )
+
+    def _catchers(self) -> list[tuple[HandlerMeta, type[Exception] | None]]:
+        """Each ``HandlerRaised`` catcher that counts toward coverage, with
+        the type of its ``exception=`` matcher, or ``None`` for no matcher."""
         catchers: list[tuple[HandlerMeta, type[Exception] | None]] = []
         for meta in self._handler_metas:
             if HandlerRaised not in meta.event_types:
@@ -1226,21 +1270,7 @@ class EventTopology:
             if has_other:
                 continue
             catchers.append((meta, type_exception_match))
-
-        for meta in self._handler_metas:
-            for exc_type in meta.raises:
-                if not _any_catcher_covers(catchers, exc_type):
-                    declared = ", ".join(t.__name__ for t in meta.raises)
-                    raise TypeError(
-                        f"{meta.label} declares raises=({declared}), "
-                        f"but no handler subscribes to catch {exc_type.__name__}. "
-                        f"Add a handler decorated with "
-                        f"@on(HandlerRaised, exception={exc_type.__name__}) "
-                        f"(or @on(HandlerRaised) to catch all), or remove the "
-                        f"type from raises=. Note: catchers with non-exception "
-                        f"field matchers (e.g. source_event=SomeType) do not "
-                        f"count toward coverage."
-                    )
+        return catchers
 
     def _verify_retry_policies(self) -> None:
         """Ensure every declared ``retry=`` policy can actually fire.

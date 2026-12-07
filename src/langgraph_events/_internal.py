@@ -8,7 +8,7 @@ import asyncio
 import logging
 import operator
 from collections.abc import Awaitable, Callable, Coroutine, Mapping  # noqa: TC003
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -22,11 +22,12 @@ if TYPE_CHECKING:
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
 )
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
 from langgraph_events import _retry
-from langgraph_events._causes import FRAMEWORK, CauseEntry, pad_causes
+from langgraph_events._causes import FRAMEWORK, CauseEntry, pad_causes, resolve
 from langgraph_events._custom_event import (
     _AsyncEmitter,
     _reset_custom_emitters,
@@ -579,6 +580,51 @@ def _check_sync_invocation_of_async(meta: HandlerMeta) -> None:
     )
 
 
+def _caught(
+    meta: HandlerMeta, on_undeclared_raise: Literal["raise", "emit"]
+) -> tuple[type[Exception], ...]:
+    """The exception types that the node of *meta* catches around the call.
+
+    With ``"raise"``, the node catches only the ``raises=`` types of *meta*.
+    With ``"emit"``, the node catches every ``Exception``. A caught exception
+    becomes ``HandlerRaised``, except where :func:`_passes_through` re-raises.
+    """
+    return meta.raises if on_undeclared_raise == "raise" else (Exception,)
+
+
+def _passes_through(
+    meta: HandlerMeta, state: StateDict, trigger: int, exc: Exception
+) -> bool:
+    """Whether the caught *exc* must propagate and not become ``HandlerRaised``.
+
+    Only an *exc* that the ``raises=`` of *meta* does not name can propagate.
+    LangGraph raises a ``GraphBubbleUp`` to pause the run or to send a command
+    to a parent graph. It is a control signal, not a handler failure. An
+    error while the run settles a failure also propagates: the event at
+    *trigger* descends from a ``HandlerRaised``. As a ``HandlerRaised``, that
+    error would go back to the same catcher on every round until
+    ``max_rounds``.
+    """
+    if isinstance(exc, meta.raises):
+        return False
+    return isinstance(exc, GraphBubbleUp) or _descends_from_a_failure(state, trigger)
+
+
+def _descends_from_a_failure(state: StateDict, trigger: int) -> bool:
+    """Whether the event at log index *trigger*, or an event of its cause
+    chain, is a ``HandlerRaised``. A seed or a framework event ends the
+    chain."""
+    events = state["events"]
+    entries, _ = resolve(events, state.get("causes"))
+    index: int | None = trigger
+    while index is not None:
+        if isinstance(events[index], HandlerRaised):
+            return True
+        entry = entries[index]
+        index = entry[0] if entry is not None and isinstance(entry[0], int) else None
+    return False
+
+
 def _invoke_sync_path(
     meta: HandlerMeta, event: Event, call_inject: dict[str, Any]
 ) -> HandlerReturn:
@@ -652,6 +698,7 @@ def _process_events_sync(
     new_causes: list[CauseEntry],
     lg_interrupt: Callable[[Any], Any],
     budget: _PauseBudget,
+    caught: tuple[type[Exception], ...],
     return_contract: ReturnContract | None = None,
 ) -> None:
     """Per-event invocation loop for the sync dispatch path.
@@ -669,7 +716,9 @@ def _process_events_sync(
         while True:
             try:
                 result = _invoke_sync_path(meta, event, call_inject)
-            except meta.raises as exc:
+            except caught as exc:
+                if _passes_through(meta, state, trigger, exc):
+                    raise
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
                 )
@@ -702,6 +751,7 @@ async def _process_events_async(
     new_causes: list[CauseEntry],
     lg_interrupt: Callable[[Any], Any],
     budget: _PauseBudget,
+    caught: tuple[type[Exception], ...],
     return_contract: ReturnContract | None = None,
 ) -> None:
     """Per-event invocation loop for the async dispatch path.
@@ -719,7 +769,9 @@ async def _process_events_async(
         while True:
             try:
                 result = await _invoke_async_path(meta, event, call_inject)
-            except meta.raises as exc:
+            except caught as exc:
+                if _passes_through(meta, state, trigger, exc):
+                    raise
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
                 )
@@ -750,6 +802,7 @@ def make_handler_node(
     *,
     readables: Mapping[str, Readable],
     model_provider: Callable[[], NamespaceModel],
+    on_undeclared_raise: Literal["raise", "emit"],
 ) -> RunnableLambda:
     """Wrap a user handler as a LangGraph node.
 
@@ -761,6 +814,7 @@ def make_handler_node(
     - Normalises return: Event → [event], None → [], Scatter → list of events
     - Handles Interrupted: calls interrupt(), creates Resumed on resume
     - Applies reducer projections to new events
+    - Catches each exception of :func:`_caught` as ``HandlerRaised``
     """
     from langchain_core.callbacks.manager import (  # noqa: PLC0415
         adispatch_custom_event,
@@ -770,6 +824,7 @@ def make_handler_node(
 
     meta = bound.meta
     reds = reducers or {}
+    caught = _caught(meta, on_undeclared_raise)
 
     def _prepare(
         state: StateDict, config: RunnableConfig
@@ -836,6 +891,7 @@ def make_handler_node(
                 new_causes,
                 lg_interrupt,
                 budget,
+                caught,
                 return_contract,
             )
         finally:
@@ -856,6 +912,7 @@ def make_handler_node(
             new_causes,
             lg_interrupt,
             budget,
+            caught,
             return_contract,
         )
         try:

@@ -1,19 +1,23 @@
 """Tests for declared handler exceptions via ``raises=`` + ``HandlerRaised``."""
 
 import asyncio
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
-from conftest import Ended, Started
+from conftest import ApprovalRequested, Ended, Started
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import interrupt as lg_interrupt
 
 from langgraph_events import (
     Cancelled,
     Command,
     DomainEvent,
     EventGraph,
+    EventTopology,
     HandlerRaised,
     IntegrationEvent,
     Namespace,
+    RetryPolicy,
     emit_custom,
     on,
 )
@@ -39,6 +43,25 @@ class RecoveryRequested(IntegrationEvent):
 
 class FallbackRan(IntegrationEvent):
     reason: str = ""
+
+
+class SiblingRan(IntegrationEvent):
+    pass
+
+
+@on(Started)
+def _undeclared_raiser(event: Started) -> Ended:
+    raise OtherError("undeclared")
+
+
+@on(Started)
+def _sibling(event: Started) -> SiblingRan:
+    return SiblingRan()
+
+
+@on(HandlerRaised)
+def _catch_all(event: HandlerRaised) -> FallbackRan:
+    return FallbackRan(reason=type(event.exception).__name__)
 
 
 class _UncoveredInline(Namespace):
@@ -421,3 +444,236 @@ def describe_raises():
                 custom = [i for i in items if isinstance(i, CustomEventFrame)]
                 assert len(custom) == 1
                 assert custom[0].name == "tool.progress"
+
+
+def describe_on_undeclared_raise():
+
+    def when_the_value_is_unknown():
+
+        def it_refuses_the_graph():
+            with pytest.raises(ValueError, match="on_undeclared_raise must be"):
+                EventGraph([_sibling], on_undeclared_raise="ignore")  # type: ignore[arg-type]
+
+    def when_raise():
+
+        def it_is_the_default_and_the_error_propagates():
+            graph = EventGraph([_undeclared_raiser, _sibling, _catch_all])
+            with pytest.raises(OtherError, match="undeclared"):
+                graph.invoke(Started(data="hi"))
+
+    def when_emit():
+
+        def with_no_catcher():
+
+            def it_refuses_the_graph():
+                with pytest.raises(TypeError, match="no handler catches Exception"):
+                    EventGraph([_undeclared_raiser], on_undeclared_raise="emit")
+
+        def with_only_a_narrow_catcher():
+
+            def it_refuses_the_graph():
+                @on(HandlerRaised, exception=DomainError)
+                def narrow(event: HandlerRaised) -> FallbackRan:
+                    return FallbackRan(reason="narrow")
+
+                with pytest.raises(TypeError, match="no handler catches Exception"):
+                    EventGraph([_sibling, narrow], on_undeclared_raise="emit")
+
+        def with_a_catcher_filtered_on_another_field():
+
+            def it_refuses_the_graph():
+                @on(HandlerRaised, source_event=Started)
+                def filtered(event: HandlerRaised) -> FallbackRan:
+                    return FallbackRan(reason="filtered")
+
+                with pytest.raises(TypeError, match="no handler catches Exception"):
+                    EventGraph([_sibling, filtered], on_undeclared_raise="emit")
+
+        def with_a_catcher_for_exception():
+
+            def it_accepts_the_graph():
+                @on(HandlerRaised, exception=Exception)
+                def broad(event: HandlerRaised) -> FallbackRan:
+                    return FallbackRan(reason="broad")
+
+                EventGraph([_sibling, broad], on_undeclared_raise="emit")
+
+        def with_a_topology():
+
+            def with_no_catcher():
+
+                def it_refuses_the_graph():
+                    topology = EventTopology([_undeclared_raiser])
+                    with pytest.raises(TypeError, match="no handler catches Exception"):
+                        EventGraph.of(topology, on_undeclared_raise="emit")
+
+            def with_a_catch_all():
+
+                def it_emits_handler_raised():
+                    topology = EventTopology([_undeclared_raiser, _catch_all])
+                    graph = EventGraph.of(topology, on_undeclared_raise="emit")
+                    log = graph.invoke(Started(data="hi"))
+                    assert log.latest(FallbackRan) == FallbackRan(reason="OtherError")
+
+        def with_an_undeclared_raise():
+
+            def it_emits_handler_raised_to_the_catcher():
+                graph = EventGraph(
+                    [_undeclared_raiser, _catch_all], on_undeclared_raise="emit"
+                )
+                log = graph.invoke(Started(data="hi"))
+                raised = log.latest(HandlerRaised)
+                assert raised is not None
+                assert raised.handler == "_undeclared_raiser"
+                assert isinstance(raised.exception, OtherError)
+                assert log.latest(FallbackRan) == FallbackRan(reason="OtherError")
+
+            def it_keeps_the_events_of_the_sibling_handler():
+                graph = EventGraph(
+                    [_undeclared_raiser, _sibling, _catch_all],
+                    on_undeclared_raise="emit",
+                )
+                log = graph.invoke(Started(data="hi"))
+                assert log.latest(SiblingRan) is not None
+
+            async def it_emits_handler_raised_from_an_async_handler():
+                @on(Started)
+                async def raiser(event: Started) -> Ended:
+                    raise OtherError("async undeclared")
+
+                graph = EventGraph(
+                    [raiser, _sibling, _catch_all], on_undeclared_raise="emit"
+                )
+                log = await graph.ainvoke(Started(data="hi"))
+                assert log.latest(FallbackRan) == FallbackRan(reason="OtherError")
+                assert log.latest(SiblingRan) is not None
+
+        def with_a_declared_raise():
+
+            def it_routes_to_the_specific_catcher_as_before():
+                @on(Started, raises=DomainError)
+                def raiser(event: Started) -> Ended:
+                    raise DomainError("declared")
+
+                @on(HandlerRaised, exception=DomainError)
+                def specific(event: HandlerRaised) -> SiblingRan:
+                    return SiblingRan()
+
+                graph = EventGraph(
+                    [raiser, specific, _catch_all], on_undeclared_raise="emit"
+                )
+                log = graph.invoke(Started(data="hi"))
+                assert log.latest(SiblingRan) is not None
+                assert log.latest(FallbackRan) == FallbackRan(reason="DomainError")
+
+        def with_a_retry_policy():
+
+            def it_retries_in_scope_then_emits_handler_raised():
+                attempts: list[int] = []
+
+                @on(
+                    Started,
+                    raises=ConnectionError,
+                    retry=RetryPolicy(max_attempts=3, base_delay=0, jitter=False),
+                )
+                def raiser(event: Started) -> Ended:
+                    attempts.append(1)
+                    raise ConnectionError("flaky")
+
+                graph = EventGraph([raiser, _catch_all], on_undeclared_raise="emit")
+                log = graph.invoke(Started(data="hi"))
+                assert len(attempts) == 3
+                assert log.latest(FallbackRan) == FallbackRan(reason="ConnectionError")
+
+            def it_does_not_retry_an_undeclared_raise():
+                attempts: list[int] = []
+
+                @on(
+                    Started,
+                    raises=ConnectionError,
+                    retry=RetryPolicy(max_attempts=3, base_delay=0, jitter=False),
+                )
+                def raiser(event: Started) -> Ended:
+                    attempts.append(1)
+                    raise OtherError("not transient")
+
+                graph = EventGraph([raiser, _catch_all], on_undeclared_raise="emit")
+                log = graph.invoke(Started(data="hi"))
+                assert len(attempts) == 1
+                assert log.latest(FallbackRan) == FallbackRan(reason="OtherError")
+
+        def with_a_catcher_that_raises():
+
+            def it_propagates_the_error_of_the_catcher():
+                calls: list[int] = []
+
+                @on(HandlerRaised)
+                def failing(event: HandlerRaised) -> FallbackRan:
+                    calls.append(1)
+                    raise DomainError("catcher bug")
+
+                graph = EventGraph(
+                    [_undeclared_raiser, failing], on_undeclared_raise="emit"
+                )
+                with pytest.raises(DomainError, match="catcher bug"):
+                    graph.invoke(Started(data="hi"))
+                assert calls == [1]
+
+        def with_a_handler_that_reacts_to_a_catcher():
+
+            def it_propagates_the_error_of_the_handler():
+                calls: list[int] = []
+
+                @on(HandlerRaised)
+                def compensating(event: HandlerRaised) -> RecoveryRequested:
+                    return RecoveryRequested(handler=event.handler)
+
+                @on(RecoveryRequested)
+                def recover(event: RecoveryRequested) -> FallbackRan:
+                    calls.append(1)
+                    raise DomainError("recovery bug")
+
+                graph = EventGraph(
+                    [_undeclared_raiser, compensating, recover],
+                    on_undeclared_raise="emit",
+                )
+                with pytest.raises(DomainError, match="recovery bug"):
+                    graph.invoke(Started(data="hi"))
+                assert calls == [1]
+
+        def with_a_raw_langgraph_interrupt():
+
+            def it_pauses_the_run_and_emits_no_handler_raised():
+                @on(Started)
+                def ask(event: Started) -> Ended:
+                    lg_interrupt(ApprovalRequested(draft="raw"))
+                    return Ended(result="never")
+
+                graph = EventGraph(
+                    [ask, _catch_all],
+                    on_undeclared_raise="emit",
+                    checkpointer=InMemorySaver(),
+                )
+                config: Any = {"configurable": {"thread_id": "raw"}}
+                log = graph.invoke(Started(data="hi"), config=config)
+                assert log.latest(HandlerRaised) is None
+                assert graph.compiled.get_state(config).interrupts
+
+        def with_a_framework_diagnostic():
+
+            def it_propagates_the_diagnostic():
+                @on(Started)
+                async def async_handler(event: Started) -> Ended:
+                    return Ended(result="never")
+
+                graph = EventGraph(
+                    [async_handler, _catch_all], on_undeclared_raise="emit"
+                )
+
+                async def outer() -> None:
+                    graph.invoke(Started(data="hi"))
+
+                with pytest.raises(
+                    RuntimeError, match=r"async but invoke\(\) was called"
+                ):
+                    asyncio.run(outer())

@@ -417,6 +417,13 @@ def backoff(event: HandlerRaised, exception: RateLimitError) -> Question.Ask:
 - Every type in `raises=` must be covered by at least one handler, or graph construction fails with `TypeError`. A handler covers `X` when it has no field matchers, or only `exception=X` or a superclass. A non-`exception` matcher does not count. A handler counts only when it subscribes to `HandlerRaised` itself, not to a subtype such as `HandlerAbandonedOnSignal`.
 - Only `Exception` subclasses are allowed. `BaseException`, `KeyboardInterrupt`, `SystemExit`, `GeneratorExit` and `asyncio.CancelledError` are rejected. `CancelledError` surfaces as `Cancelled`, a `Halted` subtype.
 - An unhandled raise propagates and crashes the run. A handler of `HandlerRaised` can itself declare `raises=` to escalate.
+- An exception outside `raises=` propagates by default. The other handlers of the same step then lose their events. To settle it like a declared raise, set `EventGraph(on_undeclared_raise="emit")`. Each exception then becomes `HandlerRaised`, after the retry policy of the handler.
+- `on_undeclared_raise="emit"` needs a handler that covers `Exception`, such as `@on(HandlerRaised)`. Without one, graph construction fails with `TypeError`.
+- Under `"emit"`, these exceptions still propagate:
+  - A LangGraph `GraphBubbleUp`, such as a raw `interrupt()`, unless `raises=` names it or a parent class of it.
+  - A check that runs before the handler body, such as an async handler under `invoke()`.
+  - An undeclared exception while the run settles a failure: the event of the handler descends from a `HandlerRaised` in its cause chain. As a new `HandlerRaised`, it would reach the same catcher again on each round.
+- The retry policy decides by `on=`, as for a declared raise. So `on=(OSError,)` also retries an undeclared `FileNotFoundError`.
 - Use `HandlerRaised.source_event`, not `event`, for the triggering event. This avoids a kwarg collision.
 
 ## Retries

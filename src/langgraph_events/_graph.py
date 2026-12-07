@@ -220,6 +220,14 @@ def _validate_on_unresumable(value: str) -> None:
         )
 
 
+def _validate_on_undeclared_raise(value: str) -> None:
+    """Reject an unknown ``on_undeclared_raise`` policy at construction."""
+    if value not in ("raise", "emit"):
+        raise ValueError(
+            f"on_undeclared_raise must be 'raise' or 'emit', got {value!r}"
+        )
+
+
 class EventGraph:
     """Build and run an event-driven graph from ``@on`` handlers.
 
@@ -239,6 +247,18 @@ class EventGraph:
             UserMessageReceived(message=HumanMessage(content="Hi")),
         ])
 
+    ``on_undeclared_raise`` decides what happens when a handler raises an
+    exception that its ``raises=`` does not declare. With ``"raise"``, the
+    default, the exception propagates out of the run. With ``"emit"``, the
+    exception becomes a ``HandlerRaised``, as a declared one does, after the
+    retry policy of the handler. The other handlers of the same step keep
+    their events. ``"emit"`` needs a catcher that covers ``Exception``, such
+    as ``@on(HandlerRaised)``, else construction raises ``TypeError``. Under
+    ``"emit"``, three cases still propagate: a LangGraph ``GraphBubbleUp``
+    that ``raises=`` does not name, a check that runs before the handler body,
+    and an undeclared exception of a handler whose event descends from a
+    ``HandlerRaised``.
+
     ``EventGraph(handlers, ...)`` builds the same graph as
     ``EventGraph.of(EventTopology(handlers, reducers=...), ...)``. It refuses
     a bad ``services=`` before it builds the topology. See
@@ -256,10 +276,12 @@ class EventGraph:
         store: BaseStore | None = None,
         recursion_limit: int | None = None,
         on_unresumable: Literal["raise", "halt", "warn"] = "raise",
+        on_undeclared_raise: Literal["raise", "emit"] = "raise",
         context_schema: type | None = None,
         retired: Sequence[type[Event]] = (),
     ) -> None:
         _validate_on_unresumable(on_unresumable)
+        _validate_on_undeclared_raise(on_undeclared_raise)
         parsed = Services.parse(services)
         self._init(
             EventTopology(
@@ -274,6 +296,7 @@ class EventGraph:
             store=store,
             recursion_limit=recursion_limit,
             on_unresumable=on_unresumable,
+            on_undeclared_raise=on_undeclared_raise,
             entry="EventGraph(services=)",
         )
 
@@ -288,6 +311,7 @@ class EventGraph:
         store: BaseStore | None = None,
         recursion_limit: int | None = None,
         on_unresumable: Literal["raise", "halt", "warn"] = "raise",
+        on_undeclared_raise: Literal["raise", "emit"] = "raise",
     ) -> EventGraph:
         """Build a graph that runs *topology* with *services*.
 
@@ -297,6 +321,7 @@ class EventGraph:
         raises ``TypeError``. One topology can bind several graphs.
         """
         _validate_on_unresumable(on_unresumable)
+        _validate_on_undeclared_raise(on_undeclared_raise)
         graph = cls.__new__(cls)
         graph._init(
             topology,
@@ -306,6 +331,7 @@ class EventGraph:
             store=store,
             recursion_limit=recursion_limit,
             on_unresumable=on_unresumable,
+            on_undeclared_raise=on_undeclared_raise,
             entry="EventGraph.of(..., services=)",
         )
         return graph
@@ -320,6 +346,7 @@ class EventGraph:
         store: BaseStore | None,
         recursion_limit: int | None,
         on_unresumable: Literal["raise", "halt", "warn"],
+        on_undeclared_raise: Literal["raise", "emit"],
         entry: str,
     ) -> None:
         """Bind *services* to the handlers of *topology*: run every
@@ -329,6 +356,9 @@ class EventGraph:
         self._max_rounds = max_rounds
         self._recursion_limit = recursion_limit
         self._on_unresumable = on_unresumable
+        if on_undeclared_raise == "emit":
+            topology._verify_catches_exception()
+        self._on_undeclared_raise = on_undeclared_raise
         self._checkpointer = checkpointer
         self._base_store = store
         self._services = services.bind_factories(
@@ -432,6 +462,7 @@ class EventGraph:
             recursion_limit=self._recursion_limit,
             checkpointer=self._checkpointer,
             store=self._base_store,
+            on_undeclared_raise=self._on_undeclared_raise,
         )
 
     @staticmethod
