@@ -69,8 +69,21 @@ def _label(name: str, note: object | None) -> str:
 
 
 def _node_ids_by_key(d: NamespaceModel, node_id: dict[type, str]) -> dict[str, str]:
-    """The node ID of each key that ``notes`` and ``muted`` accept."""
+    """The node ID of each key that ``notes`` and ``muted`` accept.
+
+    Raise ``ValueError`` when a reducer or a ``Derived`` has the qualname of
+    a node of the model, because one key cannot name two nodes. A node is an
+    event, a command or an invariant.
+    """
     by_key = {cls.__qualname__: nid for cls, nid in node_id.items()}
+    declared = [("reducer", r.name) for r in d.reducers] + [
+        ("Derived", dv.name) for dv in d.derived
+    ]
+    for kind, name in declared:
+        if name in by_key:
+            raise ValueError(
+                f"{name!r} is both a {kind} and a node of the model. Rename the {kind}."
+            )
     return by_key | {r.name: _reducer_node_id(r.name) for r in d.reducers}
 
 
@@ -88,6 +101,26 @@ class _Keys:
     reactions: frozenset[str]
     inline: Mapping[str, str]
 
+    def thick(self, focus: NamespaceModel.Focus | None) -> frozenset[str]:
+        """The reactions whose solid edges *focus* draws as thick arrows.
+
+        A selected reaction is one. The inline handler of a selected command
+        is one too, because its edges have no node of their own.
+        """
+        if focus is None:
+            return frozenset()
+        inline = {name for name, cmd in self.inline.items() if cmd in focus.nodes}
+        return frozenset(focus.reactions) | inline
+
+    def refuse_inline(self, option: str, name: str) -> None:
+        """Raise ``ValueError`` when *name* is an inline command handler."""
+        if name in self.inline:
+            command = self.inline[name]
+            raise ValueError(
+                f"{option} names {name!r}, the inline handler of {command}. "
+                f"Its edge has no label of its own: use the key {command!r}."
+            )
+
     def check(self, option: str, keys: Iterable[str]) -> None:
         """Raise ``ValueError`` for a key of *option* that names nothing."""
         for name in keys:
@@ -98,12 +131,7 @@ class _Keys:
                 )
             if name in self.nodes or name in self.reactions:
                 continue
-            if name in self.inline:
-                command = self.inline[name]
-                raise ValueError(
-                    f"{option} names {name!r}, the inline handler of {command}. "
-                    f"Its edge has no label of its own: use the key {command!r}."
-                )
+            self.refuse_inline(option, name)
             valid = sorted({*self.nodes, *self.reactions})
             near = difflib.get_close_matches(name, valid, n=1)
             hint = f" Did you mean {near[0]!r}?" if near else ""
@@ -389,11 +417,11 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
       reactor is pinned (no catch-all ``@on(InvariantViolated)``).
     - Seed events (no incoming edges) keep the thick ``==>`` entry arrow
     """
-    if focus is not None:
-        _check_focus_names(d, focus)
     node_id = _build_node_id_map(d)
     notes = dict(notes or {})
     keys = _keys(d, node_id)
+    if focus is not None:
+        _check_focus_names(d, focus, keys)
     keys.check("A note", notes)
     muted = (muted,) if isinstance(muted, str) else tuple(muted)
     keys.check("muted", muted)
@@ -747,16 +775,18 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
         {node_id[inv.cls] for inv in d.invariants}
         | {_reducer_node_id(name) for name, _ in placed_reducers}
         | {_service_node_id(rs.name) for rs in d.run_scoped},
+        keys.nodes,
+        frozenset(hubs.values()),
     )
     edges = [
         _styled_edge(
             e,
             notes,
             keys.reactions & frozenset(muted),
-            frozenset(focus.reactions) if focus is not None else frozenset(),
+            keys.thick(focus),
         )
         for e in edges
-        if view.shows(e.src) and view.shows(e.tgt)
+        if view.draws(e)
     ]
     invariant_edges = [
         e for e in invariant_edges if view.shows(e.src) and view.shows(e.tgt)

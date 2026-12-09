@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+`mermaid()` refuses a reducer or a `Derived` whose name equals the qualname of a node.
+
+| Before | Now | Fix |
+|---|---|---|
+| A reducer or a `Derived` could share its name with the qualname of an event, a command or an invariant. The reducer key hid the event key in `notes` and `muted`, and `Focus(nodes=...)` refused the event as a reducer name | `mermaid()` raises `ValueError` when a reducer or a `Derived` name equals the qualname of an event, a command or an invariant of the model. The check covers the whole model, whatever the focus. The error names the clash and the declared kind | Rename the reducer or the `Derived`. A reducer rename also renames its state channel and the handler parameter that reads it, so a stored checkpoint that holds the old channel needs a migration. Renaming the event class instead is the alternative |
+
+### Added
+
+- `Focus(nodes=...)` selects an event, a command or an invariant node by its qualname. A
+  reducer name in `nodes` raises `ValueError` that says to use `reducers=`. An inline handler
+  name in `nodes` raises `ValueError` that gives the command key. `None` as a `Focus` field
+  raises `TypeError`.
+  The diagram draws the node, every edge into or out of it, and the node at the other end
+  dimmed as context. A focus on a command draws the edges of its inline handler. The
+  positional name of an inline handler (`handle_2`) changes when a handler is added, and the
+  qualname does not. A wrong name raises `ValueError` with the nearest valid name.
+  `nodes` is the last `Focus` field, so positional `Focus` calls of earlier releases keep
+  their meaning.
+- A focus on an event or a command lists its side-effect handlers in the diagram footer.
+- `mermaid(focus=...)` takes a mapping of the `Focus` fields, such as a JSON object. An unknown
+  field raises `TypeError`.
+- With `reactor_hub_min`, a focused diagram draws every edge out of a hub when it keeps the edge
+  into the hub on its own. It also draws the one edge into a hub when it keeps an edge out of the
+  hub on its own. An edge is kept on its own when one end is selected or when the focus names its
+  reaction. An edge that only completes a hub does not complete a second hub. So a
+  focus on one target of a hub draws the edge into the hub, but not the other targets of the
+  hub. A focus on a node selects a hub only through its edges.
+
+### Changed
+
+- A focused diagram draws the solid edges of the inline handler of a selected command as thick
+  `==>` arrows, the same as the edges of a selected reaction.
+- Visible change: a focused diagram no longer draws a `folds` edge or a `(raises)` edge whose two
+  ends are context nodes. Before, it drew every edge between two drawn nodes. An edge that
+  touches a selected node, or that a selected reaction draws, stays. The `reads` edge into a
+  `Derived` or a `RunScoped` service shares the `folds` style and follows the same rule. Other
+  edge kinds between two context nodes are unchanged.
+
+### Fixed
+
+- With `reactor_hub_min`, a focused diagram draws the edge into each hub that it draws an edge
+  out of. Before, a focus on the target of a hub outside the focus drew the hub with no source,
+  and Mermaid drew the hub as a plain box outside its namespace.
+
 ## [0.57.0] - 2026-11-24
 
 ### Breaking

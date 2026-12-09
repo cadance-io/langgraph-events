@@ -3,6 +3,7 @@
 import json as _json
 import re
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,7 +32,7 @@ from langgraph_events._namespace._smells import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
     from langgraph_events._handler import HandlerMeta
     from langgraph_events._inputs import BoundFactory, InputKind
@@ -389,33 +390,38 @@ class NamespaceModel:
         """The part of the model that ``mermaid(focus=...)`` draws.
 
         Each field names items of one kind: namespaces, reactions (handler
-        names) or reducers. A field can take one string or any iterable of
-        strings. The diagram draws the selected items, every edge that
-        touches one, and the nodes at both ends of those edges. A node that
-        is not selected is drawn as context.
+        names), reducers or nodes. A node is an event, command or invariant
+        qualname. ``nodes`` is the last field, so the positional order of
+        earlier releases stays valid. A field can take one string or any
+        iterable of strings. The diagram draws the selected items, every edge
+        that touches one, and the nodes at both ends of those edges. A node
+        that is not selected is drawn as context.
         """
 
         namespaces: tuple[str, ...] = ()
         reactions: tuple[str, ...] = ()
         reducers: tuple[str, ...] = ()
+        nodes: tuple[str, ...] = ()
 
         def __post_init__(self) -> None:
-            for kind in ("namespaces", "reactions", "reducers"):
+            for kind in ("namespaces", "reactions", "reducers", "nodes"):
                 names = getattr(self, kind)
                 if isinstance(names, str):
                     names = (names,)
-                if isinstance(names, (bytes, bytearray)) or not all(
-                    isinstance(name, str) for name in names
+                if (
+                    names is None
+                    or isinstance(names, (bytes, bytearray))
+                    or not all(isinstance(name, str) for name in names)
                 ):
                     raise TypeError(
                         f"Focus {kind} names must be str, got {names!r}. Pass one "
                         f"name or an iterable of names."
                     )
                 object.__setattr__(self, kind, tuple(sorted(set(names))))
-            if not (self.namespaces or self.reactions or self.reducers):
+            if not (self.namespaces or self.nodes or self.reactions or self.reducers):
                 raise ValueError(
                     "Focus selects nothing. Name at least one namespace, "
-                    "reaction or reducer."
+                    "node, reaction or reducer."
                 )
 
     # ---- fields ----
@@ -486,7 +492,7 @@ class NamespaceModel:
         *,
         namespace_order: Literal["affinity", "alphabetical"] = "affinity",
         reactor_hub_min: int | None = None,
-        focus: NamespaceModel.Focus | None = None,
+        focus: NamespaceModel.Focus | Mapping[str, Any] | None = None,
         show_raises: bool = True,
         notes: Mapping[str, object] | None = None,
         muted: Iterable[str] = (),
@@ -526,17 +532,31 @@ class NamespaceModel:
           error path).
 
         ``focus`` opts in to a **partial diagram**. Pass a
-        :class:`NamespaceModel.Focus` that names namespaces, reactions or
-        reducers. Valid names are ``list(model.namespaces)``,
-        ``[r.name for r in model.reactions]`` and
-        ``[r.name for r in model.reducers]``. The diagram draws:
+        :class:`NamespaceModel.Focus`, or a mapping of its fields such as
+        JSON gives, that names namespaces, nodes, reactions or reducers.
+        Valid names are ``list(model.namespaces)``, event, command or
+        invariant qualnames, ``[r.name for r in model.reactions]`` and
+        ``[r.name for r in model.reducers]``. A node is an event, command or
+        invariant qualname: a selected command draws the edges of its inline
+        handler, which has no node of its own. A reducer name or an inline handler
+        name in ``nodes`` raises ``ValueError`` that gives the key to use.
+        A focus on an event or a command lists its side-effect handlers in
+        the footer. The diagram draws:
 
-        - every node of a selected namespace, and each selected reducer
+        - every node of a selected namespace, each selected node and each
+          selected reducer
         - every edge that has one end selected, or that a selected
-          reaction draws, with a selected reaction's solid edges as thick
-          arrows
+          reaction draws. The solid edges of a selected reaction, and of
+          the inline handler of a selected command, are thick arrows
         - the nodes at both ends of those edges, dimmed as context
-        - every other edge between two drawn nodes
+        - every other edge between two drawn nodes, except a ``folds`` or
+          ``raises`` edge whose two ends are context
+        - with ``reactor_hub_min``, the other half of a hub edge that has
+          one end selected, or that a selected reaction draws: every edge
+          out of a hub that such an edge enters, and the edge into a hub
+          that such an edge leaves. An edge added this way adds no further
+          edge, so a focus on one target of a hub draws the edge into the
+          hub but not its other targets
 
         A box is titled "(context)" when it holds no selected node. A focused
         diagram draws no entry arrows: an entry point is a fact about the
@@ -556,6 +576,8 @@ class NamespaceModel:
         qualname. A note can be any value, written as text. The renderer
         writes each Mermaid-special character as an entity code. A key that
         names nothing raises ``ValueError`` that lists the valid keys.
+        A reducer or a ``Derived`` whose name is the qualname of a node of
+        the model raises ``ValueError``, whatever the focus.
 
         ``muted`` fades the nodes and the reaction edges it names, with the
         same keys as ``notes``. A client can mark a part of the graph that it
@@ -572,7 +594,7 @@ class NamespaceModel:
             self,
             namespace_order=namespace_order,
             reactor_hub_min=reactor_hub_min,
-            focus=focus,
+            focus=self.Focus(**focus) if isinstance(focus, Mapping) else focus,
             show_raises=show_raises,
             notes=notes,
             muted=muted,

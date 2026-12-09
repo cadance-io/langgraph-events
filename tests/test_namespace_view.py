@@ -8,6 +8,7 @@ import pytest
 
 from langgraph_events import (
     Command,
+    Derived,
     DomainEvent,
     EventGraph,
     HandlerRaised,
@@ -65,6 +66,18 @@ class _Ops(Namespace):
             return _Ops.Ping.Pinged()
 
     pings = ScalarReducer[DomainEvent, Any](event_type=DomainEvent, fn=lambda e: 1)
+
+
+class _Vote(Namespace):
+    class Cast(Command):
+        class Counted(DomainEvent):
+            pass
+
+        class Spoiled(DomainEvent):
+            pass
+
+        def handle(self) -> _Vote.Cast.Counted | _Vote.Cast.Spoiled:
+            return _Vote.Cast.Counted()
 
 
 @on(_Clock.Tick.Ticked)
@@ -228,6 +241,10 @@ def describe_focus():
             with pytest.raises(TypeError, match="names must be str"):
                 Focus(namespaces=b"_Ledger")
 
+    def when_the_fields_are_positional():
+        def it_reads_the_second_as_reactions():
+            assert Focus((), "note_each_tick") == Focus(reactions="note_each_tick")
+
     def when_it_names_an_unknown_reaction():
         def it_names_the_nearest_valid_reaction_in_the_error():
             with pytest.raises(ValueError, match="note_each_tick"):
@@ -272,6 +289,188 @@ def describe_focus():
         def it_draws_the_events_the_reducer_folds():
             output = _focused(reducers=("edge_total",))
             assert "Committed -.->|folds| _reducer_edge_total" in output
+
+    def when_a_hub_outside_the_focus_produces_a_selected_node():
+        def it_draws_the_source_of_the_hub():
+            output = _gate_model().mermaid(
+                focus=Focus(namespaces="_Gate"), reactor_hub_min=1
+            )
+
+            assert "Ticked --> _hub_Ticked_request_open" in output
+
+    def when_it_selects_a_command_node():
+        def it_draws_the_command_as_selected():
+            assert "Tick{{Tick}}:::cmd" in _focused(nodes=("_Clock.Tick",))
+
+        def it_draws_the_edge_of_its_inline_handler_as_a_thick_arrow():
+            assert "Tick ==> Ticked" in _focused(nodes=("_Clock.Tick",))
+
+        def it_draws_the_outcome_as_context():
+            assert "Ticked(Ticked):::ctx" in _focused(nodes=("_Clock.Tick",))
+
+        def with_a_handler_that_dispatches_through_a_hub():
+            def it_draws_the_targets_of_the_hub():
+                output = _model().mermaid(
+                    focus=Focus(nodes="_Clock.Tick"), reactor_hub_min=1
+                )
+
+                assert "_hub_Tick ==> Ticked" in output
+
+    def when_it_selects_one_outcome_of_a_hub():
+        def it_draws_the_edge_into_the_hub():
+            assert "Cast --> _hub_Cast" in _vote_focus()
+
+        def it_leaves_out_the_other_outcomes_of_the_hub():
+            assert "Spoiled" not in _vote_focus()
+
+    def when_it_selects_an_event_node():
+        def it_draws_the_edge_that_produces_the_event_as_a_thin_arrow():
+            assert "Tick --> Ticked" in _focused(nodes=("_Clock.Tick.Ticked",))
+
+        def it_draws_the_edge_of_a_reaction_to_the_event():
+            output = _focused(nodes=("_Clock.Tick.Ticked",))
+
+            assert 'Ticked -->|"note_each_tick [orchestrate]"| Note' in output
+
+        def it_draws_the_event_as_selected():
+            output = _focused(nodes=("_Clock.Tick.Ticked",))
+
+            assert "Ticked(Ticked):::devt" in output
+
+        def with_a_side_effect_handler_of_the_event():
+            def it_lists_the_handler_in_the_footer():
+                output = _focused(nodes=("HandlerRaised",))
+
+                assert "%% Side-effect handlers: recover_ledger (HandlerRaised)" in (
+                    output
+                )
+
+    def when_it_names_an_unknown_node():
+        def it_names_the_nearest_valid_node_in_the_error():
+            with pytest.raises(ValueError, match=r"Did you mean '_Clock\.Tick'"):
+                _focused(nodes=("_Clock.Tik",))
+
+    def when_a_node_names_a_reducer():
+        def it_raises_value_error_that_points_to_reducers():
+            with pytest.raises(ValueError, match="use reducers="):
+                _focused(nodes=("edge_total",))
+
+    def when_a_reducer_has_the_qualname_of_an_event():
+        def it_raises_value_error_that_names_the_clash():
+            clash = ScalarReducer[_Ops.Ping.Pinged, Any](
+                name="HandlerRaised", event_type=_Ops.Ping.Pinged, fn=lambda e: 1
+            )
+            model = EventGraph([report_failure], reducers=[clash]).namespaces()
+
+            with pytest.raises(
+                ValueError, match="'HandlerRaised' is both a reducer and a node"
+            ):
+                model.mermaid(focus=Focus(nodes=("HandlerRaised",)))
+
+        def without_a_focus():
+            def it_raises_value_error():
+                clash = ScalarReducer[_Ops.Ping.Pinged, Any](
+                    name="HandlerRaised", event_type=_Ops.Ping.Pinged, fn=lambda e: 1
+                )
+                model = EventGraph([report_failure], reducers=[clash]).namespaces()
+
+                with pytest.raises(
+                    ValueError, match="'HandlerRaised' is both a reducer and a node"
+                ):
+                    model.mermaid()
+
+    def when_a_derived_has_the_qualname_of_an_event():
+        def it_raises_value_error_that_names_the_clash():
+            def read(edge_total: Any) -> Any:
+                return edge_total
+
+            clash = Derived(name="HandlerRaised", fn=read)
+            model = EventGraph(
+                [report_failure, _Ledger.Commit], reducers=[edge_total, clash]
+            ).namespaces()
+
+            with pytest.raises(
+                ValueError, match="'HandlerRaised' is both a Derived and a node"
+            ):
+                model.mermaid()
+
+    def when_a_node_names_an_inline_handler():
+        def it_raises_value_error_that_gives_the_command_key():
+            name = _inline_name(_Clock.Tick)
+
+            with pytest.raises(ValueError, match=r"use the key '_Clock\.Tick'"):
+                _focused(nodes=(name,))
+
+    def when_a_field_is_none():
+        def it_raises_type_error():
+            with pytest.raises(TypeError, match="names must be str, got None"):
+                _model().mermaid(focus={"nodes": None})
+
+    def when_it_selects_a_node_and_a_reaction():
+        def it_draws_the_edges_of_both():
+            output = _focused(nodes=("_Ledger.Commit",), reactions=("note_each_tick",))
+
+            assert "Commit ==> Committed" in output
+            assert 'Ticked ==>|"note_each_tick [orchestrate]"| Note' in output
+
+    def when_it_is_a_mapping():
+        def it_draws_as_the_same_focus():
+            focus = {"nodes": ["_Clock.Tick"], "reactions": "note_each_tick"}
+
+            assert _model().mermaid(focus=focus) == _focused(
+                nodes=("_Clock.Tick",), reactions=("note_each_tick",)
+            )
+
+        def with_an_unknown_field():
+            def it_raises_type_error():
+                with pytest.raises(
+                    TypeError, match="unexpected keyword argument 'node'"
+                ):
+                    _model().mermaid(focus={"node": "_Clock.Tick"})
+
+    def when_a_fold_or_raises_edge_joins_two_context_nodes():
+        def it_leaves_out_the_raises_edge():
+            assert 'Commit -.->|"(raises)"| HandlerRaised' not in _context_focus()
+
+        def it_leaves_out_the_fold_edge():
+            assert "Pinged -.->|folds| _reducer_every_fact" not in _context_focus()
+
+        def it_draws_the_fold_edge_from_a_selected_node():
+            assert "Committed -.->|folds| _reducer_every_fact" in _context_focus()
+
+        def it_draws_an_edge_of_another_kind():
+            assert "HandlerRaised -->|" in _context_focus()
+
+        def with_a_selected_reaction_that_raises():
+            def it_draws_the_raises_edge():
+                model = _context_model()
+                handlers = model.command_handlers
+                commit = next(r.name for r in handlers if _Ledger.Commit in r.commands)
+
+                output = model.mermaid(focus=Focus(nodes="_Ops.Ping", reactions=commit))
+
+                assert 'Commit -.->|"(raises)"| HandlerRaised' in output
+
+
+every_fact = ScalarReducer[DomainEvent, Any](
+    name="every_fact", event_type=DomainEvent, fn=lambda e: 1
+)
+
+
+def _context_model() -> NamespaceModel:
+    return EventGraph(
+        [_Ledger.Commit, report_failure, _Ops.Ping], reducers=[every_fact]
+    ).namespaces()
+
+
+def _context_focus() -> str:
+    focus = Focus(nodes=("_Ledger.Commit.Committed", "_Ops.Ping"))
+    return _context_model().mermaid(focus=focus)
+
+
+def _vote_focus() -> str:
+    model = EventGraph([_Vote.Cast]).namespaces()
+    return model.mermaid(focus=Focus(nodes="_Vote.Cast.Counted"), reactor_hub_min=2)
 
 
 def _noted(**notes: str) -> str:
@@ -432,6 +631,12 @@ def describe_truth_of_the_drawing():
             output = _gate_model().mermaid(focus=Focus(reactions="explain_locked"))
 
             assert "_Unlocked{_Unlocked}:::ctx" in output
+
+    def when_a_focus_selects_an_invariant():
+        def it_draws_the_invariant_as_selected():
+            output = _gate_model().mermaid(focus=Focus(nodes="_Unlocked"))
+
+            assert "_Unlocked{_Unlocked}:::inv" in output
 
         def it_writes_a_note_on_the_invariant():
             qualname = _Unlocked.__qualname__
