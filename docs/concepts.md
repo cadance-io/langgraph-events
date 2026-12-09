@@ -434,12 +434,13 @@ ends, dimmed as context. It also draws the other edges between two drawn nodes. 
 `raises` edge between two context nodes is left out, unless a selected reaction draws it. The
 `reads` edge into a `Derived` or a `RunScoped` service follows the same rule as a `folds` edge.
 
-`Focus(nodes=...)` selects an event or a command by its qualname, the key that `notes` uses. A
-reducer name in `nodes` raises `ValueError`: select a reducer with `reducers=`. An
-inline command handler has no node of its own. A focus on its command draws its edges as thick
-arrows, the same as a selected reaction. A qualname does not change when a handler is added, but
-the positional name of an inline handler (`handle_2`) can. `mermaid(focus=...)` also takes a
-mapping of the `Focus` fields, such as `{"nodes": ["Order.Place"]}` from JSON.
+`Focus(nodes=...)` selects an event or a command. Each name is an event or command qualname. A
+reducer name in `nodes` raises `ValueError`: select a reducer with `reducers=`. An inline command
+handler has no node of its own. A focus on its command draws its edges as thick arrows, the same
+as a selected reaction. An inline handler name in `nodes` raises `ValueError` that gives the
+command key. A qualname does not change when a handler is added, but the positional name of an
+inline handler (`handle_2`) can. `mermaid(focus=...)` also takes a mapping of the `Focus` fields,
+such as `{"nodes": ["Order.Place"]}` from JSON.
 
 `notes` writes runtime facts on nodes and on a handler's edges, and `muted` fades what the client
 does not use. A count of how often a handler wrote events comes from the recorded causes:

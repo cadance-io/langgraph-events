@@ -19,8 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mermaid(focus=...)` takes a mapping of the `Focus` fields, such as a JSON object. An unknown
   field raises `TypeError`.
 - With `reactor_hub_min`, a focused diagram draws every edge out of a hub when it keeps the edge
-  into the hub on its own. An edge is kept on its own when one end is selected or when the focus
-  names its reaction. An edge that only completes a hub does not complete a second hub. So a
+  into the hub on its own. It also draws the one edge into a hub when it keeps an edge out of the
+  hub on its own. An edge is kept on its own when one end is selected or when the focus names its
+  reaction. An edge that only completes a hub does not complete a second hub. So a
   focus on one target of a hub draws the edge into the hub, but not the other targets of the
   hub. A focus on a node selects a hub only through its edges.
 
@@ -33,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   touches a selected node, or that a selected reaction draws, stays. The `reads` edge into a
   `Derived` or a `RunScoped` service shares the `folds` style and follows the same rule. Other
   edge kinds between two context nodes are unchanged.
+- Visible change: `mermaid()` raises `ValueError` when a reducer or a `Derived` has the qualname
+  of a drawn event or command. The error names the clash and says to rename the reducer. Before,
+  the reducer key hid the event key in `notes` and `muted`, and `Focus(nodes=...)` refused the
+  event as a reducer name.
 
 ### Fixed
 

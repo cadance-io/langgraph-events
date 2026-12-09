@@ -69,8 +69,18 @@ def _label(name: str, note: object | None) -> str:
 
 
 def _node_ids_by_key(d: NamespaceModel, node_id: dict[type, str]) -> dict[str, str]:
-    """The node ID of each key that ``notes`` and ``muted`` accept."""
+    """The node ID of each key that ``notes`` and ``muted`` accept.
+
+    Raise ``ValueError`` when a reducer or a ``Derived`` has the qualname of
+    a drawn event or command, because one key cannot name two nodes.
+    """
     by_key = {cls.__qualname__: nid for cls, nid in node_id.items()}
+    for name in [r.name for r in d.reducers] + [dv.name for dv in d.derived]:
+        if name in by_key:
+            raise ValueError(
+                f"{name!r} is both a reducer and an event or command node of "
+                f"the model. Rename the reducer."
+            )
     return by_key | {r.name: _reducer_node_id(r.name) for r in d.reducers}
 
 
