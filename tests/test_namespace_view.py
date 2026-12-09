@@ -273,6 +273,14 @@ def describe_focus():
             output = _focused(reducers=("edge_total",))
             assert "Committed -.->|folds| _reducer_edge_total" in output
 
+    def when_a_hub_outside_the_focus_produces_a_selected_node():
+        def it_draws_the_source_of_the_hub():
+            output = _gate_model().mermaid(
+                focus=Focus(namespaces="_Gate"), reactor_hub_min=1
+            )
+
+            assert "Ticked --> _hub_Ticked_request_open" in output
+
 
 def _noted(**notes: str) -> str:
     return _model().mermaid(notes=notes)

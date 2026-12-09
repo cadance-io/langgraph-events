@@ -75,12 +75,15 @@ def _make_view(
     edges: list[_FlowEdge],
     namespace_of: dict[str, str],
     standalone: set[str],
+    hubs: frozenset[str],
 ) -> _View:
     """Choose the drawn nodes: the ends of the kept edges, plus selected nodes.
 
     Under a focus, an edge is kept when one end is selected or when the
-    focus names its reaction. Without a focus, only hidden ``raises``
-    edges remove nodes, and ``standalone`` nodes stay drawn.
+    focus names its reaction. A hub splits each edge of one dispatch in
+    two, so a kept edge out of a hub keeps the edge into it. Without a
+    focus, only hidden ``raises`` edges remove nodes, and ``standalone``
+    nodes stay drawn.
     """
     if focus is None:
         if show_raises:
@@ -94,6 +97,8 @@ def _make_view(
         for e in edges
         if e.src in selected or e.tgt in selected or e.via in focus.reactions
     ]
+    feeding = {e.src for e in kept if e.src in hubs}
+    kept += [e for e in edges if e.tgt in feeding]
     ends = {n for e in kept for n in (e.src, e.tgt)}
     holding = frozenset(namespace_of[n] for n in selected if n in namespace_of)
     return _View(frozenset(ends | selected), frozenset(selected), focus, holding)

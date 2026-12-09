@@ -747,6 +747,7 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
         {node_id[inv.cls] for inv in d.invariants}
         | {_reducer_node_id(name) for name, _ in placed_reducers}
         | {_service_node_id(rs.name) for rs in d.run_scoped},
+        frozenset(hubs.values()),
     )
     edges = [
         _styled_edge(

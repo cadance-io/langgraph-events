@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- With `reactor_hub_min`, a focused diagram draws the edge into each hub that it draws an edge
+  out of. Before, a focus on the target of a hub outside the focus drew the hub with no source,
+  and Mermaid drew the hub as a plain box outside its namespace.
+
 ## [0.57.0] - 2026-11-24
 
 ### Breaking
