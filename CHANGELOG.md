@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Focus(nodes=...)` selects an event or a command node by its qualname. A reducer name in
-  `nodes` raises `ValueError` that says to use `reducers=`. An inline handler name in `nodes`
-  raises `ValueError` that gives the command key. `None` as a `Focus` field raises `TypeError`.
+- `Focus(nodes=...)` selects an event, a command or an invariant node by its qualname. A
+  reducer name in `nodes` raises `ValueError` that says to use `reducers=`. An inline handler
+  name in `nodes` raises `ValueError` that gives the command key. `None` as a `Focus` field
+  raises `TypeError`.
   The diagram draws the node, every edge into or out of it, and the node at the other end
   dimmed as context. A focus on a command draws the edges of its inline handler. The
   positional name of an inline handler (`handle_2`) changes when a handler is added, and the
@@ -34,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   touches a selected node, or that a selected reaction draws, stays. The `reads` edge into a
   `Derived` or a `RunScoped` service shares the `folds` style and follows the same rule. Other
   edge kinds between two context nodes are unchanged.
-- Visible change: `mermaid()` raises `ValueError` when a reducer or a `Derived` has the qualname
-  of a drawn event or command. The error names the clash and says to rename the reducer. Before,
+- Visible change: `mermaid()` raises `ValueError` when a reducer or a `Derived` name equals the
+  qualname of an event, a command or an invariant of the model. The check covers the whole model,
+  whatever the focus. The error names the clash and the declared kind. Before,
   the reducer key hid the event key in `notes` and `muted`, and `Focus(nodes=...)` refused the
   event as a reducer name.
 

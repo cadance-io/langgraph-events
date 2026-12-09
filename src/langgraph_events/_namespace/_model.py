@@ -390,8 +390,8 @@ class NamespaceModel:
         """The part of the model that ``mermaid(focus=...)`` draws.
 
         Each field names items of one kind: namespaces, nodes, reactions
-        (handler names) or reducers. A node is an event or command qualname.
-        A field can take one string or any iterable of strings. The diagram
+        (handler names) or reducers. A node is an event, command or invariant
+        qualname. A field can take one string or any iterable of strings. The diagram
         draws the selected items, every edge that touches one, and the nodes
         at both ends of those edges. A node that is not selected is drawn as context.
         """
@@ -532,11 +532,11 @@ class NamespaceModel:
         ``focus`` opts in to a **partial diagram**. Pass a
         :class:`NamespaceModel.Focus`, or a mapping of its fields such as
         JSON gives, that names namespaces, nodes, reactions or reducers.
-        Valid names are ``list(model.namespaces)``, event or command
-        qualnames, ``[r.name for r in model.reactions]`` and
-        ``[r.name for r in model.reducers]``. A node is an event or command
-        qualname: a selected command draws the edges of its inline handler,
-        which has no node of its own. A reducer name or an inline handler
+        Valid names are ``list(model.namespaces)``, event, command or
+        invariant qualnames, ``[r.name for r in model.reactions]`` and
+        ``[r.name for r in model.reducers]``. A node is an event, command or
+        invariant qualname: a selected command draws the edges of its inline
+        handler, which has no node of its own. A reducer name or an inline handler
         name in ``nodes`` raises ``ValueError`` that gives the key to use.
         The diagram draws:
 
@@ -573,6 +573,8 @@ class NamespaceModel:
         qualname. A note can be any value, written as text. The renderer
         writes each Mermaid-special character as an entity code. A key that
         names nothing raises ``ValueError`` that lists the valid keys.
+        A reducer or a ``Derived`` whose name is the qualname of a node of
+        the model raises ``ValueError``, whatever the focus.
 
         ``muted`` fades the nodes and the reaction edges it names, with the
         same keys as ``notes``. A client can mark a part of the graph that it

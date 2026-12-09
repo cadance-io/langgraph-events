@@ -351,17 +351,19 @@ def describe_focus():
             with pytest.raises(ValueError, match="use reducers="):
                 _focused(nodes=("edge_total",))
 
-    def when_a_reducer_has_the_qualname_of_a_drawn_event():
+    def when_a_reducer_has_the_qualname_of_an_event():
         def it_raises_value_error_that_names_the_clash():
             clash = ScalarReducer[_Ops.Ping.Pinged, Any](
                 name="HandlerRaised", event_type=_Ops.Ping.Pinged, fn=lambda e: 1
             )
             model = EventGraph([report_failure], reducers=[clash]).namespaces()
 
-            with pytest.raises(ValueError, match="'HandlerRaised' is both a reducer"):
+            with pytest.raises(
+                ValueError, match="'HandlerRaised' is both a reducer and a node"
+            ):
                 model.mermaid(focus=Focus(nodes=("HandlerRaised",)))
 
-    def when_a_derived_has_the_qualname_of_a_drawn_event():
+    def when_a_derived_has_the_qualname_of_an_event():
         def it_raises_value_error_that_names_the_clash():
             def read(edge_total: Any) -> Any:
                 return edge_total
@@ -371,7 +373,9 @@ def describe_focus():
                 [report_failure, _Ledger.Commit], reducers=[edge_total, clash]
             ).namespaces()
 
-            with pytest.raises(ValueError, match="'HandlerRaised' is both a reducer"):
+            with pytest.raises(
+                ValueError, match="'HandlerRaised' is both a Derived and a node"
+            ):
                 model.mermaid()
 
     def when_a_node_names_an_inline_handler():

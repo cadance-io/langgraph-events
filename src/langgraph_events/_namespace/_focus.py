@@ -17,8 +17,8 @@ def _check_focus_names(
 ) -> None:
     """Raise ``ValueError`` for a focus name that the model does not hold.
 
-    A node is an event or command qualname. A reducer name or the name of
-    an inline command handler in ``nodes`` raises with the key to use.
+    A node is an event, command or invariant qualname. A reducer name or the
+    name of an inline command handler in ``nodes`` raises with the key to use.
     """
     reducers = {r.name for r in d.reducers} | {dv.name for dv in d.derived}
     for name in focus.nodes:
