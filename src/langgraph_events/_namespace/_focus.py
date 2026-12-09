@@ -24,8 +24,8 @@ def _check_focus_names(
     for name in focus.nodes:
         if name in reducers:
             raise ValueError(
-                f"Focus nodes names the reducer {name!r}. A node is an event "
-                f"or command qualname: use reducers={name!r}."
+                f"Focus nodes names the reducer {name!r}. A node is an event, "
+                f"command or invariant qualname: use reducers={name!r}."
             )
         keys.refuse_inline("Focus nodes", name)
     known_by_kind = {

@@ -241,6 +241,10 @@ def describe_focus():
             with pytest.raises(TypeError, match="names must be str"):
                 Focus(namespaces=b"_Ledger")
 
+    def when_the_fields_are_positional():
+        def it_reads_the_second_as_reactions():
+            assert Focus((), "note_each_tick") == Focus(reactions="note_each_tick")
+
     def when_it_names_an_unknown_reaction():
         def it_names_the_nearest_valid_reaction_in_the_error():
             with pytest.raises(ValueError, match="note_each_tick"):
@@ -363,6 +367,18 @@ def describe_focus():
             ):
                 model.mermaid(focus=Focus(nodes=("HandlerRaised",)))
 
+        def without_a_focus():
+            def it_raises_value_error():
+                clash = ScalarReducer[_Ops.Ping.Pinged, Any](
+                    name="HandlerRaised", event_type=_Ops.Ping.Pinged, fn=lambda e: 1
+                )
+                model = EventGraph([report_failure], reducers=[clash]).namespaces()
+
+                with pytest.raises(
+                    ValueError, match="'HandlerRaised' is both a reducer and a node"
+                ):
+                    model.mermaid()
+
     def when_a_derived_has_the_qualname_of_an_event():
         def it_raises_value_error_that_names_the_clash():
             def read(edge_total: Any) -> Any:
@@ -407,7 +423,9 @@ def describe_focus():
 
         def with_an_unknown_field():
             def it_raises_type_error():
-                with pytest.raises(TypeError, match="node"):
+                with pytest.raises(
+                    TypeError, match="unexpected keyword argument 'node'"
+                ):
                     _model().mermaid(focus={"node": "_Clock.Tick"})
 
     def when_a_fold_or_raises_edge_joins_two_context_nodes():
@@ -613,6 +631,12 @@ def describe_truth_of_the_drawing():
             output = _gate_model().mermaid(focus=Focus(reactions="explain_locked"))
 
             assert "_Unlocked{_Unlocked}:::ctx" in output
+
+    def when_a_focus_selects_an_invariant():
+        def it_draws_the_invariant_as_selected():
+            output = _gate_model().mermaid(focus=Focus(nodes="_Unlocked"))
+
+            assert "_Unlocked{_Unlocked}:::inv" in output
 
         def it_writes_a_note_on_the_invariant():
             qualname = _Unlocked.__qualname__

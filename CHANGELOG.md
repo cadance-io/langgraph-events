@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+`mermaid()` refuses a reducer or a `Derived` whose name equals the qualname of a node.
+
+| Before | Now | Fix |
+|---|---|---|
+| A reducer or a `Derived` could share its name with the qualname of an event, a command or an invariant. The reducer key hid the event key in `notes` and `muted`, and `Focus(nodes=...)` refused the event as a reducer name | `mermaid()` raises `ValueError` when a reducer or a `Derived` name equals the qualname of an event, a command or an invariant of the model. The check covers the whole model, whatever the focus. The error names the clash and the declared kind | Rename the reducer or the `Derived`. A reducer rename also renames its state channel and the handler parameter that reads it, so a stored checkpoint that holds the old channel needs a migration. Renaming the event class instead is the alternative |
+
 ### Added
 
 - `Focus(nodes=...)` selects an event, a command or an invariant node by its qualname. A
@@ -17,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dimmed as context. A focus on a command draws the edges of its inline handler. The
   positional name of an inline handler (`handle_2`) changes when a handler is added, and the
   qualname does not. A wrong name raises `ValueError` with the nearest valid name.
+  `nodes` is the last `Focus` field, so positional `Focus` calls of earlier releases keep
+  their meaning.
+- A focus on an event or a command lists its side-effect handlers in the diagram footer.
 - `mermaid(focus=...)` takes a mapping of the `Focus` fields, such as a JSON object. An unknown
   field raises `TypeError`.
 - With `reactor_hub_min`, a focused diagram draws every edge out of a hub when it keeps the edge
@@ -35,11 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   touches a selected node, or that a selected reaction draws, stays. The `reads` edge into a
   `Derived` or a `RunScoped` service shares the `folds` style and follows the same rule. Other
   edge kinds between two context nodes are unchanged.
-- Visible change: `mermaid()` raises `ValueError` when a reducer or a `Derived` name equals the
-  qualname of an event, a command or an invariant of the model. The check covers the whole model,
-  whatever the focus. The error names the clash and the declared kind. Before,
-  the reducer key hid the event key in `notes` and `muted`, and `Focus(nodes=...)` refused the
-  event as a reducer name.
 
 ### Fixed
 

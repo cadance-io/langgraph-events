@@ -389,20 +389,22 @@ class NamespaceModel:
     class Focus:
         """The part of the model that ``mermaid(focus=...)`` draws.
 
-        Each field names items of one kind: namespaces, nodes, reactions
-        (handler names) or reducers. A node is an event, command or invariant
-        qualname. A field can take one string or any iterable of strings. The diagram
-        draws the selected items, every edge that touches one, and the nodes
-        at both ends of those edges. A node that is not selected is drawn as context.
+        Each field names items of one kind: namespaces, reactions (handler
+        names), reducers or nodes. A node is an event, command or invariant
+        qualname. ``nodes`` is the last field, so the positional order of
+        earlier releases stays valid. A field can take one string or any
+        iterable of strings. The diagram draws the selected items, every edge
+        that touches one, and the nodes at both ends of those edges. A node
+        that is not selected is drawn as context.
         """
 
         namespaces: tuple[str, ...] = ()
-        nodes: tuple[str, ...] = ()
         reactions: tuple[str, ...] = ()
         reducers: tuple[str, ...] = ()
+        nodes: tuple[str, ...] = ()
 
         def __post_init__(self) -> None:
-            for kind in ("namespaces", "nodes", "reactions", "reducers"):
+            for kind in ("namespaces", "reactions", "reducers", "nodes"):
                 names = getattr(self, kind)
                 if isinstance(names, str):
                     names = (names,)
@@ -538,7 +540,8 @@ class NamespaceModel:
         invariant qualname: a selected command draws the edges of its inline
         handler, which has no node of its own. A reducer name or an inline handler
         name in ``nodes`` raises ``ValueError`` that gives the key to use.
-        The diagram draws:
+        A focus on an event or a command lists its side-effect handlers in
+        the footer. The diagram draws:
 
         - every node of a selected namespace, each selected node and each
           selected reducer

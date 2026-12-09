@@ -439,7 +439,8 @@ invariant qualname. A reducer name in `nodes` raises `ValueError`: select a redu
 `reducers=`. An inline command handler has no node of its own. A focus on its command draws its
 edges as thick arrows, the same as a selected reaction. An inline handler name in `nodes` raises
 `ValueError` that gives the command key. A qualname does not change when a handler is added,
-but the positional name of an inline handler (`handle_2`) can. `mermaid(focus=...)` also takes a
+but the positional name of an inline handler (`handle_2`) can. A focus on an event or a command
+lists its side-effect handlers in the diagram footer. `mermaid(focus=...)` also takes a
 mapping of the `Focus` fields, such as `{"nodes": ["Order.Place"]}` from JSON.
 
 `notes` writes runtime facts on nodes and on a handler's edges, and `muted` fades what the client
