@@ -53,6 +53,20 @@ class _View:
     def is_context(self, node: str) -> bool:
         return self.focus is not None and node not in self.selected
 
+    def draws(self, edge: _FlowEdge) -> bool:
+        """Whether the diagram draws *edge*.
+
+        A focused diagram leaves out a ``folds`` or ``raises`` edge whose
+        two ends are context, unless the focus names its reaction.
+        """
+        if not (self.shows(edge.src) and self.shows(edge.tgt)):
+            return False
+        if self.focus is None or edge.tag not in ("folds", "raises"):
+            return True
+        if edge.via in self.focus.reactions:
+            return True
+        return not (self.is_context(edge.src) and self.is_context(edge.tgt))
+
     def title(self, namespace: str) -> str:
         if (
             self.focus is None

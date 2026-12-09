@@ -540,10 +540,11 @@ class NamespaceModel:
         - every node of a selected namespace, each selected node and each
           selected reducer
         - every edge that has one end selected, or that a selected
-          reaction draws, with a selected reaction's solid edges as thick
-          arrows
+          reaction draws. The solid edges of a selected reaction, and of
+          the inline handler of a selected command, are thick arrows
         - the nodes at both ends of those edges, dimmed as context
-        - every other edge between two drawn nodes
+        - every other edge between two drawn nodes, except a ``folds`` or
+          ``raises`` edge whose two ends are context
         - with ``reactor_hub_min``, the other half of each hub edge it
           draws: the edges out of a hub that a drawn edge enters, and the
           edge into a hub that a drawn edge leaves

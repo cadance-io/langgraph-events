@@ -88,6 +88,17 @@ class _Keys:
     reactions: frozenset[str]
     inline: Mapping[str, str]
 
+    def thick(self, focus: NamespaceModel.Focus | None) -> frozenset[str]:
+        """The reactions whose solid edges *focus* draws as thick arrows.
+
+        A selected reaction is one. The inline handler of a selected command
+        is one too, because its edges have no node of their own.
+        """
+        if focus is None:
+            return frozenset()
+        inline = {name for name, cmd in self.inline.items() if cmd in focus.nodes}
+        return frozenset(focus.reactions) | inline
+
     def check(self, option: str, keys: Iterable[str]) -> None:
         """Raise ``ValueError`` for a key of *option* that names nothing."""
         for name in keys:
@@ -755,10 +766,10 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
             e,
             notes,
             keys.reactions & frozenset(muted),
-            frozenset(focus.reactions) if focus is not None else frozenset(),
+            keys.thick(focus),
         )
         for e in edges
-        if view.shows(e.src) and view.shows(e.tgt)
+        if view.draws(e)
     ]
     invariant_edges = [
         e for e in invariant_edges if view.shows(e.src) and view.shows(e.tgt)

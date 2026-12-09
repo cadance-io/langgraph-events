@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `reactor_hub_min`, a focused diagram draws the edges out of each hub that it draws an
   edge into. A focus on a node selects a hub only through its edges.
 
+### Changed
+
+- A focused diagram draws the solid edges of the inline handler of a selected command as thick
+  `==>` arrows, the same as the edges of a selected reaction.
+- Visible change: a focused diagram no longer draws a `folds` edge or a `(raises)` edge whose two
+  ends are context nodes. Before, it drew every edge between two drawn nodes. An edge that
+  touches a selected node, or that a selected reaction draws, stays. The `reads` edge into a
+  `Derived` or a `RunScoped` service shares the `folds` style and follows the same rule. Other
+  edge kinds between two context nodes are unchanged.
+
 ### Fixed
 
 - With `reactor_hub_min`, a focused diagram draws the edge into each hub that it draws an edge

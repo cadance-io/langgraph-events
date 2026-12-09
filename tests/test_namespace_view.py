@@ -297,8 +297,8 @@ def describe_focus():
         def it_draws_the_command_as_selected():
             assert "Tick{{Tick}}:::cmd" in _focused(nodes=("_Clock.Tick",))
 
-        def it_draws_the_edge_of_its_inline_handler():
-            assert "Tick --> Ticked" in _focused(nodes=("_Clock.Tick",))
+        def it_draws_the_edge_of_its_inline_handler_as_a_thick_arrow():
+            assert "Tick ==> Ticked" in _focused(nodes=("_Clock.Tick",))
 
         def it_draws_the_outcome_as_context():
             assert "Ticked(Ticked):::ctx" in _focused(nodes=("_Clock.Tick",))
@@ -309,7 +309,7 @@ def describe_focus():
                     focus=Focus(nodes="_Clock.Tick"), reactor_hub_min=1
                 )
 
-                assert "_hub_Tick --> Ticked" in output
+                assert "_hub_Tick ==> Ticked" in output
 
     def when_it_selects_one_outcome_of_a_hub():
         def it_draws_the_edge_into_the_hub():
@@ -319,7 +319,7 @@ def describe_focus():
             assert "Spoiled" not in _vote_focus()
 
     def when_it_selects_an_event_node():
-        def it_draws_the_edge_that_produces_the_event():
+        def it_draws_the_edge_that_produces_the_event_as_a_thin_arrow():
             assert "Tick --> Ticked" in _focused(nodes=("_Clock.Tick.Ticked",))
 
         def it_draws_the_edge_of_a_reaction_to_the_event():
@@ -341,7 +341,7 @@ def describe_focus():
         def it_draws_the_edges_of_both():
             output = _focused(nodes=("_Ledger.Commit",), reactions=("note_each_tick",))
 
-            assert "Commit --> Committed" in output
+            assert "Commit ==> Committed" in output
             assert 'Ticked ==>|"note_each_tick [orchestrate]"| Note' in output
 
     def when_it_is_a_mapping():
@@ -356,6 +356,45 @@ def describe_focus():
             def it_raises_type_error():
                 with pytest.raises(TypeError, match="node"):
                     _model().mermaid(focus={"node": "_Clock.Tick"})
+
+    def when_a_fold_or_raises_edge_joins_two_context_nodes():
+        def it_leaves_out_the_raises_edge():
+            assert 'Commit -.->|"(raises)"| HandlerRaised' not in _context_focus()
+
+        def it_leaves_out_the_fold_edge():
+            assert "Pinged -.->|folds| _reducer_every_fact" not in _context_focus()
+
+        def it_draws_the_fold_edge_from_a_selected_node():
+            assert "Committed -.->|folds| _reducer_every_fact" in _context_focus()
+
+        def it_draws_an_edge_of_another_kind():
+            assert "HandlerRaised -->|" in _context_focus()
+
+        def with_a_selected_reaction_that_raises():
+            def it_draws_the_raises_edge():
+                model = _context_model()
+                handlers = model.command_handlers
+                commit = next(r.name for r in handlers if _Ledger.Commit in r.commands)
+
+                output = model.mermaid(focus=Focus(nodes="_Ops.Ping", reactions=commit))
+
+                assert 'Commit -.->|"(raises)"| HandlerRaised' in output
+
+
+every_fact = ScalarReducer[DomainEvent, Any](
+    name="every_fact", event_type=DomainEvent, fn=lambda e: 1
+)
+
+
+def _context_model() -> NamespaceModel:
+    return EventGraph(
+        [_Ledger.Commit, report_failure, _Ops.Ping], reducers=[every_fact]
+    ).namespaces()
+
+
+def _context_focus() -> str:
+    focus = Focus(nodes=("_Ledger.Commit.Committed", "_Ops.Ping"))
+    return _context_model().mermaid(focus=focus)
 
 
 def _vote_focus() -> str:
