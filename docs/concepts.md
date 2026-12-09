@@ -430,8 +430,12 @@ Rendered diagrams live on the [Patterns](patterns.md) page. The collapsible lege
 #### Focused diagrams
 
 `mermaid(focus=...)` draws the selected items, the edges that touch them, and the nodes at both
-ends, dimmed as context. `notes` writes runtime facts on nodes and on a handler's edges, and
-`muted` fades what the client does not use. A count of how often a handler wrote events comes
+ends, dimmed as context. `Focus(nodes=...)` selects an event or a command by its qualname, the
+key that `notes` uses. An inline command handler has no node of its own, so a focus on its
+command draws its edges. A qualname does not change when a handler is added, but the positional
+name of an inline handler (`handle_2`) can. `mermaid(focus=...)` also takes a mapping of the
+`Focus` fields, such as `{"nodes": ["Order.Place"]}` from JSON. `notes` writes runtime facts on
+nodes and on a handler's edges, and `muted` fades what the client does not use. A count of how often a handler wrote events comes
 from the recorded causes:
 
 ```python

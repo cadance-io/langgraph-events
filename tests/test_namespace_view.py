@@ -67,6 +67,18 @@ class _Ops(Namespace):
     pings = ScalarReducer[DomainEvent, Any](event_type=DomainEvent, fn=lambda e: 1)
 
 
+class _Vote(Namespace):
+    class Cast(Command):
+        class Counted(DomainEvent):
+            pass
+
+        class Spoiled(DomainEvent):
+            pass
+
+        def handle(self) -> _Vote.Cast.Counted | _Vote.Cast.Spoiled:
+            return _Vote.Cast.Counted()
+
+
 @on(_Clock.Tick.Ticked)
 def note_each_tick(event: _Clock.Tick.Ticked) -> _Clock.Note:
     return _Clock.Note()
@@ -280,6 +292,75 @@ def describe_focus():
             )
 
             assert "Ticked --> _hub_Ticked_request_open" in output
+
+    def when_it_selects_a_command_node():
+        def it_draws_the_command_as_selected():
+            assert "Tick{{Tick}}:::cmd" in _focused(nodes=("_Clock.Tick",))
+
+        def it_draws_the_edge_of_its_inline_handler():
+            assert "Tick --> Ticked" in _focused(nodes=("_Clock.Tick",))
+
+        def it_draws_the_outcome_as_context():
+            assert "Ticked(Ticked):::ctx" in _focused(nodes=("_Clock.Tick",))
+
+        def with_a_handler_that_dispatches_through_a_hub():
+            def it_draws_the_targets_of_the_hub():
+                output = _model().mermaid(
+                    focus=Focus(nodes="_Clock.Tick"), reactor_hub_min=1
+                )
+
+                assert "_hub_Tick --> Ticked" in output
+
+    def when_it_selects_one_outcome_of_a_hub():
+        def it_draws_the_edge_into_the_hub():
+            assert "Cast --> _hub_Cast" in _vote_focus()
+
+        def it_leaves_out_the_other_outcomes_of_the_hub():
+            assert "Spoiled" not in _vote_focus()
+
+    def when_it_selects_an_event_node():
+        def it_draws_the_edge_that_produces_the_event():
+            assert "Tick --> Ticked" in _focused(nodes=("_Clock.Tick.Ticked",))
+
+        def it_draws_the_edge_of_a_reaction_to_the_event():
+            output = _focused(nodes=("_Clock.Tick.Ticked",))
+
+            assert 'Ticked -->|"note_each_tick [orchestrate]"| Note' in output
+
+        def it_draws_the_event_as_selected():
+            output = _focused(nodes=("_Clock.Tick.Ticked",))
+
+            assert "Ticked(Ticked):::devt" in output
+
+    def when_it_names_an_unknown_node():
+        def it_names_the_nearest_valid_node_in_the_error():
+            with pytest.raises(ValueError, match=r"Did you mean '_Clock\.Tick'"):
+                _focused(nodes=("_Clock.Tik",))
+
+    def when_it_selects_a_node_and_a_reaction():
+        def it_draws_the_edges_of_both():
+            output = _focused(nodes=("_Ledger.Commit",), reactions=("note_each_tick",))
+
+            assert "Commit --> Committed" in output
+            assert 'Ticked ==>|"note_each_tick [orchestrate]"| Note' in output
+
+    def when_it_is_a_mapping():
+        def it_draws_as_the_same_focus():
+            focus = {"nodes": ["_Clock.Tick"], "reactions": "note_each_tick"}
+
+            assert _model().mermaid(focus=focus) == _focused(
+                nodes=("_Clock.Tick",), reactions=("note_each_tick",)
+            )
+
+        def with_an_unknown_field():
+            def it_raises_type_error():
+                with pytest.raises(TypeError, match="node"):
+                    _model().mermaid(focus={"node": "_Clock.Tick"})
+
+
+def _vote_focus() -> str:
+    model = EventGraph([_Vote.Cast]).namespaces()
+    return model.mermaid(focus=Focus(nodes="_Vote.Cast.Counted"), reactor_hub_min=2)
 
 
 def _noted(**notes: str) -> str:

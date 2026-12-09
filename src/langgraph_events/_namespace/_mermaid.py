@@ -389,11 +389,11 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
       reactor is pinned (no catch-all ``@on(InvariantViolated)``).
     - Seed events (no incoming edges) keep the thick ``==>`` entry arrow
     """
-    if focus is not None:
-        _check_focus_names(d, focus)
     node_id = _build_node_id_map(d)
     notes = dict(notes or {})
     keys = _keys(d, node_id)
+    if focus is not None:
+        _check_focus_names(d, focus, keys.nodes)
     keys.check("A note", notes)
     muted = (muted,) if isinstance(muted, str) else tuple(muted)
     keys.check("muted", muted)
@@ -747,6 +747,7 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
         {node_id[inv.cls] for inv in d.invariants}
         | {_reducer_node_id(name) for name, _ in placed_reducers}
         | {_service_node_id(rs.name) for rs in d.run_scoped},
+        keys.nodes,
         frozenset(hubs.values()),
     )
     edges = [

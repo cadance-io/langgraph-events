@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Focus(nodes=...)` selects an event or a command node by its qualname, the node key of `notes`
+  and `muted`. The diagram draws the node, every edge into or out of it, and the node at the
+  other end dimmed as context. A focus on a command draws the edges of its inline handler. The
+  positional name of an inline handler (`handle_2`) changes when a handler is added, and the
+  qualname does not. A wrong name raises `ValueError` with the nearest valid name.
+- `mermaid(focus=...)` takes a mapping of the `Focus` fields, such as a JSON object. An unknown
+  field raises `TypeError`.
+- With `reactor_hub_min`, a focused diagram draws the edges out of each hub that it draws an
+  edge into. A focus on a node selects a hub only through its edges.
+
 ### Fixed
 
 - With `reactor_hub_min`, a focused diagram draws the edge into each hub that it draws an edge
