@@ -9,15 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Focus(nodes=...)` selects an event or a command node by its qualname, the node key of `notes`
-  and `muted`. The diagram draws the node, every edge into or out of it, and the node at the
-  other end dimmed as context. A focus on a command draws the edges of its inline handler. The
+- `Focus(nodes=...)` selects an event or a command node by its qualname. A reducer name in
+  `nodes` raises `ValueError` that says to use `reducers=`. An inline handler name in `nodes`
+  raises `ValueError` that gives the command key. `None` as a `Focus` field raises `TypeError`.
+  The diagram draws the node, every edge into or out of it, and the node at the other end
+  dimmed as context. A focus on a command draws the edges of its inline handler. The
   positional name of an inline handler (`handle_2`) changes when a handler is added, and the
   qualname does not. A wrong name raises `ValueError` with the nearest valid name.
 - `mermaid(focus=...)` takes a mapping of the `Focus` fields, such as a JSON object. An unknown
   field raises `TypeError`.
-- With `reactor_hub_min`, a focused diagram draws the edges out of each hub that it draws an
-  edge into. A focus on a node selects a hub only through its edges.
+- With `reactor_hub_min`, a focused diagram draws every edge out of a hub when it keeps the edge
+  into the hub on its own. An edge is kept on its own when one end is selected or when the focus
+  names its reaction. An edge that only completes a hub does not complete a second hub. So a
+  focus on one target of a hub draws the edge into the hub, but not the other targets of the
+  hub. A focus on a node selects a hub only through its edges.
 
 ### Changed
 

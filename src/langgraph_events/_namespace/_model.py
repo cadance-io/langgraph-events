@@ -389,12 +389,11 @@ class NamespaceModel:
     class Focus:
         """The part of the model that ``mermaid(focus=...)`` draws.
 
-        Each field names items of one kind: namespaces, nodes (the keys of
-        ``notes``: an event or command qualname, or a reducer name),
-        reactions (handler names) or reducers. A field can take one string
-        or any iterable of strings. The diagram draws the selected items,
-        every edge that touches one, and the nodes at both ends of those
-        edges. A node that is not selected is drawn as context.
+        Each field names items of one kind: namespaces, nodes, reactions
+        (handler names) or reducers. A node is an event or command qualname.
+        A field can take one string or any iterable of strings. The diagram
+        draws the selected items, every edge that touches one, and the nodes
+        at both ends of those edges. A node that is not selected is drawn as context.
         """
 
         namespaces: tuple[str, ...] = ()
@@ -407,8 +406,10 @@ class NamespaceModel:
                 names = getattr(self, kind)
                 if isinstance(names, str):
                     names = (names,)
-                if isinstance(names, (bytes, bytearray)) or not all(
-                    isinstance(name, str) for name in names
+                if (
+                    names is None
+                    or isinstance(names, (bytes, bytearray))
+                    or not all(isinstance(name, str) for name in names)
                 ):
                     raise TypeError(
                         f"Focus {kind} names must be str, got {names!r}. Pass one "
@@ -531,11 +532,13 @@ class NamespaceModel:
         ``focus`` opts in to a **partial diagram**. Pass a
         :class:`NamespaceModel.Focus`, or a mapping of its fields such as
         JSON gives, that names namespaces, nodes, reactions or reducers.
-        Valid names are ``list(model.namespaces)``, the keys of ``notes``
-        that name a node, ``[r.name for r in model.reactions]`` and
+        Valid names are ``list(model.namespaces)``, event or command
+        qualnames, ``[r.name for r in model.reactions]`` and
         ``[r.name for r in model.reducers]``. A node is an event or command
         qualname: a selected command draws the edges of its inline handler,
-        which has no node of its own. The diagram draws:
+        which has no node of its own. A reducer name or an inline handler
+        name in ``nodes`` raises ``ValueError`` that gives the key to use.
+        The diagram draws:
 
         - every node of a selected namespace, each selected node and each
           selected reducer
@@ -545,9 +548,12 @@ class NamespaceModel:
         - the nodes at both ends of those edges, dimmed as context
         - every other edge between two drawn nodes, except a ``folds`` or
           ``raises`` edge whose two ends are context
-        - with ``reactor_hub_min``, the other half of each hub edge it
-          draws: the edges out of a hub that a drawn edge enters, and the
-          edge into a hub that a drawn edge leaves
+        - with ``reactor_hub_min``, the other half of a hub edge that has
+          one end selected, or that a selected reaction draws: every edge
+          out of a hub that such an edge enters, and the edge into a hub
+          that such an edge leaves. An edge added this way adds no further
+          edge, so a focus on one target of a hub draws the edge into the
+          hub but not its other targets
 
         A box is titled "(context)" when it holds no selected node. A focused
         diagram draws no entry arrows: an entry point is a fact about the

@@ -431,9 +431,11 @@ Rendered diagrams live on the [Patterns](patterns.md) page. The collapsible lege
 
 `mermaid(focus=...)` draws the selected items, the edges that touch them, and the nodes at both
 ends, dimmed as context. It also draws the other edges between two drawn nodes. A `folds` or
-`raises` edge between two context nodes is left out, unless a selected reaction draws it.
+`raises` edge between two context nodes is left out, unless a selected reaction draws it. The
+`reads` edge into a `Derived` or a `RunScoped` service follows the same rule as a `folds` edge.
 
-`Focus(nodes=...)` selects an event or a command by its qualname, the key that `notes` uses. An
+`Focus(nodes=...)` selects an event or a command by its qualname, the key that `notes` uses. A
+reducer name in `nodes` raises `ValueError`: select a reducer with `reducers=`. An
 inline command handler has no node of its own. A focus on its command draws its edges as thick
 arrows, the same as a selected reaction. A qualname does not change when a handler is added, but
 the positional name of an inline handler (`handle_2`) can. `mermaid(focus=...)` also takes a

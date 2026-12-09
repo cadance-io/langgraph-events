@@ -332,10 +332,35 @@ def describe_focus():
 
             assert "Ticked(Ticked):::devt" in output
 
+        def with_a_side_effect_handler_of_the_event():
+            def it_lists_the_handler_in_the_footer():
+                output = _focused(nodes=("HandlerRaised",))
+
+                assert "%% Side-effect handlers: recover_ledger (HandlerRaised)" in (
+                    output
+                )
+
     def when_it_names_an_unknown_node():
         def it_names_the_nearest_valid_node_in_the_error():
             with pytest.raises(ValueError, match=r"Did you mean '_Clock\.Tick'"):
                 _focused(nodes=("_Clock.Tik",))
+
+    def when_a_node_names_a_reducer():
+        def it_raises_value_error_that_points_to_reducers():
+            with pytest.raises(ValueError, match="use reducers="):
+                _focused(nodes=("edge_total",))
+
+    def when_a_node_names_an_inline_handler():
+        def it_raises_value_error_that_gives_the_command_key():
+            name = _inline_name(_Clock.Tick)
+
+            with pytest.raises(ValueError, match=r"use the key '_Clock\.Tick'"):
+                _focused(nodes=(name,))
+
+    def when_a_field_is_none():
+        def it_raises_type_error():
+            with pytest.raises(TypeError, match="names must be str, got None"):
+                _model().mermaid(focus={"nodes": None})
 
     def when_it_selects_a_node_and_a_reaction():
         def it_draws_the_edges_of_both():

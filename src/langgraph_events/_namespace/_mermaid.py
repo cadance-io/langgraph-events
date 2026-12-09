@@ -99,6 +99,15 @@ class _Keys:
         inline = {name for name, cmd in self.inline.items() if cmd in focus.nodes}
         return frozenset(focus.reactions) | inline
 
+    def refuse_inline(self, option: str, name: str) -> None:
+        """Raise ``ValueError`` when *name* is an inline command handler."""
+        if name in self.inline:
+            command = self.inline[name]
+            raise ValueError(
+                f"{option} names {name!r}, the inline handler of {command}. "
+                f"Its edge has no label of its own: use the key {command!r}."
+            )
+
     def check(self, option: str, keys: Iterable[str]) -> None:
         """Raise ``ValueError`` for a key of *option* that names nothing."""
         for name in keys:
@@ -109,12 +118,7 @@ class _Keys:
                 )
             if name in self.nodes or name in self.reactions:
                 continue
-            if name in self.inline:
-                command = self.inline[name]
-                raise ValueError(
-                    f"{option} names {name!r}, the inline handler of {command}. "
-                    f"Its edge has no label of its own: use the key {command!r}."
-                )
+            self.refuse_inline(option, name)
             valid = sorted({*self.nodes, *self.reactions})
             near = difflib.get_close_matches(name, valid, n=1)
             hint = f" Did you mean {near[0]!r}?" if near else ""
@@ -404,7 +408,7 @@ def render_mermaid_choreography(  # noqa: PLR0912, PLR0915
     notes = dict(notes or {})
     keys = _keys(d, node_id)
     if focus is not None:
-        _check_focus_names(d, focus, keys.nodes)
+        _check_focus_names(d, focus, keys)
     keys.check("A note", notes)
     muted = (muted,) if isinstance(muted, str) else tuple(muted)
     keys.check("muted", muted)

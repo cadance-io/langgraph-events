@@ -9,18 +9,30 @@ from langgraph_events._namespace._model import NamespaceModel, _reducer_node_id
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-    from langgraph_events._namespace._mermaid import _FlowEdge
+    from langgraph_events._namespace._mermaid import _FlowEdge, _Keys
 
 
 def _check_focus_names(
-    d: NamespaceModel, focus: NamespaceModel.Focus, node_keys: Iterable[str]
+    d: NamespaceModel, focus: NamespaceModel.Focus, keys: _Keys
 ) -> None:
-    """Raise ``ValueError`` for a focus name that the model does not hold."""
+    """Raise ``ValueError`` for a focus name that the model does not hold.
+
+    A node is an event or command qualname. A reducer name or the name of
+    an inline command handler in ``nodes`` raises with the key to use.
+    """
+    reducers = {r.name for r in d.reducers} | {dv.name for dv in d.derived}
+    for name in focus.nodes:
+        if name in reducers:
+            raise ValueError(
+                f"Focus nodes names the reducer {name!r}. A node is an event "
+                f"or command qualname: use reducers={name!r}."
+            )
+        keys.refuse_inline("Focus nodes", name)
     known_by_kind = {
         "namespaces": set(d.namespaces),
-        "nodes": set(node_keys),
+        "nodes": set(keys.nodes) - reducers,
         "reactions": {r.name for r in d.reactions},
-        "reducers": {r.name for r in d.reducers} | {dv.name for dv in d.derived},
+        "reducers": reducers,
     }
     for kind, known in known_by_kind.items():
         for name in getattr(focus, kind):
@@ -77,11 +89,17 @@ class _View:
         return f"{namespace} namespace (context)"
 
     def lists(self, reaction: str, subscribes: Iterable[type]) -> bool:
-        """Whether the side-effect footer lists *reaction*."""
+        """Whether the side-effect footer lists *reaction*.
+
+        A side-effect handler draws no edge, so the footer is its only trace.
+        The footer lists it when the focus names it, the namespace of a type
+        it subscribes to, or the qualname of such a type.
+        """
         if self.focus is None or reaction in self.focus.reactions:
             return True
         return any(
             getattr(t, "__namespace__", None) in self.focus.namespaces
+            or t.__qualname__ in self.focus.nodes
             for t in subscribes
         )
 
@@ -100,7 +118,8 @@ def _make_view(
     Under a focus, an edge is kept when one end is selected or when the
     focus names its reaction. A hub splits each edge of one dispatch in
     two, so a kept edge into a hub keeps the edges out of it, and a kept
-    edge out of a hub keeps the edge into it. Without a focus, only hidden
+    edge out of a hub keeps the edge into it. An edge kept this way keeps
+    no further edge. Without a focus, only hidden
     ``raises`` edges remove nodes, and ``standalone`` nodes stay drawn.
     """
     if focus is None:
