@@ -21,6 +21,7 @@ import ormsgpack
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.checkpoint.serde.jsonplus import (
     EXT_CONSTRUCTOR_KW_ARGS,
+    _msgpack_default,
     _option,
 )
 
@@ -43,7 +44,7 @@ from langgraph_events.serde.migrations._core import (
 from langgraph_events.serde.migrations._value_shapes import ValueShape, shape_problems
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
@@ -151,27 +152,37 @@ def value_shape_failure(
     *shapes* passes.
 
     Each payload of each shape goes through the real read path, value moves
-    and value transforms included. A read of a payload of the live shape
-    must return it unchanged. The result of each read then goes through the
-    read path again, and a change fails. A change that depends on a stored
-    value, such as a counter, is not detected, because only the payloads
-    of *shapes* are read. Pydantic drops an unknown field with no error,
-    so the field names are judged, at each place of a pydantic dump, not
-    the construction. An enum and a pydantic root model store no field
-    names, so no shape of theirs is judged.
+    and value transforms included. A payload of the live shape holds a
+    value of its type at each plain place, stored as LangGraph stores it,
+    and its read must return it unchanged. When a place of the live shape
+    gives no such value, the payload holds ``None`` there and its read is
+    not compared. The gate lists the class as not verified. The result of
+    each read then goes through the read path again, and a change fails.
+    A change that depends on a stored value, such as a counter, is not
+    detected, because only the payloads of *shapes* are read. Pydantic
+    drops an unknown field with no error, so the field names are judged,
+    at each place of a pydantic dump, not the construction. An enum and a
+    pydantic root model store no field names, so no shape of theirs is
+    judged.
     """
     if issubclass(live, enum.Enum) or is_root_model(live):
         return None
     serde = code.serde
-    current = code.live_shape(live).shape
+    current = code.live_shape(live)
     own = ValueIdentity(live.__module__, live.__name__)
     for shape in sorted(shapes):
+        sampled = shape == current.shape and bool(current.samples)
         label = (
             "a value that the current release writes"
-            if shape == current
+            if shape == current.shape
             else f"a stored value of the recorded shape {shape.text}"
         )
-        for payload in shape.payloads():
+        payloads = (
+            [_stored_form(sample) for sample in current.samples]
+            if sampled
+            else shape.payloads()
+        )
+        for payload in payloads:
             try:
                 fields = _received_fields(
                     serde, StoredValue.written(identity, live, payload)
@@ -182,15 +193,16 @@ def value_shape_failure(
                     f"The read of {label} raised {type(exc).__name__}: "
                     f"{str(exc).rstrip('.')}.{_none_hint(payload)}"
                 )
-            if shape == current and not _same_fields(payload, fields):
+            if sampled and not _same_fields(payload, fields):
                 return (
-                    f"A read of {label} changes it. The transform of "
-                    f"{live.__qualname__} must return its input unchanged when "
-                    f"the input already has the live shape."
+                    f"A read of {label} changes it{_first_change(payload, fields)}. "
+                    f"The transform of {live.__qualname__} must return its input "
+                    f"unchanged when the input already has the live shape."
                 )
             if not _same_fields(fields, again):
                 return (
-                    f"A second read of {label} changes it again. The transform of "
+                    f"A second read of {label} changes it again"
+                    f"{_first_change(fields, again)}. The transform of "
                     f"{live.__qualname__} must return its input unchanged when the "
                     f"input already has the live shape."
                 )
@@ -212,16 +224,69 @@ def _same_fields(left: object, right: object) -> bool:
     )
 
 
+def _stored_form(sample: object) -> Any:  # noqa: ANN401 - any stored fields
+    """*sample* as LangGraph stores it: an enum member or a ``datetime``
+    becomes an ext record."""
+    return ormsgpack.unpackb(
+        ormsgpack.packb(sample, default=_msgpack_default, option=_option),
+        ext_hook=ormsgpack.Ext,
+        option=ormsgpack.OPT_NON_STR_KEYS,
+    )
+
+
+class _Absent:
+    def __repr__(self) -> str:
+        return "no field"
+
+
+_ABSENT = _Absent()
+
+
+def _first_change(before: object, after: object, path: str = "") -> str:
+    """`` at <path>: <before> -> <after>`` for the first place where the
+    stored fields *before* and *after* differ, or empty when none does."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        pairs: Iterable[tuple[str, object, object]] = (
+            (
+                f"{path}.{key}" if path else str(key),
+                before.get(key, _ABSENT),
+                after.get(key, _ABSENT),
+            )
+            for key in dict.fromkeys([*before, *after])
+        )
+    elif (
+        isinstance(before, list)
+        and isinstance(after, list)
+        and len(before) == len(after)
+    ):
+        pairs = (
+            (f"{path}[{i}]", left, right)
+            for i, (left, right) in enumerate(zip(before, after, strict=True))
+        )
+    elif _ABSENT not in (before, after) and _same_fields(before, after):
+        return ""
+    else:
+        return f" at {path or 'the root'}: {before!r} -> {after!r}"
+    return next(
+        (
+            found
+            for where, left, right in pairs
+            if (found := _first_change(left, right, where))
+        ),
+        "",
+    )
+
+
 def _none_hint(payload: object) -> str:
     """The cause when *payload* holds ``None``: the gate sent it, and a real
     value can differ. Empty when the payload holds no ``None``."""
     if not _holds_none(payload):
         return ""
     return (
-        " The gate sends the value of a Literal field with one str, int or "
-        "bool value. It sends None for each other plain value, an enum member "
-        "included, and for each optional class, so a transform must accept "
-        "None."
+        " For a shape that an earlier release stored, the gate sends the value "
+        "of a Literal field with one str, int or bool value. It sends None for "
+        "each other plain value, an enum member included, and for each optional "
+        "class, so a transform must accept None."
     )
 
 

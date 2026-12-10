@@ -28,7 +28,10 @@ from langgraph_events.serde.migrations._revive import (
     value_revival_failure,
     value_shape_failure,
 )
-from langgraph_events.serde.migrations._value_shapes import unverified_places
+from langgraph_events.serde.migrations._value_shapes import (
+    unsampled_places,
+    unverified_places,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -501,6 +504,9 @@ class GateReport:
     lists each migration whose hold applies. An expired hold is in the
     ``SurvivedRelease`` finding of its migration. ``unverified`` lists each
     place in a pydantic dump whose stored fields the gate cannot judge.
+    ``unsampled`` lists each place of a value class with a transform that
+    gives no typed sample value, so the read of a live value is not
+    compared for that class.
     """
 
     findings: tuple[Finding, ...]
@@ -508,6 +514,7 @@ class GateReport:
     release_not_run: ReleaseNotRun | None
     held: tuple[MigrationRecord, ...]
     unverified: tuple[str, ...] = ()
+    unsampled: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -538,6 +545,12 @@ class GateReport:
             f"  not verified  {place}: the gate cannot judge the fields that the "
             f"dump stores there"
             for place in self.unverified
+        )
+        lines.extend(
+            f"  not verified  {place}: the gate has no typed sample value there, "
+            f"so it does not prove that a read of a value that the current "
+            f"release writes returns it unchanged"
+            for place in self.unsampled
         )
         return "\n".join(lines)
 
@@ -611,6 +624,9 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
         unverified=unverified_places(code.value_shapes()),
+        unsampled=unsampled_places(
+            code.value_shapes(), code.serde.client_tables.value_transform_table
+        ),
     )
 
 
