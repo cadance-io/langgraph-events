@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A class with a transform inside a pydantic root model gets its own refusal: `a class with a transform cannot sit inside a pydantic root model`. Before, the message asked to decorate the root model, which a second refusal then refused.
 - `@transform_fields` on a `NamedTuple` of a standard-library or framework module gets a refusal that names the `NamedTuple` and `values=`. Before, the message said that the class was a `TypedDict`.
 - The refusal for a `NamedTuple` with a transform inside a pydantic dump says that the dump holds it as a list of its items. Before, it said a plain dict.
-- A stored record of a value class with a transform that holds no dict of fields fails the read with `the stored record holds a list, not a dict of fields`. Before, the read skipped the transform with no error, and LangGraph returned `None`.
+- A stored record of a value class with a transform that holds no dict of fields fails the read with `the stored record holds a list, not a dict of fields`, and names 'Removing a damaged value on purpose'. Before, the read skipped the transform with no error, and LangGraph returned `None`.
 - The docs no longer say that an allowlist stops the `Deserializing unregistered type` log. Only `LANGGRAPH_STRICT_MSGPACK=true` changes it. `docs/migration-gate.md` says that `check` gives this log for each value class, and that the log is not a finding.
 - `docs/api.md` names `context=` and the LangGraph keywords, such as `config=`, on `EventGraph.invoke()`.
 - The `rewrite` output says `last plan: 1 thread, ...`. Before, it said `last plan: plan: 1 thread, ...`. `RewriteReport.summary` holds the counts.

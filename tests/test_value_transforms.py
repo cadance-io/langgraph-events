@@ -646,11 +646,31 @@ def describe_a_read_that_fails():
         def it_names_the_value_and_the_stored_form():
             data = _event("Asked", tally=_ext(2, "Tally", [3]))  # type: ignore[arg-type]
 
-            with pytest.raises(
-                ValueError,
-                match=f"{_HERE}:Tally: the stored record holds a list, not a dict",
-            ):
+            with pytest.raises(ValueError) as raised:
                 _serde().loads_typed(data)
+
+            assert (
+                f"{_HERE}:Tally: the stored record holds a list, not a dict of "
+                f"fields, so the transform cannot run. To remove the value, see "
+                f"'Removing a damaged value on purpose' in docs/event-migrations.md"
+            ) in str(raised.value)
+            assert "TransformFields raised" not in str(raised.value)
+
+        def when_a_dataclass_holds_the_record():
+            def it_names_the_value_and_the_stored_form(temp_module: types.ModuleType):
+                @dataclass
+                class Case:
+                    tally: Tally
+
+                _bind(temp_module, Case)
+                case = _ext(2, "Tally", [3])  # type: ignore[arg-type]
+                record = ormsgpack.packb(
+                    [temp_module.__name__, "Case", {"tally": case}], option=_option
+                )
+                data = ormsgpack.packb(ormsgpack.Ext(2, record), option=_option)
+
+                with pytest.raises(ValueError, match="holds a list, not a dict"):
+                    NamespaceAwareSerde(values=[Case]).loads_typed(("msgpack", data))
 
     def when_another_dataclass_holds_the_value():
         def it_raises(temp_module: types.ModuleType):

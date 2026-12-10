@@ -351,7 +351,7 @@ def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Plac
     if isinstance(alias, typing.TypeAliasType) and alias not in aliases:
         try:
             value = _alias_value(alias, args)
-        except (NameError, TypeError, AttributeError, KeyError, ValueError):
+        except NameError, TypeError, AttributeError, KeyError, ValueError:
             return _leaf(annotation)  # an alias that does not evaluate is opaque
         return _place(value, aliases | {alias})
     elif origin is typing.Annotated:

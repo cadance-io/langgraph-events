@@ -81,6 +81,7 @@ from langgraph_events.serde._values import (  # noqa: E402
     StoredValue,
     ValueRead,
     ValueReader,
+    ValueReadError,
     ValueScope,
     same_stored_value,
 )
@@ -448,28 +449,26 @@ def _make_ext_hook(
 
     read_value = values.hook(fallback, reads, encode)
 
+    def _failed(exc: ValueReadError, remedy: str) -> object:
+        if unresolved is not None:
+            # As for an event: a retirement or rewrite read degrades, so the
+            # plan refuses the thread with a reason.
+            placeholder = UnrevivedIdentity(exc.op.module, exc.op.qualname, str(exc))
+            unresolved.append(placeholder)
+            return placeholder
+        errors.append(
+            f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
+            f"{exc}. {remedy}"
+        )
+        raise exc
+
     def _read_value(code: int, data: bytes) -> object:
         try:
             return read_value(code, data)
+        except FieldsNotStoredError as exc:
+            return _failed(exc, exc.remedy)
         except TransformError as exc:
-            if unresolved is not None:
-                # As for an event: a retirement or rewrite read degrades, so
-                # the plan refuses the thread with a reason.
-                placeholder = UnrevivedIdentity(
-                    exc.op.module, exc.op.qualname, str(exc)
-                )
-                unresolved.append(placeholder)
-                return placeholder
-            remedy = (
-                ""
-                if isinstance(exc, FieldsNotStoredError)
-                else f" {_value_transform_remedy(exc)}"
-            )
-            errors.append(
-                f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
-                f"{exc}.{remedy}"
-            )
-            raise
+            return _failed(exc, _value_transform_remedy(exc))
 
     def _ext_hook(code: int, data: bytes) -> object:
         start = 0 if reads is None else len(reads)

@@ -594,22 +594,27 @@ class StoredValue(NamedTuple):
         return self._replace(module=identity[0], name=identity[1])
 
 
-class FieldsNotStoredError(TransformError):
+class FieldsNotStoredError(ValueError):
     """The stored record of a value class with a transform holds no dict of
-    fields, so the transform cannot run. LangGraph writes a dict for each
-    class that can have a transform, so another writer stored the record."""
+    fields, so the transform *op* does not run. LangGraph writes a dict for
+    each class that can have a transform, so another writer stored the
+    record."""
+
+    remedy = (
+        "To remove the value, see 'Removing a damaged value on purpose' in "
+        "docs/event-migrations.md."
+    )
 
     def __init__(self, op: TransformFields, fields: object) -> None:
+        self.op = op
         super().__init__(
-            op,
-            TypeError(
-                f"the stored record holds a {type(fields).__name__}, not a dict "
-                f"of fields, so the transform cannot run"
-            ),
+            f"the stored record holds a {type(fields).__name__}, not a dict of "
+            f"fields, so the transform cannot run"
         )
 
-    def __str__(self) -> str:
-        return str(self.cause)
+
+type ValueReadError = TransformError | FieldsNotStoredError
+"""Why a read of a value record with a transform fails."""
 
 
 class ValueRead(NamedTuple):
@@ -802,13 +807,13 @@ class ValueReader:
         It is the same object when nothing inside it changed, so an
         unchanged record is never repacked."""
         changed = False
-        failed: list[TransformError] = []
+        failed: list[ValueReadError] = []
 
         def nested(inner_code: int, payload: bytes) -> ormsgpack.Ext:
             nonlocal changed
             try:
                 relabelled = self._walk(inner_code, payload, met, step)
-            except TransformError as error:
+            except (TransformError, FieldsNotStoredError) as error:
                 # ormsgpack replaces the error of a hook with its own.
                 failed.append(error)
                 raise
