@@ -578,6 +578,21 @@ def describe_LiveSetOutcome():
 
                 assert lines[-1].endswith("--apply --expect fp --accept raw-revive")
 
+            def with_an_accepted_verdict():
+                def it_names_both_words_in_the_head_and_the_next_command():
+                    report = RewriteReport(False, (ThreadRewrite("t1", "rewrite"),))
+                    outcome = LiveSetOutcome((report,), report, accept_raw_revive=True)
+
+                    lines = outcome.render(
+                        Invocation("app:target"), "fp", Verdict.REWRITE
+                    ).splitlines()
+
+                    both = "--accept rewrite --accept raw-revive"
+                    assert lines[0].startswith(
+                        f"lge rewrite: accepted, rewrite ({both};"
+                    )
+                    assert lines[-1].endswith(f"--apply --expect fp {both}")
+
     def describe_accepted():
         def when_the_verdict_is_rewrite():
             def it_accepts_rewrite_and_refused_only(tmp_path: Path):

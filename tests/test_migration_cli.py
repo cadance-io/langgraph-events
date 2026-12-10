@@ -1177,7 +1177,8 @@ def describe_rewrite_accept():
                 assert code == 0
                 assert out[-2:] == [
                     "  The store did not settle after 3 passes.",
-                    f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}",
+                    f"  Run: {_CLI} rewrite {spec} --apply --expect "
+                    f"{releases.expect} --accept refused",
                 ]
 
     def when_a_value_revives_raw():
@@ -1215,6 +1216,18 @@ def describe_rewrite_accept():
                     f"  t1: revives raw, accepted: {__name__}:_StrictPair: "
                     f"t: tuple_type\n"
                 )
+
+    def when_accept_names_two_verdicts():
+        def it_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+            argv = ["--accept", "rewrite", "--accept", "refused"]
+
+            code = main(["rewrite", "m:t", "--expect", "x", *argv])
+
+            assert code == 2
+            assert capsys.readouterr().err == (
+                "error: --accept takes one verdict, and it got rewrite, refused. "
+                "Give the worst verdict of the last plan that still exits 0.\n"
+            )
 
     def when_accept_is_not_a_state():
         def it_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

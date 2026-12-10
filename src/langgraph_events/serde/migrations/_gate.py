@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from langgraph_events._identity import Identity
     from langgraph_events.serde.migrations._core import ValueIdentity
+    from langgraph_events.serde.migrations._live_set import Accept
     from langgraph_events.serde.migrations._target import MigrationTarget, Snapshot
 
 Rule = Literal["baseline", "names", "coverage", "revive", "handlers", "release"]
@@ -92,13 +93,13 @@ class Invocation:
         return command
 
     def rewrite(
-        self, expect: str, *, apply: bool = False, accept_raw_revive: bool = False
+        self, expect: str, *, apply: bool = False, accept: Accept | None = None
     ) -> str:
-        """The ``rewrite`` command. *apply* asks for ``--apply``.
-        *accept_raw_revive* adds ``--accept raw-revive``."""
+        """The ``rewrite`` command. *apply* asks for ``--apply``. *accept*
+        adds its ``--accept`` flags."""
         flag = " --apply" if apply else ""
-        accept = " --accept raw-revive" if accept_raw_revive else ""
-        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}{accept}"
+        flags = accept.flags if accept is not None else ""
+        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}{flags}"
 
 
 class PreviousRequiredError(ValueError):

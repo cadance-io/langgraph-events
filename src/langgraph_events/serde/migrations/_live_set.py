@@ -11,11 +11,12 @@ import enum
 import functools
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from langgraph_events.serde.migrations._target import TargetError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import TextIO
 
     from langgraph_events import EventStore
@@ -85,6 +86,38 @@ RAW_REVIVE = "raw-revive"
 with no validation."""
 
 
+class Accept(NamedTuple):
+    """What a ``rewrite`` run accepts: the worst verdict of the last plan
+    that still exits 0, and a pydantic value that LangGraph builds with no
+    validation."""
+
+    verdict: Verdict = Verdict.CLEAN
+    raw_revive: bool = False
+
+    @classmethod
+    def parse(cls, words: Sequence[str]) -> Accept:
+        """The words of each ``--accept``.
+
+        Raises:
+            ValueError: when *words* name more than one verdict.
+        """
+        verdicts = [Verdict(word) for word in words if word != RAW_REVIVE]
+        if len(verdicts) > 1:
+            raise ValueError(
+                f"--accept takes one verdict, and it got "
+                f"{', '.join(map(str, verdicts))}. Give the worst verdict of the "
+                f"last plan that still exits 0."
+            )
+        return cls(verdicts[0] if verdicts else Verdict.CLEAN, RAW_REVIVE in words)
+
+    @property
+    def flags(self) -> str:
+        """The ``--accept`` flags, each with a leading space."""
+        words = [str(self.verdict)] if self.verdict is not Verdict.CLEAN else []
+        words += [RAW_REVIVE] if self.raw_revive else []
+        return "".join(f" --accept {word}" for word in words)
+
+
 def _verdict_of(status: RewriteStatus) -> Verdict:
     if status == "unchanged":
         return Verdict.CLEAN
@@ -147,7 +180,8 @@ class LiveSetOutcome:
             return "\n".join((f"lge rewrite: clean (last plan: {head})", *damaged))
         accepted = self.accepted(accept)
         if accepted:
-            verdict = f"accepted, {self.verdict} (--accept {accept}; last plan: {head})"
+            flags = Accept(accept, self.accept_raw_revive).flags.strip()
+            verdict = f"accepted, {self.verdict} ({flags}; last plan: {head})"
         else:
             verdict = f"not clean (last plan: {head})"
         lines = [f"lge rewrite: {verdict}"]
@@ -176,7 +210,7 @@ class LiveSetOutcome:
                     f"  The store did not settle after {len(self.passes)} {noun}."
                 )
             command = invocation.rewrite(
-                expect, apply=True, accept_raw_revive=self.accept_raw_revive
+                expect, apply=True, accept=Accept(accept, self.accept_raw_revive)
             )
             lines.append(f"  Run: {command}")
             if self.final.refused:

@@ -56,6 +56,7 @@ from langgraph_events.serde.migrations._gate import (
     update_baseline,
 )
 from langgraph_events.serde.migrations._live_set import (
+    Accept,
     LiveSetOutcome,
     Verdict,
     WrongRelease,
@@ -81,6 +82,7 @@ from langgraph_events.serde.migrations.testing import (
 )
 
 __all__ = [
+    "Accept",
     "AddField",
     "AnonymousCallable",
     "BackupOutcome",

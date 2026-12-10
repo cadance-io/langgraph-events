@@ -27,6 +27,7 @@ from langgraph_events.serde.migrations._gate import (
 )
 from langgraph_events.serde.migrations._live_set import (
     RAW_REVIVE,
+    Accept,
     Verdict,
     WrongRelease,
     rewrite_live_set,
@@ -233,24 +234,25 @@ def _backup(options: argparse.Namespace) -> int:
 
 
 def _rewrite(options: argparse.Namespace) -> int:
-    words: list[str] = options.accept
+    try:
+        accept = Accept.parse(options.accept)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     outcome = rewrite_live_set(
         _load(options.target),
         expect=options.expect,
         apply=options.apply,
         passes=options.passes,
         log=sys.stdout,
-        accept_raw_revive=RAW_REVIVE in words,
+        accept_raw_revive=accept.raw_revive,
     )
     invocation = Invocation(options.target)
     if isinstance(outcome, WrongRelease):
         print(outcome.render(invocation, apply=options.apply), file=sys.stderr)
         return _WRONG_RELEASE
-    accept = max(
-        (Verdict(word) for word in words if word != RAW_REVIVE), default=Verdict.CLEAN
-    )
-    print(outcome.render(invocation, options.expect, accept))
-    return 0 if outcome.accepted(accept) else 1
+    print(outcome.render(invocation, options.expect, accept.verdict))
+    return 0 if outcome.accepted(accept.verdict) else 1
 
 
 def _restore(options: argparse.Namespace) -> int:
