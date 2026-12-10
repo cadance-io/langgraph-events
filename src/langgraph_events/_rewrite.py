@@ -58,8 +58,9 @@ class ThreadRewrite:
     identity. ``reason`` says what to do when the status is
     ``"refused"``. ``lost_values`` names each value class that a
     re-encode of its stored value removes. ``unfit_values`` names each
-    pydantic value class whose stored fields its class refuses. A thread
-    that history refuses is not judged, so both are empty.
+    pydantic value class whose stored fields its class refuses. Such a
+    value refuses its thread. A thread that history refuses is not judged,
+    so both are empty.
     """
 
     thread_id: str
@@ -91,27 +92,15 @@ class ThreadRewrite:
 
     @property
     def value_lines(self) -> tuple[str, ...]:
-        """The report lines of the lost values and of the unfit values. A
-        refused thread has none, because its ``reason`` states the
-        refusal."""
-        if self.status == "refused":
+        """The report line of the lost values. A refused thread has none,
+        because its ``reason`` states the refusal."""
+        if self.status == "refused" or not self.lost_values:
             return ()
-        lines: list[str] = []
-        if self.lost_values:
-            lines.append(
-                f"  {self.thread_id}: reads as raw data: "
-                f"{', '.join(self.lost_values)}. To remove it, follow 'Removing "
-                f"a damaged value on purpose'."
-            )
-        if self.unfit_values:
-            lines.append(
-                f"  {self.thread_id}: does not fit its live class: "
-                f"{', '.join(self.unfit_values)}. LangGraph builds it with no "
-                f"validation, so its fields hold raw data. Add or fix "
-                f"@transform_fields on the class, then rerun. See 'Reshaping the "
-                f"fields of a value class' in docs/event-migrations.md."
-            )
-        return tuple(lines)
+        return (
+            f"  {self.thread_id}: reads as raw data: "
+            f"{', '.join(self.lost_values)}. To remove it, follow 'Removing "
+            f"a damaged value on purpose'.",
+        )
 
 
 @dataclass(frozen=True)
@@ -213,10 +202,11 @@ def _migrated_pairs(reads: Sequence[StoredRead]) -> tuple[tuple[str, str], ...]:
 
 def _damaged_names(
     records: Sequence[StoredRead], drop_identities: set[tuple[str, str]]
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], dict[str, str]]:
     """Each class name that a write removes from *records*, before any
     migration, and each pydantic class whose stored fields its class
-    refuses. A record inside an event of ``drop`` does not count."""
+    refuses, with the first reason. A record inside an event of ``drop``
+    does not count."""
     from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
 
     lost: list[tuple[str, str]] = []
@@ -227,13 +217,15 @@ def _damaged_names(
             skip -= 1
         elif isinstance(read, ValueRead):
             lost.extend(read.lost)
-            unfit.extend([read.resolved] if read.unfit else [])
+            unfit.extend(
+                [(Identity(*read.resolved).label, read.unfit)] if read.unfit else []
+            )
         elif read.resolved in drop_identities:
             skip = read.nested
-    return (
-        tuple(dict.fromkeys(Identity(*i).label for i in lost)),
-        tuple(dict.fromkeys(Identity(*i).label for i in reversed(unfit))),
-    )
+    reasons: dict[str, str] = {}
+    for label, reason in reversed(unfit):
+        reasons.setdefault(label, reason)
+    return tuple(dict.fromkeys(Identity(*i).label for i in lost)), reasons
 
 
 def _records_of(
@@ -372,7 +364,18 @@ def plan_thread(
     reason = _history_refusal(unresolved, values, pending)
     if reason is not None:
         return refused(reason)
-    lost_values, unfit_values = _damaged_names(reads, drop_identities)
+    lost_values, unfit = _damaged_names(reads, drop_identities)
+    unfit_values = tuple(unfit)
+    if unfit:
+        return refused(
+            "; ".join(
+                f"{label} does not fit its live class: {reason}"
+                for label, reason in unfit.items()
+            )
+            + ". LangGraph builds it with no validation, so its fields hold raw "
+            "data. Add or fix @transform_fields on the class, then rerun. See "
+            "'Reshaping the fields of a value class' in docs/event-migrations.md"
+        )
     if not pairs and not dropped and not present:
         return ThreadRewrite(
             thread_id,

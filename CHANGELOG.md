@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `baseline update` prints each difference that it writes, or says that the file matches the code. `update_baseline()` returns those lines.
-- A `rewrite` plan names a pydantic value whose class refuses its stored fields, under `does not fit its live class`. LangGraph builds such a value with no validation, so its fields hold raw data. Before, the plan could say `clean`. `ThreadRewrite.unfit_values` holds the classes.
+- A `rewrite` plan refuses a thread that holds a pydantic value whose class refuses its stored fields. The reason is `<module>:<name> does not fit its live class: <place>: <error>`. LangGraph builds such a value with no validation, so its fields hold raw data. Before, the plan could say `clean`, and `--apply` wrote the value. `ThreadRewrite.unfit_values` holds the classes. A class whose constructor refuses the dump of its own value, for example through a field alias, is not judged. The plan builds each judged value once more, so its validators run again.
 - A `rewrite` plan names each class that a migration rewrites, for example `t1: needs a rewrite, migrates myapp.order:Shipping`. `ThreadRewrite.migrated_label` holds the text.
 - When a plan refuses a thread and rewrites another, the output says that the rewrite skips the refused thread.
 - `UnrevivedIdentity.cause` holds the error of the read. A refused thread whose history names such an identity gives the error in its reason.

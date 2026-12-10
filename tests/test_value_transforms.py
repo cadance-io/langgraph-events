@@ -45,6 +45,7 @@ from langgraph_events.serde.migrations import (
     SurvivedRelease,
     UnrevivableValue,
     ValueFieldsUnrecordedError,
+    Verdict,
     check,
     rewrite_live_set,
     update_baseline,
@@ -426,6 +427,12 @@ def _seed_old(saver: BaseCheckpointSaver[Any]) -> None:
     _graph(saver).invoke(event, config=_cfg("t1"))
 
 
+def amount_as_text(fields: dict[str, Any]) -> dict[str, Any]:
+    if "total" in fields:
+        fields["amount"] = f"{fields.pop('total')} units"
+    return fields
+
+
 class _Opaque:
     pass
 
@@ -547,8 +554,53 @@ def describe_the_rewrite():
 
             report = store.plan_rewrite(thread_ids=["t1"])
 
+            assert report.threads[0].status == "refused"
             assert report.threads[0].unfit_values == (f"{_HERE}:Inner",)
-            assert f"  t1: does not fit its live class: {_HERE}:Inner." in str(report)
+            assert (
+                f"  t1: refused, {_HERE}:Inner does not fit its live class: "
+                f"amount: Field required."
+            ) in str(report)
+
+    def when_the_current_release_wrote_the_value():
+        def it_reads_it_as_fit(tmp_path: Path):
+            saver = MemorySaver()
+            _graph(saver).invoke(Asked(inner=Inner(amount=1)), config=_cfg("t1"))
+            store = _target(saver, tmp_path).build(saver).store
+
+            report = store.plan_rewrite(thread_ids=["t1"])
+
+            assert [(t.status, t.unfit_values) for t in report.threads] == [
+                ("unchanged", ())
+            ]
+
+    def when_a_migrated_value_does_not_fit_its_live_class():
+        def it_refuses_the_thread_and_writes_nothing(tmp_path: Path):
+            saver = MemorySaver()
+
+            class OldInner(pydantic.BaseModel):
+                total: int
+
+            OldInner.__module__, OldInner.__name__ = _HERE, "Inner"
+            event = Asked(inner=OldInner(total=1))  # type: ignore[arg-type]
+            _graph(saver).invoke(event, config=_cfg("t1"))
+            text = Migration.transform_fields(target=Inner, transform=amount_as_text)
+
+            def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                saver.serde = _serde(migrations=[text])
+                return EventGraph([_on_asked], checkpointer=saver)
+
+            target = MigrationTarget(
+                graph=graph,
+                baseline=tmp_path / "b.json",
+                store=lambda: contextlib.nullcontext(saver),
+            )
+
+            outcome = _rewrite(target)
+
+            assert outcome.verdict is Verdict.REFUSED
+            assert outcome.passes == ()
+            assert "Run:" not in outcome.render(Invocation("app:target"), "fp")
+            assert b"total" in _stored(saver)
 
 
 def describe_a_read_that_fails():
@@ -664,6 +716,41 @@ def describe_an_event_transform_that_only_retypes_a_field():
 
         assert flag is True
         assert any(read.touched for read in reads)
+
+
+_BUILDS: list[int] = []
+
+
+class Counted(pydantic.BaseModel):
+    value: int
+
+    @pydantic.model_validator(mode="after")
+    def _count(self) -> Counted:
+        _BUILDS.append(self.value)
+        return self
+
+
+class Tallied(IntegrationEvent):
+    counted: Counted | None = None
+
+
+@on(Tallied)
+def _on_tallied(event: Tallied) -> None:
+    return None
+
+
+def describe_a_plan_of_a_pydantic_value():
+    def it_builds_the_value_once_more_than_the_read():
+        saver = MemorySaver()
+        saver.serde = NamespaceAwareSerde(events=[Tallied])
+        graph = EventGraph([_on_tallied], checkpointer=saver)
+        graph.invoke(Tallied(counted=Counted(value=7)), config=_cfg("t1"))
+        graph.event_store.plan_rewrite(thread_ids=["t1"])
+        _BUILDS.clear()
+
+        graph.event_store.plan_rewrite(thread_ids=["t1"])
+
+        assert _BUILDS == [7, 7]
 
 
 class Scored(IntegrationEvent):

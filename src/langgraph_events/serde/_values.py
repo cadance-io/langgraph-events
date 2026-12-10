@@ -11,6 +11,7 @@ import annotationlib
 import contextlib
 import dataclasses
 import enum
+import functools
 import struct
 import sys
 import typing
@@ -621,10 +622,12 @@ class ValueRead(NamedTuple):
     lost: tuple[tuple[str, str], ...] = ()
     reshaped: tuple[bytes, bytes] | None = None
     """The packed fields before and after a transform that changed bytes."""
-    unfit: bool = False
-    """The record is a pydantic model whose class refuses its stored fields,
-    after every value migration. LangGraph then builds it with no
-    validation, so its fields hold raw data."""
+    unfit: str = ""
+    """Why the pydantic class of the record refuses its stored fields,
+    after every value migration, as the place and the message of each
+    error. LangGraph then builds it with no validation, so its fields hold
+    raw data. Empty when the class accepts them, or when the record is no
+    pydantic model."""
 
     @property
     def touched(self) -> bool:
@@ -718,9 +721,7 @@ class ValueReader:
                 if encode is not None and met:
                     lost = self._lost(value, met, fallback, encode)
                     met[-1] = met[-1]._replace(lost=lost)
-                    met[:] = [
-                        r._replace(unfit=not _validates(r, fallback)) for r in met
-                    ]
+                    met[:] = [r._replace(unfit=_refusal(r, fallback)) for r in met]
                 reads.extend(met)
             return value
 
@@ -927,29 +928,63 @@ def _form(node: object) -> tuple[object, ...]:
     return (type(node).__name__, node)
 
 
-def _validates(read: ValueRead, fallback: Callable[[int, bytes], Any]) -> bool:
-    """The class of a pydantic record of *read* accepts its stored fields.
+def _refusal(read: ValueRead, fallback: Callable[[int, bytes], Any]) -> str:
+    """Why the pydantic class of *read* refuses its stored fields, or empty.
 
-    On a refusal, LangGraph builds the record with ``model_construct``, with
-    no validation. Any other record counts as valid here. A record that
-    LangGraph cannot build reads as raw data, and ``_lost`` judges it.
+    LangGraph builds the record with the constructor of its class, and on a
+    refusal with ``model_construct``, with no validation. This builds it
+    once more with the constructor, so its validators run again. The class
+    comes from a module that the read already imported, so a stored name
+    never triggers an import. Each other record counts as accepted. A
+    record that LangGraph cannot build reads as raw data, and ``_lost``
+    judges it. A class that does not rebuild its own dump is not judged.
+    The text holds the place and the message of each error, not the stored
+    value.
     """
     stored = StoredValue.read(*read.source)
     if stored.code not in (EXT_PYDANTIC_V1, EXT_PYDANTIC_V2):
-        return True
-    revived = fallback(*read.source)
-    if not is_pydantic_model(type(revived)):
-        return True
+        return ""
+    live = getattr(sys.modules.get(stored.module), stored.name, None)
+    if not is_pydantic_model(live) or not _rebuilds_its_dump(live):
+        return ""
     fields = ormsgpack.unpackb(
         ormsgpack.packb(stored.fields, option=_option),
         ext_hook=fallback,
         option=ormsgpack.OPT_NON_STR_KEYS,
     )
     try:
-        type(revived)(**fields)
-    except Exception:  # pydantic raises ValidationError, a constructor any type
+        live(**fields)
+    except Exception as error:  # LangGraph catches any type from a constructor
+        errors = getattr(error, "errors", None)
+        if not callable(errors):  # not a pydantic ValidationError
+            return f"the constructor raised {type(error).__name__}"
+        return "; ".join(
+            f"{'.'.join(map(str, e['loc'])) or 'the value'}: {e['msg']}"
+            for e in errors()
+        )
+    return ""
+
+
+@functools.cache
+def _rebuilds_its_dump(live: type) -> bool:
+    """The pydantic class *live* builds a value from each live sample, and
+    its constructor accepts the dump of that value.
+
+    LangGraph builds every stored value of a class that fails this, for
+    example a class with a field alias, with ``model_construct``. So a
+    refusal of its stored fields does not show a stale shape.
+    """
+    from langgraph_events.serde.migrations._value_shapes import (  # noqa: PLC0415 - a gate module, read only when a plan judges a model
+        LiveShape,
+    )
+
+    samples = LiveShape.of(live).samples
+    try:
+        for sample in samples:
+            live(**cast("Any", live)(**sample).model_dump())
+    except Exception:  # a constructor can raise any type
         return False
-    return True
+    return bool(samples)
 
 
 def _revives_alone(

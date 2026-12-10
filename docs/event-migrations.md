@@ -665,7 +665,7 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
 
-A pydantic model whose class refuses its stored fields still reads. LangGraph builds it with `model_construct`, with no validation, so its fields hold raw data. Pydantic can then warn `PydanticSerializationUnexpectedValue` when the value is written. A `rewrite` plan names such a thread under `does not fit its live class`. The line does not fail the command. Add or fix the transform, then plan again.
+A pydantic model whose class refuses its stored fields still reads. LangGraph builds it with `model_construct`, with no validation, so its fields hold raw data. Pydantic can then warn `PydanticSerializationUnexpectedValue` when the value is written. A `rewrite` plan refuses such a thread with `<module>:<name> does not fit its live class: <place>: <error>`. So the plan is not clean, and `--apply` does not write the thread. Add or fix the transform, then plan again. A class whose constructor refuses the dump of its own value, for example through a field alias, is not judged. LangGraph builds each value of such a class with `model_construct`. To judge a value, the plan builds it once more with its constructor, so its validators run again.
 
 A read of a record whose bytes hold the module and the name of a class with a transform revives the fields and runs the transform. This applies to the values that the current release writes too. The read of any other value record pays one byte search.
 
