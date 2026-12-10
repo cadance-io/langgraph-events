@@ -651,9 +651,9 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
     - A required field was added, and no transform adds it.
     - The transform of a record misses a place in its dump, for example `returns[]`.
     - A place changed its container, for example from `Shipping` to `list[Shipping]`.
-    - A transform is not idempotent. The rule reads the result of each read a second time, and a change fails. A transform must return its input unchanged when the input already has the live shape.
+    - A transform is not idempotent. The rule reads each payload that it sends a second time, and a change fails. A change that depends on a stored value, such as a counter, is not detected. A transform must return its input unchanged when the input already has the live shape.
 
-    The rule sends the value of a field whose annotation is a `Literal` with one value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. The rule sends `None` for each other plain value. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
+    The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. The rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
 

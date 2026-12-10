@@ -349,8 +349,9 @@ class ValueShape:
         if _is_root_model(value):
             return cls.read({}), ("root",)
         if not _is_pydantic_model(value):
+            hints = _value_field_hints(value)
             names = StoredFields.of(value).accepted
-            return cls.read(dict.fromkeys(names)), ()
+            return cls.read({n: _tag(hints.get(n)) for n in names}), ()
         for depth in (64, *range(8, -1, -1)):
             build = _Build(depth)
             with contextlib.suppress(_TooLargeError):

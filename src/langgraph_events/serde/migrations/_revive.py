@@ -147,8 +147,9 @@ def value_shape_failure(
 
     Each payload of each shape goes through the real read path, value moves
     and value transforms included. Its result then goes through the read
-    path again, and a change fails: a transform that is not idempotent
-    changes its own output. Pydantic drops an unknown field with no error,
+    path again, and a change fails. A change that depends on a stored
+    value, such as a counter, is not detected, because only the payloads
+    of *shapes* are read. Pydantic drops an unknown field with no error,
     so the field names are judged, at each place of a pydantic dump, not
     the construction. An enum and a pydantic root model store no field
     names, so no shape of theirs is judged.
@@ -172,9 +173,10 @@ def value_shape_failure(
             except Exception as exc:  # report every failure, do not abort the sweep
                 return (
                     f"The read of {label} raised {type(exc).__name__}: {exc}. The "
-                    f"gate sends the value of a Literal field with one value. It "
-                    f"sends None for each other plain value and for each optional "
-                    f"class, so a transform must accept None"
+                    f"gate sends the value of a Literal field with one str, int or "
+                    f"bool value. It sends None for each other plain value, an "
+                    f"enum member included, and for each optional class, so a "
+                    f"transform must accept None"
                 )
             if _canonical(ormsgpack.packb(fields, option=_option)) != _canonical(
                 ormsgpack.packb(again, option=_option)

@@ -1207,6 +1207,30 @@ def describe_the_gate_on_a_pydantic_dump():
 
             assert _error(report) == ""
 
+    def when_a_transform_branches_on_the_tag_of_a_dataclass():
+        def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+            @dataclass
+            class Word:
+                kind: Literal["word"]
+
+            def add_size(fields: dict[str, Any]) -> dict[str, Any]:
+                if fields.get("kind") == "word":
+                    fields.setdefault("size", 0)
+                return fields
+
+            @transform_fields(add_size)
+            @dataclass
+            class Sized:
+                kind: Literal["word"]
+                size: int
+
+            Sized.__name__ = "Word"
+            _bind(temp_module, Sized)
+
+            report = _check_value(tmp_path, Sized, ValueShape.of(Word)[0].template)
+
+            assert _error(report) == ""
+
     def when_the_value_is_a_root_model():
         def it_names_it_as_not_verified(tmp_path: Path, temp_module: types.ModuleType):
             class Totals(pydantic.RootModel[list[Inner]]):
