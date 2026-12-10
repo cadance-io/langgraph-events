@@ -583,6 +583,8 @@ class Order(BaseModel):
     returns: list[Shipping] = []
 ```
 
+A class that sits only inside a dump needs no `@transform_fields` of its own. The transform of the record can call any plain function, such as `legacy_speed`.
+
 The same rule holds at any depth. When `Cart` holds `Order` in its dump, and `Order` holds `Shipping`, the record is `Cart`. Its transform reaches `fields["order"]["shipping"]`:
 
 ```python
@@ -644,7 +646,7 @@ saver.serde = topology.serde(values=[Shipping])
 graph = EventGraph.of(topology, checkpointer=saver)
 ```
 
-LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value class that `allowed_msgpack_modules` does not name. The read still revives the class. To allow the classes and stop the log, see step 2 of [Moving a value class](#moving-a-value-class).
+LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value class that `allowed_msgpack_modules` does not name. The read still revives the class. To allow the classes, see step 2 of [Moving a value class](#moving-a-value-class). In the default mode, an allowlist does not stop the log. Only `LANGGRAPH_STRICT_MSGPACK=true` changes it, and that mode blocks each class that the allowlist does not name.
 
 ### The lifecycle
 

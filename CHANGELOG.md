@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `@transform_fields` on a `NamedTuple` of a standard-library or framework module gets a refusal that names the `NamedTuple` and `values=`. Before, the message said that the class was a `TypedDict`.
 - The refusal for a `NamedTuple` with a transform inside a pydantic dump says that the dump holds it as a list of its items. Before, it said a plain dict.
 - A stored record of a value class with a transform that holds no dict of fields fails the read with `the stored record holds a list, not a dict of fields`. Before, the read skipped the transform with no error, and LangGraph returned `None`.
+- The docs no longer say that an allowlist stops the `Deserializing unregistered type` log. Only `LANGGRAPH_STRICT_MSGPACK=true` changes it. `docs/migration-gate.md` says that `check` gives this log for each value class, and that the log is not a finding.
+- `docs/api.md` names `context=` and the LangGraph keywords, such as `config=`, on `EventGraph.invoke()`.
 - The `rewrite` output says `last plan: 1 thread, ...`. Before, it said `last plan: plan: 1 thread, ...`. `RewriteReport.summary` holds the counts.
 - `abandon()` on a thread whose history names an identity that does not revive also asks to fix the transform or the split that raised, and gives the error. Before, it asked only for a tombstone.
 - `check` prints each `not verified` place once. Before, it printed a place once for each option of a union that holds it.

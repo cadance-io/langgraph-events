@@ -89,6 +89,8 @@ The baseline rule runs first. The other rules judge the baseline the code needs,
 
 The `revive` rule sends a `None` placeholder for every required field of the live class, and for every recorded field that the live class no longer accepts. A field that a fill supplies gets the real fill value. So a broken fill, a dropped field that a transform reads, for example `kw.pop("legacy_flag").upper()`, or a `None` placeholder that `__post_init__` validates on a required field with no fill all fail the rule. Guard the value in the callable, give the field a `@backfill` with a valid value or a default, or pin a real payload with `synthesize_legacy_payload`. A `select` must return `None` when the discriminating value is absent or `None`. The failure line says so. An identity of this library only has to resolve to a live `Event`.
 
+The `revive` rule builds each value class through LangGraph. So LangGraph logs `Deserializing unregistered type <module>.<Name>` once for each class that `allowed_msgpack_modules` does not name. This log is not a finding, and `check` does not fail for it. To allow the classes, see step 2 of [Moving a value class](event-migrations.md#moving-a-value-class). In the default mode, LangGraph still logs each class that a read builds.
+
 ### The release rule
 
 A read-time migration ships in release N and leaves the code in release N+1. The `release` rule needs the baseline of the previous release. The library does not run git. Give the file with `--previous`. If the store cannot be made clean in time, keep the migration one more release with `baseline hold`:
