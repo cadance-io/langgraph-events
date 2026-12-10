@@ -31,6 +31,12 @@ can revive a class. A method record is absent: LangGraph allows only
 ``datetime.datetime.fromisoformat``, so a subclass name holds no fact."""
 
 
+PYDANTIC_WARNING = "Pydantic serializer warnings"
+"""The start of the warning that pydantic gives when it writes a field
+whose value is not of its type, for example in a raw value. The warning
+holds the stored value."""
+
+
 def is_pydantic_model(tp: object) -> TypeGuard[type]:
     """Duck-typed the same way the LangGraph serializer decides to write
     a pydantic ext record: a class with a callable ``model_dump`` (v2)

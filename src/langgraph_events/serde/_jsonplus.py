@@ -15,6 +15,7 @@ compatible LangGraph version.
 import contextlib
 import dataclasses
 import re
+import warnings
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -76,7 +77,11 @@ UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
-from langgraph_events.serde._stored import StoredValue, same_stored_value  # noqa: E402
+from langgraph_events.serde._stored import (  # noqa: E402
+    PYDANTIC_WARNING,
+    StoredValue,
+    same_stored_value,
+)
 from langgraph_events.serde._values import (  # noqa: E402
     ExtRead,
     FieldsNotStoredError,
@@ -373,14 +378,18 @@ def _same_kwargs(left: dict[str, Any], right: dict[str, Any]) -> bool:
     one msgpack array.
 
     A value that does not encode makes the kwargs differ. The rewrite
-    then refuses the record when it encodes the value.
+    then refuses the record when it encodes the value. Only a rewrite plan
+    compares kwargs, so pydantic gets no warning to print: a raw value
+    warns with its stored data.
     """
     default = _make_default(False, {}, [])
     try:
-        return same_stored_value(
-            ormsgpack.packb(left, default=default, option=_option),
-            ormsgpack.packb(right, default=default, option=_option),
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", PYDANTIC_WARNING, UserWarning)
+            return same_stored_value(
+                ormsgpack.packb(left, default=default, option=_option),
+                ormsgpack.packb(right, default=default, option=_option),
+            )
     except TypeError:
         return False
 

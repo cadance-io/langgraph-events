@@ -12,6 +12,7 @@ import sys
 import types
 import typing
 import uuid
+import warnings
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -1148,6 +1149,28 @@ def describe_a_plan_of_a_pydantic_value():
                 after = graph.event_store.plan_rewrite(thread_ids=["t1"]).threads[0]
                 assert (thread.status, after.status) == ("rewrite", "unchanged")
                 assert after.values == ValueJudgment()
+
+    def when_a_write_of_the_raw_value_warns():
+        def it_prints_no_stored_value(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", note=(dict[str, str], ...))
+            _bind(temp_module, old)
+            inner = pydantic.create_model("Inner", code=(int, ...))
+            live = pydantic.create_model("Live", note=(inner, ...))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                thread = _plan_value(temp_module, old(note={"code": "s3cr3t"}), live)
+
+            assert "V: note.code: int_parsing revives raw" in thread.reason
+            assert not [w for w in caught if "s3cr3t" in str(w.message)]
+
+        def it_is_a_write_that_pydantic_warns_on():
+            inner = pydantic.create_model("Inner", code=(int, ...))
+            live = pydantic.create_model("Live", note=(inner, ...))
+            raw = live.model_construct(note={"code": "s3cr3t"})
+
+            with pytest.warns(UserWarning, match="s3cr3t"):
+                raw.model_dump()
 
     def when_an_error_message_holds_a_stored_value():
         class V(pydantic.BaseModel):

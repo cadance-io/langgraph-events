@@ -7,6 +7,7 @@ the data that a read in production meets, not a sample.
 """
 
 import sys
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -16,7 +17,7 @@ from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
 
 from langgraph_events._identity import Identity
 from langgraph_events.serde._jsonplus import EventRead
-from langgraph_events.serde._stored import is_pydantic_model
+from langgraph_events.serde._stored import PYDANTIC_WARNING, is_pydantic_model
 from langgraph_events.serde._values import ExtRead
 
 if TYPE_CHECKING:
@@ -184,12 +185,17 @@ def judge_values(
         index -= 1
         read = records[index]
         if isinstance(read, ExtRead):
-            loss = _lost(read.records, read.value, serde, fallback)
+            found = tuple(_raw_revives(read, fallback))
+            with warnings.catch_warnings():
+                if found:
+                    # A write of a raw value warns with its stored data.
+                    warnings.filterwarnings("ignore", PYDANTIC_WARNING, UserWarning)
+                loss = _lost(read.records, read.value, serde, fallback)
             if isinstance(loss, UnjudgedLoss):
                 unjudged.append(loss)
             else:
                 lost.extend(loss)
-            raw.extend(_raw_revives(read, fallback))
+            raw.extend(found)
             index -= len(read.records)
         elif isinstance(read, EventRead) and read.resolved in drop_identities:
             index -= read.nested
