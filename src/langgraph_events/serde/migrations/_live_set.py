@@ -97,7 +97,8 @@ _RAW_REVIVE_REMEDY = (
     "transform convert the value, or relax the constraint. If the class "
     "revives raw by its own design, fix the class. Then rerun, or pass "
     "--accept raw-revive to keep the raw value. Each later plan refuses the "
-    "value again, unless it gets --accept raw-revive too. See 'Reshaping the "
+    "value again while the store holds it, unless it gets --accept raw-revive "
+    "too. See 'Reshaping the "
     "fields of a value class' in docs/event-migrations.md."
 )
 """The remedy of each thread that a raw value refuses, printed once."""

@@ -1179,7 +1179,8 @@ def describe_rewrite_store_refusals():
             ],
             ids=type,
         )
-        def it_rewrites_the_thread(model: BaseModel):
+        @pytest.mark.parametrize("path", ["sync", "async"])
+        async def it_rewrites_the_thread(model: BaseModel, path: str):
             saver = MemorySaver()
 
             class _Old(IntegrationEvent):
@@ -1201,10 +1202,15 @@ def describe_rewrite_store_refusals():
             saver.serde = NamespaceAwareSerde(events=(Started, _New))
             graph = EventGraph([_completes], checkpointer=saver)
 
-            refused = graph.event_store.rewrite_store(thread_ids=["t1"])
-            report = graph.event_store.rewrite_store(
-                thread_ids=["t1"], accept_raw_revive=True
-            )
+            async def rewrite(**accept: bool):
+                if path == "sync":
+                    return graph.event_store.rewrite_store(thread_ids=["t1"], **accept)
+                return await graph.event_store.arewrite_store(
+                    thread_ids=["t1"], **accept
+                )
+
+            refused = await rewrite()
+            report = await rewrite(accept_raw_revive=True)
 
             assert "revives raw" in refused.threads[0].reason
             assert [(t.status, t.reason) for t in report.threads] == [("rewrite", "")]

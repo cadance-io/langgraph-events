@@ -594,8 +594,8 @@ def describe_LiveSetOutcome():
                 ) in text
                 assert "pass --accept raw-revive" in text
                 assert (
-                    "Each later plan refuses the value again, unless it gets "
-                    "--accept raw-revive too."
+                    "Each later plan refuses the value again while the store "
+                    "holds it, unless it gets --accept raw-revive too."
                 ) in text
 
             def with_an_accepted_raw_revive():
