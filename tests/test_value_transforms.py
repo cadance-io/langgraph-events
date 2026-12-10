@@ -819,7 +819,7 @@ def describe_a_plan_of_a_pydantic_value():
         )
 
         @_cases
-        def it_is_what_langgraph_builds_with_model_construct(
+        def it_is_a_value_that_langgraph_builds_by_model_construct(
             temp_module: types.ModuleType,
             monkeypatch: pytest.MonkeyPatch,
             stored: pydantic.BaseModel,
