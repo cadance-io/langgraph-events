@@ -90,6 +90,7 @@ from langgraph_events.serde.migrations._core import (  # noqa: E402
     TARGET_PLACEHOLDER,
     MigrationSet,
     SplitEvent,
+    TransformError,
     TransformFields,
     ValueIdentity,
     _callable_id,
@@ -375,13 +376,11 @@ def _encode_fields(fields: object) -> bytes:
     return ormsgpack.packb(fields, default=_msgpack_default, option=_option)
 
 
-def _value_transform_remedy(exc: _CallableError) -> str:
-    """The second sentence of a failed value transform. A value has no
-    split, so the operation is a transform."""
+def _value_transform_remedy(exc: TransformError) -> str:
+    """The second sentence of a failed value transform."""
     op = exc.op
-    via = _callable_id(op.transform if isinstance(op, TransformFields) else op.select)
     return (
-        f"The transform {op.module}:{op.qualname} via {via} "
+        f"The transform {op.module}:{op.qualname} via {_callable_id(op.transform)} "
         f"must accept the fields of every era, including the fields that the "
         f"current release writes, and return a dict that LangGraph can encode. "
         f"Guard a key that can be absent or None. See 'Reshaping the fields of "
@@ -450,7 +449,7 @@ def _make_ext_hook(
     def _read_value(code: int, data: bytes) -> object:
         try:
             return read_value(code, data)
-        except _CallableError as exc:
+        except TransformError as exc:
             if unresolved is not None:
                 # As for an event: a retirement or rewrite read degrades, so
                 # the plan refuses the thread with a reason.

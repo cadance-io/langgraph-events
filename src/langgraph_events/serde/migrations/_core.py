@@ -1533,6 +1533,7 @@ class TransformError(_CallableError):
     a ``dict``."""
 
     label = "TransformFields"
+    op: TransformFields
 
 
 class SplitError(_CallableError):
