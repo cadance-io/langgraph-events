@@ -181,12 +181,9 @@ def value_shape_failure(
             else shape.payloads()
         )
         for payload in payloads:
-            label = (
-                "a value that the current release writes"
-                if shape == current.shape
-                else f"a stored value {json.dumps(payload, sort_keys=True)}"
+            failure = _payload_failure(
+                code, identity, live, payload, shape == current.shape, sampled
             )
-            failure = _payload_failure(code, identity, live, payload, label, sampled)
             if failure is not None:
                 found.setdefault(*failure)
     return "\n".join(found.values()) or None
@@ -197,13 +194,18 @@ def _payload_failure(
     identity: ValueIdentity,
     live: type,
     payload: Any,  # noqa: ANN401 - any stored fields
-    label: str,
+    of_live: bool,
     sampled: bool,
 ) -> tuple[str, str] | None:
     """Why the read of one stored *payload* of *identity* fails, as a key
     that is the same for the same cause, and the message. ``None`` when
-    the read passes. *sampled* says that the read must return the payload
-    unchanged."""
+    the read passes. *of_live* says that *payload* is of the live shape.
+    *sampled* says that the read must return the payload unchanged."""
+    label = (
+        "a value that the current release writes"
+        if of_live
+        else f"a stored value {json.dumps(payload, sort_keys=True)}"
+    )
     serde = code.serde
     own = ValueIdentity(live.__module__, live.__name__)
     remedy = (
@@ -215,7 +217,8 @@ def _payload_failure(
         again = _received_fields(serde, StoredValue.written(own, live, fields))
     except Exception as exc:  # report every failure, do not abort the sweep
         cause = f"{type(exc).__name__}: {str(exc).rstrip('.')}"
-        return cause, f"The read of {label} raised {cause}.{_none_hint(payload)}"
+        hint = _none_hint(payload, live=of_live)
+        return cause, f"The read of {label} raised {cause}.{hint}"
     if sampled and not _same_fields(payload, fields):
         change = _first_change(payload, fields)
         return change, f"A read of {label} changes it{change}. {remedy}"
@@ -310,16 +313,22 @@ def _first_change(before: object, after: object, path: str = "") -> str:
     )
 
 
-def _none_hint(payload: object) -> str:
+def _none_hint(payload: object, live: bool) -> str:
     """The cause when *payload* holds ``None``: the gate sent it, and a real
-    value can differ. Empty when the payload holds no ``None``."""
+    value can differ. *live* says that *payload* is of the live shape. Empty
+    when the payload holds no ``None``."""
     if not _holds_none(payload):
         return ""
+    sent = (
+        "The live shape has no typed sample at a place, so for the live shape"
+        if live
+        else "For a shape that an earlier release stored,"
+    )
     return (
-        " For a shape that an earlier release stored, the gate sends the value "
-        "of a Literal field with one str, int or bool value. It sends None for "
-        "each other plain value, an enum member included, and for each optional "
-        "class, so a transform must accept None."
+        f" {sent} the gate sends the value of a Literal field with one str, int "
+        f"or bool value. It sends None for each other plain value, an enum "
+        f"member included, and for each optional class, so a transform must "
+        f"accept None."
     )
 
 

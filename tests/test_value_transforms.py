@@ -1324,6 +1324,16 @@ def describe_the_gate():
             ]
 
 
+def _upper_unit(fields: dict[str, Any]) -> dict[str, Any]:
+    return {**fields, "unit": fields["unit"].upper()}
+
+
+def check_live(tmp_path: Path, value: type) -> Any:
+    target = _values_target(tmp_path / "b.json", value)
+    update_baseline(target)
+    return check(target)
+
+
 def _values_target(path: Path, value: type) -> MigrationTarget:
     def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
         saver.serde = NamespaceAwareSerde(events=[Holds], values=[value])
@@ -1613,6 +1623,25 @@ def describe_the_gate_on_value_fields():
             report = _check_value(tmp_path, Count, {"n": None})
 
             assert "Count must return its input unchanged" in _error(report)
+
+    def when_a_transform_refuses_none_at_an_unsampled_place_of_the_live_shape():
+        def it_says_that_the_gate_sent_none_for_the_live_shape(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            @transform_fields(_upper_unit)
+            class Weight(pydantic.BaseModel):
+                unit: str
+                note: Any = None
+
+            _bind(temp_module, Weight)
+
+            report = check_live(tmp_path, Weight)
+
+            assert "The read of a value that the current release writes raised" in (
+                _error(report)
+            )
+            assert "The live shape has no typed sample" in _error(report)
+            assert "earlier release" not in _error(report)
 
     def when_the_live_shape_returns_to_an_earlier_shape():
         def it_names_the_live_shape_change(
