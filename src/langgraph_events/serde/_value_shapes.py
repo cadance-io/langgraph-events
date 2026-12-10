@@ -319,7 +319,8 @@ def _field_places(cls: type) -> dict[str, Place]:
 class ValueShape:
     """One stored shape, as the canonical JSON of its payload template.
 
-    A template holds ``None`` for each value, a ``dict`` for each nested
+    A template holds ``None`` for each plain value, the tag of a ``Literal``
+    with one ``str``, ``int`` or ``bool`` value, a ``dict`` for each nested
     class, and the list or mapping around it. A union is ``{"|": [...]}``
     with one option each.
     """
