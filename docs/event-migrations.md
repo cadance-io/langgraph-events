@@ -558,7 +558,7 @@ The transform runs on the stored fields of each record of the class, before Lang
 
 - It receives a copy of the stored fields, with each stored value revived, for example a `UUID` or an enum member.
 - The return value replaces the stored fields.
-- It must return its input unchanged when the input already has the live shape, because it also reads the values that the current release writes. `check` does not verify this. See [What the gate does not verify](#what-the-gate-does-not-verify).
+- It must return its input unchanged when the input already has the live shape, because it also reads the values that the current release writes. When a transform changes a value of the live shape, `check` passes. A rewrite plan reads each thread that holds such a value as `needs a rewrite`, also a value that the current release wrote. Nothing tells it apart from a needed migration. See [What the gate does not verify](#what-the-gate-does-not-verify).
 - It needs a stable name, and a class has one transform.
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
 - A transform that raises, returns a non-dict, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
@@ -635,7 +635,7 @@ A pydantic class with a `before` or `wrap` model validator, or with a `validatio
 | do not fit, and the class has no transform | fails with `unrevivable-value`. The finding says `<class> has a validator or an alias that can convert these fields: <problems>. The gate cannot run a validator.`, and asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data |
 | fit after the transform of the class | passes |
 
-The `<problems>` name only the stored fields that the class does not accept. A finding whose only problem is a required field that is not stored gets no such sentence, because a validator cannot convert a field that nobody stores.
+The `<problems>` name only the stored fields or tags that the class does not accept. A finding whose only problem is a required field that is not stored gets no such sentence.
 
 Pydantic ignores an unknown field by default. So a stored field that the validator does not convert, and that the class does not accept, also fails `check`. The rewrite plan judges each real stored value of the class with its constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 
@@ -650,7 +650,7 @@ A stored `None` or a stored plain value at such a place does not fail the read. 
 
 | What the transform does | What catches it |
 |---|---|
-| It changes a value that already has the live shape, for example `fields["unit"] = "percent"` | `check` passes and prints nothing. The rule does not compare the read of a live value with the value. A rewrite plan shows the change only on a value that an earlier release stored. It reports the thread as `needs a rewrite`, as for a needed migration. A value that the current release writes changes on each read, and nothing reports it |
+| It changes a value that already has the live shape, for example `fields["unit"] = "percent"` | `check` passes. A rewrite plan reads each thread that holds such a value as `needs a rewrite`, also a value that the current release wrote. Nothing tells it apart from a needed migration. |
 
 ### Reaching the class
 

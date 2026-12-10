@@ -1238,8 +1238,8 @@ def describe_rewrite_accept():
                     "0 refused)\n"
                     f"  t1: revives raw, accepted: {__name__}:_StrictPair: "
                     f"t: tuple_type\n"
-                    "  Each later plan refuses these values again, unless it gets "
-                    "--accept raw-revive too.\n"
+                    "  Each later plan refuses these values again while the store "
+                    "holds them, unless it gets --accept raw-revive too.\n"
                 )
 
     def when_accept_names_two_verdicts():

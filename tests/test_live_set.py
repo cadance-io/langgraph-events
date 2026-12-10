@@ -628,8 +628,8 @@ def describe_LiveSetOutcome():
                         "lge rewrite: accepted, clean (--accept raw-revive; last plan:"
                     )
                     assert lines[-1] == (
-                        "  Each later plan refuses these values again, unless it "
-                        "gets --accept raw-revive too."
+                        "  Each later plan refuses these values again while the "
+                        "store holds them, unless it gets --accept raw-revive too."
                     )
 
             def with_the_flag_and_no_raw_value():

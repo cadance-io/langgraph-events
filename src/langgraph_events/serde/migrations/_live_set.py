@@ -232,8 +232,8 @@ class LiveSetOutcome:
             lines.append(f"  {_RAW_REVIVE_REMEDY}")
         if raw_accepted:
             lines.append(
-                f"  Each later plan refuses these values again, unless it gets "
-                f"--accept {RAW_REVIVE} too."
+                f"  Each later plan refuses these values again while the store "
+                f"holds them, unless it gets --accept {RAW_REVIVE} too."
             )
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
