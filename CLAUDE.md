@@ -100,8 +100,7 @@ Do not run the release script before both reviews are done.
 
 A fix round must not grow the release scope:
 
-- Fix each correctness finding. A name, a type or a message that claims more than the code does
-  is a correctness finding.
+- Fix each correctness finding. *State only what the code does* defines one.
 - Put each other finding in the PR description, DX polish included. Do not start a fix round for it.
 - When a finding asks for a new feature, put that feature in a new PR.
 - After a fix round, the next review checks only the diff of that round. A correctness bug counts
