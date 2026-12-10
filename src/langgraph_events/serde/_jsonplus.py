@@ -80,6 +80,7 @@ from langgraph_events.serde._stored import (  # noqa: E402
     StoredValue,
     no_stored_data_in_warnings,
     same_stored_value,
+    writes_accepted_raw_values,
 )
 from langgraph_events.serde._values import (  # noqa: E402
     ExtRead,
@@ -948,7 +949,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         refusals: list[str] = []
         default = _make_default(self.legacy_write, self._oldest_historic, refusals)
         try:
-            return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
+            with no_stored_data_in_warnings(active=writes_accepted_raw_values()):
+                return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
         except ormsgpack.MsgpackEncodeError as exc:
             if refusals:
                 raise ValueError(refusals[-1]) from exc

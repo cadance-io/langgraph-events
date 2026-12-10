@@ -23,7 +23,7 @@ from langgraph_events._rewrite import (
     plan_thread,
     validate_drop,
 )
-from langgraph_events.serde._stored import no_stored_data_in_warnings
+from langgraph_events.serde._stored import writing_accepted_raw_values
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -931,8 +931,8 @@ class EventStore:
         ids = _explicit_thread_ids(method, thread_ids)
         serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
-        # The rewrite writes each accepted raw value back.
-        with no_stored_data_in_warnings(active=accept_raw_revive):
+        # The plan and the write encode each accepted raw value.
+        with writing_accepted_raw_values(active=accept_raw_revive):
             for tid in ids:
                 cfg = self._thread_config(tid)
                 tup, planned = self._read_and_plan(cfg, serde, plan, method)
@@ -1013,7 +1013,7 @@ class EventStore:
         ids = _explicit_thread_ids(method, thread_ids)
         serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
-        with no_stored_data_in_warnings(active=accept_raw_revive):
+        with writing_accepted_raw_values(active=accept_raw_revive):
             for tid in ids:
                 cfg = self._thread_config(tid)
                 tup, planned = await self._aread_and_plan(cfg, serde, plan, method)
