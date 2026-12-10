@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from langgraph_events._identity import Identity
-from langgraph_events.serde._value_shapes import ValueShape
 from langgraph_events.serde.migrations._core import (
     MigrationKey,
     MigrationSet,
@@ -20,6 +19,7 @@ from langgraph_events.serde.migrations._core import (
     _rename_sources,
     migration_fingerprint,
 )
+from langgraph_events.serde.migrations._value_shapes import ValueShape
 
 if TYPE_CHECKING:
     from pathlib import Path

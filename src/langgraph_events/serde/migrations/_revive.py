@@ -28,9 +28,9 @@ from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
-from langgraph_events.serde._value_shapes import ValueShape, shape_problems
 from langgraph_events.serde._values import (
     StoredValue,
+    ValueRead,
     _canonical,
     _is_pydantic_model,
     _is_root_model,
@@ -40,6 +40,7 @@ from langgraph_events.serde.migrations._core import (
     _resolve_identity,
     _resolve_rename,
 )
+from langgraph_events.serde.migrations._value_shapes import ValueShape, shape_problems
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -169,12 +170,10 @@ def value_shape_failure(
         )
         for payload in shape.payloads():
             try:
-                fields = serde._read_value_record(
-                    StoredValue.written(identity, live, payload).ext()
+                fields = _received_fields(
+                    serde, StoredValue.written(identity, live, payload)
                 )
-                again = serde._read_value_record(
-                    StoredValue.written(own, live, fields).ext()
-                )
+                again = _received_fields(serde, StoredValue.written(own, live, fields))
             except Exception as exc:  # report every failure, do not abort the sweep
                 return (
                     f"The read of {label} raised {type(exc).__name__}: {exc}. The "
@@ -202,6 +201,19 @@ def value_shape_failure(
                     f"docs/event-migrations.md"
                 )
     return None
+
+
+def _received_fields(serde: NamespaceAwareSerde, record: StoredValue) -> Any:  # noqa: ANN401 - any stored fields
+    """The fields that LangGraph receives for the stored *record*, after
+    every value migration. The record goes through the real read path.
+
+    Raises:
+        ValueError: when the read fails, with the message of the read.
+    """
+    with serde._record_reads() as reads:
+        serde.loads_typed(("msgpack", ormsgpack.packb(record.ext(), option=_option)))
+    received = [read for read in reads if isinstance(read, ValueRead)][-1]
+    return StoredValue.read(*received.source).fields
 
 
 def _resolve_failure(

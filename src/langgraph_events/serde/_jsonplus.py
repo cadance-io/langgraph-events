@@ -76,7 +76,6 @@ _UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
-from langgraph_events.serde._value_shapes import ValueShape  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
     ValueRead,
     ValueReader,
@@ -98,6 +97,7 @@ from langgraph_events.serde.migrations._core import (  # noqa: E402
     _resolve_identity,
     _unreachable_migrate_from_siblings,
 )
+from langgraph_events.serde.migrations._value_shapes import ValueShape  # noqa: E402
 
 
 class UnrevivedIdentity(NamedTuple):
@@ -873,38 +873,6 @@ class NamespaceAwareSerde(JsonPlusSerializer):
             for identity, cls in sorted(self._value_scope.classes.items())
             for path in ValueShape.of(cls)[1]
         )
-
-    def _read_value_record(self, record: ormsgpack.Ext) -> Any:  # noqa: ANN401 - any stored fields
-        """The packed fields that LangGraph receives for the stored *record*
-        after every value migration.
-
-        Raises:
-            ValueError: when the read fails, with the message of the read.
-        """
-        received: list[bytes] = []
-
-        def spy(code: int, data: bytes) -> Any:  # noqa: ANN401 - any stored value
-            received.append(data)
-            return self._unpack_ext_hook(code, data)
-
-        errors: list[str] = []
-        hook = _make_ext_hook(
-            errors, spy, self._tables, self._scope, values=self._value_reader
-        )
-        try:
-            ormsgpack.unpackb(
-                ormsgpack.packb(record, option=_option),
-                ext_hook=hook,
-                option=ormsgpack.OPT_NON_STR_KEYS,
-            )
-        except ValueError as exc:
-            if errors:
-                raise ValueError(errors[-1]) from exc
-            raise
-        stored = ormsgpack.unpackb(
-            received[-1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
-        )
-        return stored[2]
 
     def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
         """Each ``@transform_fields`` value class that this serde does not

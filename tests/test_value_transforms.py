@@ -26,7 +26,6 @@ from langgraph_events.serde import (
     split_event,
     transform_fields,
 )
-from langgraph_events.serde._value_shapes import ValueShape
 from langgraph_events.serde.migrations import (
     Invocation,
     Migration,
@@ -39,6 +38,7 @@ from langgraph_events.serde.migrations import (
     update_baseline,
 )
 from langgraph_events.serde.migrations._baseline import Baseline
+from langgraph_events.serde.migrations._value_shapes import ValueShape
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
