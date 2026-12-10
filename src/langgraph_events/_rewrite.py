@@ -352,18 +352,9 @@ def plan_thread(
         for value, records in decoded
     ]
     judgment = ValueJudgment.merged(j for _v, j in judged)
-    if judgment.raw and not accept_raw_revive:
-        return thread(
-            "refused",
-            judgment,
-            "; ".join(f"{raw} revives raw" for raw in judgment.raw)
-            + ". LangGraph's constructor refuses the stored fields, so LangGraph "
-            "builds the value with model_construct and no validation. If the "
-            "stored shape is old, add or fix @transform_fields on the class, "
-            "then rerun. If the class revives raw by its own design, fix the "
-            "class, or pass --accept raw-revive (accept_raw_revive=True). See "
-            "'Reshaping the fields of a value class' in docs/event-migrations.md"
-        )
+    reason = judgment.refusal(accept_raw_revive=accept_raw_revive)
+    if reason is not None:
+        return thread("refused", judgment, reason)
     if not pairs and not dropped and not present:
         return thread("unchanged", judgment)
 

@@ -853,7 +853,14 @@ def describe_rewrite_live_set():
                 assert _lost(tmp_path, record) == (f"{temp_module.__name__}:Priority",)
 
         def when_the_read_gives_a_class_that_no_write_can_store():
-            def it_names_the_value_as_not_verified(
+            def it_is_a_value_that_langgraph_cannot_write():
+                class Built:
+                    pass
+
+                with pytest.raises(TypeError):
+                    NamespaceAwareSerde().dumps_typed(Built())
+
+            def it_refuses_the_thread_and_names_the_value(
                 tmp_path: Path, temp_module: types.ModuleType
             ):
                 class Built:
@@ -872,10 +879,16 @@ def describe_rewrite_live_set():
 
                 thread = store.plan_rewrite(thread_ids=["t1"]).threads[0]
 
+                label = f"{temp_module.__name__}:Shape"
                 assert thread.values.lost == ()
                 assert thread.value_lines == (
-                    f"  t1: not verified: {temp_module.__name__}:Shape: a write "
-                    f"of the revived value raises TypeError",
+                    f"  t1: not verified: {label}: a write of the revived value "
+                    f"raises TypeError",
+                )
+                assert thread.status == "refused"
+                assert thread.reason.startswith(
+                    f"no rule can tell whether a write keeps the class names of "
+                    f"{label}. "
                 )
 
         def when_the_name_is_bound_to_a_builtin():

@@ -127,6 +127,30 @@ class ValueJudgment:
             tuple(dict.fromkeys(x for j in judgments for x in j.raw)),
         )
 
+    def refusal(self, *, accept_raw_revive: bool) -> str | None:
+        """Why these values refuse their thread, or ``None``. A raw revive
+        refuses it, unless *accept_raw_revive*. A value that no rule can
+        judge always refuses it."""
+        if self.raw and not accept_raw_revive:
+            return (
+                "; ".join(f"{raw} revives raw" for raw in self.raw)
+                + ". LangGraph's constructor refuses the stored fields, so "
+                "LangGraph builds the value with model_construct and no "
+                "validation. If the stored shape is old, add or fix "
+                "@transform_fields on the class, then rerun. If the class "
+                "revives raw by its own design, fix the class, or pass --accept "
+                "raw-revive (accept_raw_revive=True). See 'Reshaping the fields "
+                "of a value class' in docs/event-migrations.md"
+            )
+        if self.unjudged:
+            labels = ", ".join(label for u in self.unjudged for label in u.labels)
+            return (
+                f"no rule can tell whether a write keeps the class names of "
+                f"{labels}. Fix the class, or remove the value: see 'Removing a "
+                f"damaged value on purpose' in docs/event-migrations.md"
+            )
+        return None
+
     def lines(self, thread_id: str, *, refused: bool) -> tuple[str, ...]:
         """The report lines of thread *thread_id*. A *refused* thread names
         no lost or accepted raw value, because its reason states the

@@ -912,7 +912,7 @@ def describe_a_plan_of_a_pydantic_value():
                     temp_module, _Formatted(amount=1000), accept_raw_revive=True
                 )
 
-                assert thread.reason.startswith("cannot encode the value")
+                assert thread.reason.startswith("no rule can tell whether a write")
                 assert thread.value_lines == (
                     f"  t1: not verified: {temp_module.__name__}:_Formatted: a "
                     f"write of the revived value raises TypeError",
