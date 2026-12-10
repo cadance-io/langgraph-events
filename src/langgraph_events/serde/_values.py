@@ -82,13 +82,17 @@ def _annotation_types(
     tp: object, followed: set[object] | None = None
 ) -> Iterator[object]:
     """*tp* and every type under it, depth first: each type argument, the
-    class of a generic alias, the value of a type alias, and the enum of a
-    ``Literal`` member. *followed* holds each alias of this walk, so each
-    alias is evaluated once. A name that only ``TYPE_CHECKING`` imports stays
-    an unresolved reference. An alias that cannot be evaluated is opaque.
+    class of a generic alias, the value of a type alias, the type of a
+    ``NewType``, and the enum of a ``Literal`` member. *followed* holds each
+    alias of this walk, so each alias is evaluated once. A name that only
+    ``TYPE_CHECKING`` imports stays an unresolved reference. An alias that
+    cannot be evaluated is opaque.
     """
     followed = set() if followed is None else followed
     yield tp
+    if isinstance(tp, typing.NewType):
+        yield from _annotation_types(tp.__supertype__, followed)
+        return
     origin = typing.get_origin(tp)
     if origin is typing.Literal:
         members = typing.get_args(tp)

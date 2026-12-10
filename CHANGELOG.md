@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The value shape of a pydantic model now holds the fields of each class at a field whose annotation is a subscripted generic alias, such as `list[Answer[Said, Done]]` for `type Answer[S, D] = ...`. The shape binds each type parameter of the alias to its argument. Before, `check` printed the place as `not verified`, and the gate did not see a changed field of a class that the alias holds.
 - `check` prints each `not verified` place once. Before, it printed a place once for each option of a union that holds it.
+- The `revive` rule judges the fields at a place against each option of a union that has their tag. A tag is the value of a `Literal` field with one value, such as `kind`. Before, fields that fit any option passed. So a changed option could pass `check`, and a message could name another option.
+- The `revive` rule reads each payload of the live shape of a value class, and the read must return it unchanged. Before, a transform that changed a value of the live shape passed `check`, and each value that the current release writes changed on read.
+- An `unrevivable-value` finding for a shape that does not fit asks to add or fix `@transform_fields` on the live class, then to run `check`. Before, it asked to fix the class or the allowlist, then to run `baseline update`.
+- An `unrevivable-value` finding says that a transform must accept `None` only when the gate sent `None`.
+- The serde reaches a value class under a `NewType`, and the `revive` rule judges its place in a pydantic dump. Before, the gate did not judge the place and did not print it as `not verified`.
+- A tuple with another count of items gives `<place> holds 3 items, and its annotation holds 2`. Before, the message said that the annotation does not accept a list.
+- A value shape holds the options of a union in one order. So a new order of the union in the annotation does not give `baseline-stale`. A read of a baseline file puts the options in that order too.
 
 ## [0.59.0] - 2026-12-10
 

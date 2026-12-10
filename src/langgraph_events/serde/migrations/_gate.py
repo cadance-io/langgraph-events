@@ -79,6 +79,13 @@ class Invocation:
             f"--reason <why> --previous {previous}"
         )
 
+    def check(self) -> str:
+        """The ``check`` command."""
+        command = f"{PROGRAM} check {self.target}"
+        if self.previous is not None:
+            return f"{command} --previous {shlex.quote(self.previous)}"
+        return command
+
     def rewrite(self, expect: str, *, apply: bool = False) -> str:
         """The ``rewrite`` command. *apply* asks for ``--apply``."""
         flag = " --apply" if apply else ""
@@ -353,11 +360,18 @@ class ValueTransformOutOfScope:
 @dataclass(frozen=True)
 class UnrevivableValue:
     """A recorded value identity that LangGraph cannot rebuild as its live
-    class: the allowlist blocks it, or a field is ``init=False``."""
+    class: the allowlist blocks it, or the constructor refuses the stored
+    fields. Or a recorded shape does not fit the live class after every
+    value migration.
+
+    ``reshape`` is the qualname of the live class for a shape that does not
+    fit, and ``None`` for a class that LangGraph cannot rebuild.
+    """
 
     code: ClassVar[str] = "unrevivable-value"
     identity: ValueIdentity
     error: str
+    reshape: str | None = None
 
     @property
     def subject(self) -> str:
@@ -365,9 +379,19 @@ class UnrevivableValue:
 
     def lines(self, invocation: Invocation) -> tuple[str, ...]:
         """The read error, then the next command."""
+        if self.reshape is not None:
+            remedy = (
+                f"Add or fix @transform_fields on {self.reshape}, then run: "
+                f"{invocation.check()}"
+            )
+        else:
+            remedy = (
+                f"Fix the class or the allowlist, then run: "
+                f"{invocation.baseline_update()}"
+            )
         return (
-            f"A stored value of this identity does not revive: {self.error}.",
-            f"Fix the class or the allowlist, then run: {invocation.baseline_update()}",
+            f"A stored value of this identity does not revive. {self.error}",
+            remedy,
         )
 
 
@@ -708,10 +732,16 @@ def _value_findings(
             )
             continue
         failure = value_revival_failure(code.serde, live)
-        if failure is None and shapes is not None:
-            failure = value_shape_failure(code, identity, live, shapes)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
+            continue
+        misfit = (
+            None
+            if shapes is None
+            else value_shape_failure(code, identity, live, shapes)
+        )
+        if misfit is not None:
+            findings.append(UnrevivableValue(identity, misfit, live.__qualname__))
     return findings
 
 

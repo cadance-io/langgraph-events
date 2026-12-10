@@ -10,7 +10,15 @@ import sys
 import types
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    NamedTuple,
+    NewType,
+    TypedDict,
+)
 
 import ormsgpack
 import pydantic
@@ -38,7 +46,7 @@ from langgraph_events.serde.migrations import (
     update_baseline,
 )
 from langgraph_events.serde.migrations._baseline import Baseline
-from langgraph_events.serde.migrations._value_shapes import LiveShape
+from langgraph_events.serde.migrations._value_shapes import LiveShape, ValueShape
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -887,6 +895,54 @@ def describe_the_gate_on_value_fields():
 
             findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
             assert "the current release writes" in findings[0].error
+            assert "must accept None" in findings[0].error
+
+    def when_the_transform_raises_on_a_payload_that_holds_no_none():
+        def it_does_not_ask_to_accept_none(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            @transform_fields(refuse_total)
+            @dataclass
+            class Mark:
+                kind: Literal["mark"]
+
+            _bind(temp_module, Mark)
+
+            report = _check_value(tmp_path, Mark, {"kind": "mark"})
+
+            assert "raised KeyError" in _error(report)
+            assert "must accept None" not in _error(report)
+
+    def when_the_transform_changes_a_value_of_the_live_shape():
+        def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
+            def reset_unit(fields: dict[str, Any]) -> dict[str, Any]:
+                fields["unit"] = "percent"
+                return fields
+
+            @transform_fields(reset_unit)
+            class Money(pydantic.BaseModel):
+                value: int
+                unit: str
+
+            _bind(temp_module, Money)
+
+            report = _check_value(tmp_path, Money, {"value": None, "unit": None})
+
+            assert "Money must return its input unchanged" in _error(report)
+
+    def when_a_recorded_shape_does_not_fit():
+        def it_names_the_transform_and_the_check_command(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            report = _check_class(tmp_path, temp_module, lambda cls: cls)
+
+            finding = next(
+                f for f in report.findings if isinstance(f, UnrevivableValue)
+            )
+            assert finding.lines(Invocation("app:target"))[-1] == (
+                "Add or fix @transform_fields on Box, then run: "
+                "python -m langgraph_events.serde.migrations check app:target"
+            )
 
     def when_the_transform_changes_its_own_output():
         def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
@@ -1069,6 +1125,32 @@ class Bound(Answers[Said, Done]):
     boxed: Boxed[Inner]
 
 
+class Product(pydantic.BaseModel):
+    kind: Literal["product"] = "product"
+    sku: str
+    quantity: int
+
+
+class Gift(pydantic.BaseModel):
+    kind: Literal["gift"] = "gift"
+    sku: str
+    quantity: int
+    message: str
+
+
+class Discount(pydantic.BaseModel):
+    kind: Literal["discount"] = "discount"
+    amount: int
+
+
+def _lines_holder(module: types.ModuleType, other: type) -> type:
+    """``Basket`` with ``lines: list[Product | other]``, tagged by ``kind``."""
+    line = Annotated[Product | other, pydantic.Discriminator("kind")]  # type: ignore[valid-type]
+    holder = pydantic.create_model("Basket", lines=(list[line], ...))  # type: ignore[valid-type]
+    _bind(module, holder)
+    return holder
+
+
 def describe_the_gate_on_a_pydantic_dump():
     def when_a_class_that_only_the_dump_holds_changed():
         def it_reports_the_place(tmp_path: Path, temp_module: types.ModuleType):
@@ -1162,6 +1244,84 @@ def describe_the_gate_on_a_pydantic_dump():
             entry = next(v for v in values if v["name"] == "Holder")
             options = [{"amount": None}, {"note": None}, None]
             assert entry["live"] == {"held": {"|": options}}
+
+        def it_records_the_options_in_one_order_for_each_order_of_the_union():
+            first = pydantic.create_model("Holder", held=(Inner | Plainer, ...))
+            second = pydantic.create_model("Holder", held=(Plainer | Inner, ...))
+            options = [{"note": None}, {"amount": None}]
+
+            assert LiveShape.of(first).shape == LiveShape.of(second).shape
+            assert ValueShape.read({"held": {"|": options}}) == (
+                LiveShape.of(first).shape
+            )
+
+    def when_a_tuple_holds_another_count_of_items():
+        def it_reports_the_count(tmp_path: Path, temp_module: types.ModuleType):
+            holder = pydantic.create_model("Holder", held=(tuple[Inner, int], ...))
+            _bind(temp_module, holder)
+
+            report = _check_value(
+                tmp_path, holder, {"held": [{"amount": None}, None, None]}
+            )
+
+            assert "held holds 3 items, and its annotation holds 2" in _error(report)
+
+    def when_a_new_type_holds_the_class():
+        def it_reports_the_place(tmp_path: Path, temp_module: types.ModuleType):
+            inner_id = NewType("inner_id", Inner)
+            holder = pydantic.create_model("Holder", inner=(inner_id, ...))
+            _bind(temp_module, holder)
+
+            report = _check_value(tmp_path, holder, {"inner": {"total": None}})
+
+            assert "Inner at inner does not accept the stored fields ['total']" in (
+                _error(report)
+            )
+
+        def when_a_dataclass_field_holds_it():
+            def it_reaches_the_class(temp_module: types.ModuleType):
+                plain_id = NewType("plain_id", Plain)
+
+                @dataclass
+                class Holder:
+                    plain: plain_id  # type: ignore[valid-type]
+
+                _bind(temp_module, Holder)
+
+                serde = NamespaceAwareSerde(values=[Holder])
+
+                labels = {identity.label for identity in serde.value_identities()}
+                assert f"{_HERE}:Plain" in labels
+
+    def when_options_of_a_union_share_field_names():
+        def when_the_tagged_option_gained_a_required_field():
+            def it_reports_the_tagged_option(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                holder = _lines_holder(temp_module, Gift)
+                gift = {"kind": "gift", "sku": None, "quantity": None}
+
+                report = _check_value(tmp_path, holder, {"lines": [gift]})
+
+                assert "Gift at lines[] requires the fields ['message']" in (
+                    _error(report)
+                )
+
+        def when_the_tagged_option_renamed_a_field():
+            def it_names_the_tagged_option_only(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                holder = _lines_holder(temp_module, Discount)
+                discount = {"kind": "discount", "percent": None}
+
+                report = _check_value(tmp_path, holder, {"lines": [discount]})
+
+                assert (
+                    "Discount at lines[] does not accept the stored fields "
+                    "['percent']. Discount at lines[] requires the fields "
+                    "['amount'], which are not stored"
+                ) in _error(report)
+                assert "Product" not in _error(report)
 
     def when_the_place_cannot_be_judged():
         def it_names_the_place(tmp_path: Path, temp_module: types.ModuleType):
@@ -1280,7 +1440,7 @@ def describe_the_gate_on_a_pydantic_dump():
         def it_holds_the_fields_of_each_class_the_alias_binds():
             shape, unverified = LiveShape.of(Bound)
 
-            options = [{"kind": "said", "text": None}, {"kind": "done", "count": None}]
+            options = [{"kind": "done", "count": None}, {"kind": "said", "text": None}]
             assert shape.template == {
                 "boxed": {"amount": None},
                 "given": [{"|": options}],

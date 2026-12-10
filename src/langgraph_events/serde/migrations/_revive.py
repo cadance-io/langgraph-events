@@ -111,7 +111,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
             return (
                 f"LangGraph stores every field of {live.__qualname__} and passes "
                 f"each one to the constructor, which refuses them: {error}. Make "
-                f"the constructor accept exactly the stored fields"
+                f"the constructor accept exactly the stored fields."
             )
     identity = (live.__module__, live.__name__)
     probe = ormsgpack.Ext(
@@ -136,7 +136,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
         return None
     return (
         f"LangGraph blocks {live.__qualname__}. "
-        f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules"
+        f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules."
     )
 
 
@@ -151,8 +151,9 @@ def value_shape_failure(
     *shapes* passes.
 
     Each payload of each shape goes through the real read path, value moves
-    and value transforms included. Its result then goes through the read
-    path again, and a change fails. A change that depends on a stored
+    and value transforms included. A read of a payload of the live shape
+    must return it unchanged. The result of each read then goes through the
+    read path again, and a change fails. A change that depends on a stored
     value, such as a counter, is not detected, because only the payloads
     of *shapes* are read. Pydantic drops an unknown field with no error,
     so the field names are judged, at each place of a pydantic dump, not
@@ -178,31 +179,58 @@ def value_shape_failure(
                 again = _received_fields(serde, StoredValue.written(own, live, fields))
             except Exception as exc:  # report every failure, do not abort the sweep
                 return (
-                    f"The read of {label} raised {type(exc).__name__}: {exc}. The "
-                    f"gate sends the value of a Literal field with one str, int or "
-                    f"bool value. It sends None for each other plain value, an "
-                    f"enum member included, and for each optional class, so a "
-                    f"transform must accept None"
+                    f"The read of {label} raised {type(exc).__name__}: "
+                    f"{str(exc).rstrip('.')}.{_none_hint(payload)}"
                 )
-            if _canonical(ormsgpack.packb(fields, option=_option)) != _canonical(
-                ormsgpack.packb(again, option=_option)
-            ):
+            if shape == current and not _same_fields(payload, fields):
+                return (
+                    f"A read of {label} changes it. The transform of "
+                    f"{live.__qualname__} must return its input unchanged when "
+                    f"the input already has the live shape."
+                )
+            if not _same_fields(fields, again):
                 return (
                     f"A second read of {label} changes it again. The transform of "
                     f"{live.__qualname__} must return its input unchanged when the "
-                    f"input already has the live shape"
+                    f"input already has the live shape."
                 )
             problems = shape_problems(live, fields)
             if problems:
                 return (
                     f"After every migration, {label} does not fit: "
                     f"{'. '.join(problems)}. LangGraph drops an unknown field "
-                    f"with no error. Add @transform_fields to {live.__qualname__}, "
-                    f"or make its transform return the live fields at each place. "
-                    f"See 'Reshaping the fields of a value class' in "
-                    f"docs/event-migrations.md"
+                    f"with no error. Make the transform of {live.__qualname__} "
+                    f"return the live fields at each place. See 'Reshaping the "
+                    f"fields of a value class' in docs/event-migrations.md."
                 )
     return None
+
+
+def _same_fields(left: object, right: object) -> bool:
+    return _canonical(ormsgpack.packb(left, option=_option)) == _canonical(
+        ormsgpack.packb(right, option=_option)
+    )
+
+
+def _none_hint(payload: object) -> str:
+    """The cause when *payload* holds ``None``: the gate sent it, and a real
+    value can differ. Empty when the payload holds no ``None``."""
+    if not _holds_none(payload):
+        return ""
+    return (
+        " The gate sends the value of a Literal field with one str, int or "
+        "bool value. It sends None for each other plain value, an enum member "
+        "included, and for each optional class, so a transform must accept "
+        "None."
+    )
+
+
+def _holds_none(node: object) -> bool:
+    if isinstance(node, dict):
+        return any(_holds_none(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_holds_none(item) for item in node)
+    return node is None
 
 
 def _received_fields(serde: NamespaceAwareSerde, record: StoredValue) -> Any:  # noqa: ANN401 - any stored fields
