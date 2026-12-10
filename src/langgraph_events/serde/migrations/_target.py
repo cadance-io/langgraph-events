@@ -3,7 +3,7 @@
 import annotationlib
 import contextlib
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -16,6 +16,7 @@ from langgraph_events.serde.migrations._core import (
     _init_fields,
     _serde_event_classes,
 )
+from langgraph_events.serde.migrations._value_shapes import LiveShape
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
     from langgraph_events import EventGraph, EventStore
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
-    from langgraph_events.serde.migrations._core import MigrationSet
+    from langgraph_events.serde.migrations._core import MigrationSet, ValueIdentity
 
 
 class TargetError(Exception):
@@ -300,6 +301,23 @@ class Snapshot:
     store: EventStore
     serde: NamespaceAwareSerde
     migrations: MigrationSet
+    _live_shapes: dict[type, LiveShape] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def live_shape(self, value: type) -> LiveShape:
+        """The shape that the code stores for the value class *value*.
+        Each class is computed once per snapshot."""
+        if value not in self._live_shapes:
+            self._live_shapes[value] = LiveShape.of(value)
+        return self._live_shapes[value]
+
+    def value_shapes(self) -> dict[ValueIdentity, LiveShape]:
+        """The live shape of each value class that the serde reaches."""
+        return {
+            identity: self.live_shape(cls)
+            for identity, cls in self.serde._value_scope.classes.items()
+        }
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:
         """The init fields of every live event class of the snapshot."""

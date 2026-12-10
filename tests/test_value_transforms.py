@@ -38,7 +38,7 @@ from langgraph_events.serde.migrations import (
     update_baseline,
 )
 from langgraph_events.serde.migrations._baseline import Baseline
-from langgraph_events.serde.migrations._value_shapes import ValueShape
+from langgraph_events.serde.migrations._value_shapes import LiveShape
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1183,7 +1183,7 @@ def describe_the_gate_on_a_pydantic_dump():
                 second = pydantic.create_model("Second", pair=(Pair, ...))
                 holder = pydantic.create_model("Holder", held=(first | second, ...))
 
-                assert ValueShape.of(holder)[1] == ("held.pair",)
+                assert LiveShape.of(holder).unverified == ("held.pair",)
 
     def when_a_wide_model_is_too_large():
         def it_names_each_place_it_cut(tmp_path: Path, temp_module: types.ModuleType):
@@ -1236,7 +1236,7 @@ def describe_the_gate_on_a_pydantic_dump():
             )
             _bind(temp_module, OldRef, Ref, Text, new)
 
-            report = _check_value(tmp_path, new, ValueShape.of(old)[0].template)
+            report = _check_value(tmp_path, new, LiveShape.of(old).shape.template)
 
             assert _error(report) == ""
 
@@ -1260,7 +1260,7 @@ def describe_the_gate_on_a_pydantic_dump():
             Sized.__name__ = "Word"
             _bind(temp_module, Sized)
 
-            report = _check_value(tmp_path, Sized, ValueShape.of(Word)[0].template)
+            report = _check_value(tmp_path, Sized, LiveShape.of(Word).shape.template)
 
             assert _error(report) == ""
 
@@ -1278,7 +1278,7 @@ def describe_the_gate_on_a_pydantic_dump():
 
     def when_a_field_holds_a_subscripted_generic_alias():
         def it_holds_the_fields_of_each_class_the_alias_binds():
-            shape, unverified = ValueShape.of(Bound)
+            shape, unverified = LiveShape.of(Bound)
 
             options = [{"kind": "said", "text": None}, {"kind": "done", "count": None}]
             assert shape.template == {

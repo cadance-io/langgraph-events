@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
+    from langgraph_events.serde.migrations._target import Snapshot
 
 
 def synthesize_legacy_payload(
@@ -140,7 +141,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
 
 
 def value_shape_failure(
-    serde: NamespaceAwareSerde,
+    code: Snapshot,
     identity: ValueIdentity,
     live: type,
     shapes: frozenset[ValueShape],
@@ -160,7 +161,8 @@ def value_shape_failure(
     """
     if issubclass(live, enum.Enum) or _is_root_model(live):
         return None
-    current = ValueShape.of(live)[0]
+    serde = code.serde
+    current = code.live_shape(live).shape
     own = ValueIdentity(live.__module__, live.__name__)
     for shape in sorted(shapes):
         label = (

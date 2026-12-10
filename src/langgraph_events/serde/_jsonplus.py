@@ -97,7 +97,11 @@ from langgraph_events.serde.migrations._core import (  # noqa: E402
     _resolve_identity,
     _unreachable_migrate_from_siblings,
 )
-from langgraph_events.serde.migrations._value_shapes import ValueShape  # noqa: E402
+from langgraph_events.serde.migrations._value_shapes import (  # noqa: E402
+    LiveShape,
+    ValueShape,
+    unverified_places,
+)
 
 
 class UnrevivedIdentity(NamedTuple):
@@ -860,19 +864,15 @@ class NamespaceAwareSerde(JsonPlusSerializer):
     def value_shapes(self) -> dict[ValueIdentity, ValueShape]:
         """The stored shape of each value class this serde reaches. The
         shape of an enum holds no field."""
-        return {
-            identity: ValueShape.of(cls)[0]
-            for identity, cls in self._value_scope.classes.items()
-        }
+        return {i: s.shape for i, s in self._live_shapes().items()}
 
     def unverified_value_places(self) -> tuple[str, ...]:
         """Each place in a pydantic dump whose stored fields a shape does
         not hold, as ``<module>:<name> at <path>``."""
-        return tuple(
-            f"{identity.label} at {path}"
-            for identity, cls in sorted(self._value_scope.classes.items())
-            for path in ValueShape.of(cls)[1]
-        )
+        return unverified_places(self._live_shapes())
+
+    def _live_shapes(self) -> dict[ValueIdentity, LiveShape]:
+        return {i: LiveShape.of(cls) for i, cls in self._value_scope.classes.items()}
 
     def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
         """Each ``@transform_fields`` value class that this serde does not

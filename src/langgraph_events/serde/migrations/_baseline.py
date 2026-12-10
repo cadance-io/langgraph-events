@@ -338,7 +338,7 @@ class Baseline:
         """
         live = code.live_fields()
         history = self.history
-        value_live = code.serde.value_shapes()
+        value_live = {i: s.shape for i, s in code.value_shapes().items()}
         value_history = self.value_history
         if previous is not None and isinstance(previous.code, CodeRecord):
             history = previous.code.prune(history, code.migrations)

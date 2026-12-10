@@ -15,7 +15,7 @@ import enum
 import json
 import typing
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from langgraph_events.serde._values import (
     StoredFields,
@@ -25,6 +25,11 @@ from langgraph_events.serde._values import (
     _is_value_class,
     _value_field_hints,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from langgraph_events.serde.migrations._core import ValueIdentity
 
 _OPTIONS = "|"
 """The template key of the options of one place. No field has this name."""
@@ -360,28 +365,6 @@ class ValueShape:
             )
         return cls(json.dumps(template, sort_keys=True))
 
-    @classmethod
-    def of(cls, value: type) -> tuple[ValueShape, tuple[str, ...]]:
-        """The shape that the code stores for *value*, and each place whose
-        fields it does not hold: a form that this module does not place, or
-        a place below the size limit of a template. Each place is named
-        once, also when two options of a union hold it. A pydantic root model
-        stores its root, with no field names, so its shape holds no field
-        and its root is not verified."""
-        if _is_root_model(value):
-            return cls.read({}), ("root",)
-        if not _is_pydantic_model(value):
-            hints = _value_field_hints(value)
-            names = StoredFields.of(value).accepted
-            return cls.read({n: _tag(hints.get(n)) for n in names}), ()
-        for depth in (64, *range(8, -1, -1)):
-            build = _Build(depth)
-            with contextlib.suppress(_TooLargeError):
-                return cls.read(build.fields(value)), tuple(
-                    dict.fromkeys(build.unverified)
-                )
-        raise AssertionError("a build of depth zero has no size limit")
-
     @property
     def template(self) -> dict[str, Any]:
         return typing.cast("dict[str, Any]", json.loads(self.text))
@@ -390,6 +373,47 @@ class ValueShape:
         """Stored fields of this shape. Each option of each union is in at
         least one payload."""
         return _variants(self.template)
+
+
+class LiveShape(NamedTuple):
+    """The shape that the code stores for a value class, and each place
+    whose fields the shape does not hold."""
+
+    shape: ValueShape
+    unverified: tuple[str, ...]
+    """Each place in a form that this module does not place, or below the
+    size limit of a template. Each place is named once, also when two
+    options of a union hold it."""
+
+    @classmethod
+    def of(cls, value: type) -> LiveShape:
+        """The live shape of *value*. A pydantic root model stores its root,
+        with no field names, so its shape holds no field and its root is
+        not verified."""
+        if _is_root_model(value):
+            return cls(ValueShape.read({}), ("root",))
+        if not _is_pydantic_model(value):
+            hints = _value_field_hints(value)
+            names = StoredFields.of(value).accepted
+            return cls(ValueShape.read({n: _tag(hints.get(n)) for n in names}), ())
+        for depth in (64, *range(8, -1, -1)):
+            build = _Build(depth)
+            with contextlib.suppress(_TooLargeError):
+                template = build.fields(value)
+                return cls(
+                    ValueShape.read(template), tuple(dict.fromkeys(build.unverified))
+                )
+        raise AssertionError("a build of depth zero has no size limit")
+
+
+def unverified_places(shapes: Mapping[ValueIdentity, LiveShape]) -> tuple[str, ...]:
+    """Each place that a shape of *shapes* does not hold, as
+    ``<module>:<name> at <path>``."""
+    return tuple(
+        f"{identity.label} at {path}"
+        for identity in sorted(shapes)
+        for path in shapes[identity].unverified
+    )
 
 
 def _variants(node: object) -> list[Any]:

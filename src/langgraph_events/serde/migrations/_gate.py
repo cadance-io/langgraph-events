@@ -29,6 +29,7 @@ from langgraph_events.serde.migrations._revive import (
     value_revival_failure,
     value_shape_failure,
 )
+from langgraph_events.serde.migrations._value_shapes import unverified_places
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -555,7 +556,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         held=tuple(
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
-        unverified=code.serde.unverified_value_places(),
+        unverified=unverified_places(code.value_shapes()),
     )
 
 
@@ -708,7 +709,7 @@ def _value_findings(
             continue
         failure = value_revival_failure(code.serde, live)
         if failure is None and shapes is not None:
-            failure = value_shape_failure(code.serde, identity, live, shapes)
+            failure = value_shape_failure(code, identity, live, shapes)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
     return findings
