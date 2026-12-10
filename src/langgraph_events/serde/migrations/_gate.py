@@ -687,6 +687,8 @@ def update_baseline(
     unrecorded = committed.value_fields_unrecorded
     if unrecorded is not None and not no_value_change:
         raise ValueFieldsUnrecordedError(unrecorded.version)
+    if no_value_change:
+        _refuse_value_migrations(committed, code)
     updated = committed.updated(code, _read_previous(previous))
     changes = committed.changes_to(updated)
     path = target.baseline
@@ -695,6 +697,28 @@ def update_baseline(
     layout_only = not changes and path.exists()
     path.write_text(updated.text)
     return (_LAYOUT_CHANGE,) if layout_only else changes
+
+
+def _refuse_value_migrations(committed: Baseline, code: Snapshot) -> None:
+    """Raise ``ValueError`` when the code holds a value transform or a value
+    move that *committed* does not record. Such a migration proves that the
+    code changes a value, so ``no_value_change`` would state a false fact."""
+    recorded = committed.recorded_keys
+    known = frozenset() if isinstance(recorded, MigrationsUnrecorded) else recorded
+    values = code.serde.client_tables.value_transform_table
+    added = sorted(
+        key.label
+        for key in code.migrations.keys - known
+        if key.kind == "move"
+        or (key.kind == "transform" and (key.module, key.qualname) in values)
+    )
+    if added:
+        raise ValueError(
+            f"--no-value-change states that the code changes no value, but the "
+            f"update adds the value migrations {', '.join(added)}. Update the "
+            f"baseline with --no-value-change on the commit before the value "
+            f"change, then update it again with no flag on this commit."
+        )
 
 
 def hold_migration(

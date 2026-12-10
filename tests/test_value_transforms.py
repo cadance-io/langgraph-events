@@ -1640,6 +1640,21 @@ def describe_the_gate_on_value_fields():
                 assert raised.value.version == 5
                 assert json.loads(path.read_text())["version"] == 5
 
+        def when_the_update_adds_a_value_migration():
+            def it_refuses_the_flag(tmp_path: Path):
+                path = tmp_path / "b.json"
+                raw = {"events": [], "migrations": [], "values": []}
+                path.write_text(json.dumps({"version": 5, **raw}))
+                target = MigrationTarget(graph=_graph, baseline=path)
+
+                with pytest.raises(ValueError, match="--no-value-change") as raised:
+                    update_baseline(target, no_value_change=True)
+
+                assert f"transform {_HERE}:Change via {_HERE}:legacy_place" in str(
+                    raised.value
+                )
+                assert json.loads(path.read_text())["version"] == 5
+
     def when_the_baseline_is_an_older_version():
         @pytest.mark.parametrize(
             ("version", "raw"),
@@ -1662,7 +1677,11 @@ def describe_the_gate_on_value_fields():
             assert "the commit before the value change" in str(raised.value)
             assert json.loads(path.read_text())["version"] == version
 
-            target = MigrationTarget(graph=_graph, baseline=path)
+            def plain(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                saver.serde = NamespaceAwareSerde(events=[Holds])
+                return EventGraph([_on_holds], checkpointer=saver)
+
+            target = MigrationTarget(graph=plain, baseline=path)
             update_baseline(target, no_value_change=True)
 
             assert json.loads(path.read_text())["version"] == 6
