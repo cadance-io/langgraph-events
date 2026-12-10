@@ -799,17 +799,18 @@ def describe_refused_value_transforms():
             ):
                 NamespaceAwareSerde(values=[Leaves])
 
-    def when_a_dump_holds_a_named_tuple_with_a_transform():
-        def it_names_the_list_of_its_items(temp_module: types.ModuleType):
-            class Bare(pydantic.BaseModel):
-                pair: Pair
+    def when_a_dump_holds_a_named_tuple():
+        def with_a_transform():
+            def it_names_the_list_of_its_items(temp_module: types.ModuleType):
+                class Bare(pydantic.BaseModel):
+                    pair: Pair
 
-            _bind(temp_module, Bare)
+                _bind(temp_module, Bare)
 
-            with pytest.raises(
-                ValueError, match=r"holds Pair as a list of its items.*_fields"
-            ):
-                NamespaceAwareSerde(values=[Bare])
+                with pytest.raises(
+                    ValueError, match=r"holds Pair as a list of its items.*_fields"
+                ):
+                    NamespaceAwareSerde(values=[Bare])
 
     def when_a_framework_named_tuple_has_a_transform():
         def it_names_the_named_tuple_and_values(temp_module: types.ModuleType):
@@ -1095,16 +1096,17 @@ def describe_the_gate_on_value_fields():
                 "app:target --no-value-change"
             )
 
-        def it_refuses_an_update_without_the_flag(tmp_path: Path):
-            path = tmp_path / "b.json"
-            raw = {"events": [], "migrations": [], "values": []}
-            path.write_text(json.dumps({"version": 5, **raw}))
+        def without_the_flag():
+            def it_refuses_an_update(tmp_path: Path):
+                path = tmp_path / "b.json"
+                raw = {"events": [], "migrations": [], "values": []}
+                path.write_text(json.dumps({"version": 5, **raw}))
 
-            with pytest.raises(ValueFieldsUnrecordedError) as raised:
-                update_baseline(MigrationTarget(graph=_graph, baseline=path))
+                with pytest.raises(ValueFieldsUnrecordedError) as raised:
+                    update_baseline(MigrationTarget(graph=_graph, baseline=path))
 
-            assert raised.value.version == 5
-            assert json.loads(path.read_text())["version"] == 5
+                assert raised.value.version == 5
+                assert json.loads(path.read_text())["version"] == 5
 
     def when_a_shape_is_not_an_object():
         def it_refuses_the_file(tmp_path: Path):
