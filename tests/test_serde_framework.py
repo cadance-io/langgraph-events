@@ -20,6 +20,7 @@ from langgraph_events import (
     Cancelled,
     DomainEvent,
     Event,
+    Halted,
     HandlerAbandonedOnDeadline,
     HandlerAbandonedOnSignal,
     HandlerRaised,
@@ -353,6 +354,23 @@ def describe_framework_migrations():
                 assert _scan_identities(written[1]) == [
                     ("langgraph_events._event", "Halted")
                 ]
+
+        def when_the_record_holds_more_than_three_items():
+            def it_revives_through_langgraph(client_serde):
+                def stored(*tail: object) -> tuple[str, bytes]:
+                    record = ("langgraph_events._event", "Halted", {}, *tail)
+                    return "msgpack", ormsgpack.packb(
+                        ormsgpack.Ext(2, ormsgpack.packb(record))
+                    )
+
+                with client_serde.record_reads() as three:
+                    client_serde.loads_typed(stored())
+                with client_serde.record_reads() as four:
+                    revived = client_serde.loads_typed(stored("extra"))
+
+                assert [read.touched for read in three] == [True]
+                assert type(revived) is Halted
+                assert [read.touched for read in four] == [False]
 
         def when_its_class_is_not_an_event():
             def it_revives_through_langgraph(client_serde):

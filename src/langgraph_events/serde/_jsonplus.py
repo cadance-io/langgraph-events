@@ -78,6 +78,7 @@ from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
     FieldsNotStoredError,
+    StoredValue,
     ValueRead,
     ValueReader,
     ValueScope,
@@ -619,17 +620,25 @@ def _make_ext_hook(
     return _ext_hook
 
 
+def _constructor_identity(data: bytes) -> tuple[str, str] | None:
+    """The ``(module, name)`` of *data*, a LangGraph constructor record that
+    holds exactly ``(module, name, kwargs)``, or ``None`` for another
+    record."""
+    stored = StoredValue.parse(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        ormsgpack.unpackb(
+            data, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+        ),
+    )
+    return None if stored is None or stored.tail else stored.identity
+
+
 def _legacy_contributions(data: bytes) -> bool:
     """*data*, a LangGraph constructor record, holds a ``FoldReducer`` write
     that 0.51.0 or older stored."""
-    record = ormsgpack.unpackb(
-        data, ext_hook=lambda _code, _payload: None, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    return (
-        isinstance(record, list)
-        and len(record) == 3
-        and record[0] == _Contributions.__module__
-        and record[1] == _Contributions.__qualname__
+    return _constructor_identity(data) == (
+        _Contributions.__module__,
+        _Contributions.__qualname__,
     )
 
 
@@ -643,14 +652,10 @@ def _library_event_record(
     other record, a client class or an lge value that is not an event,
     stays with LangGraph's own reader.
     """
-    record = ormsgpack.unpackb(
-        data, ext_hook=lambda _code, _payload: None, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    if not (isinstance(record, list) and len(record) == 3):
+    identity = _constructor_identity(data)
+    if identity is None:
         return False
-    module, name = record[0], record[1]
-    if not (isinstance(module, str) and isinstance(name, str)):
-        return False
+    module, name = identity
     if not Identity(module, name).owned_by_library:
         return False
     if (module, name) in tables.rename_table:
