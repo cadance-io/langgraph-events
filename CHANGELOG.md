@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The value shape of a pydantic model now holds the fields of each class at a field whose annotation is a subscripted generic alias, such as `list[Answer[Said, Done]]` for `type Answer[S, D] = ...`. The shape binds each type parameter of the alias to its argument. Before, `check` printed the place as `not verified`, and the gate did not see a changed field of a class that the alias holds.
 - A rewrite stores an event again when a transform changed the type of a value, for example `1` to `True`, as for a value class. Before, an event transform that only retyped a field left the stored bytes, so the transform had to stay in the code.
+- A class with a transform inside a pydantic root model gets its own refusal: `a class with a transform cannot sit inside a pydantic root model`. Before, the message asked to decorate the root model, which a second refusal then refused.
+- `@transform_fields` on a `NamedTuple` of a standard-library or framework module gets a refusal that names the `NamedTuple` and `values=`. Before, the message said that the class was a `TypedDict`.
+- The refusal for a `NamedTuple` with a transform inside a pydantic dump says that the dump holds it as a list of its items. Before, it said a plain dict.
+- A stored record of a value class with a transform that holds no dict of fields fails the read with `the stored record holds a list, not a dict of fields`. Before, the read skipped the transform with no error, and LangGraph returned `None`.
 - The `rewrite` output says `last plan: 1 thread, ...`. Before, it said `last plan: plan: 1 thread, ...`. `RewriteReport.summary` holds the counts.
 - `abandon()` on a thread whose history names an identity that does not revive also asks to fix the transform or the split that raised, and gives the error. Before, it asked only for a tombstone.
 - `check` prints each `not verified` place once. Before, it printed a place once for each option of a union that holds it.

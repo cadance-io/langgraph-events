@@ -77,6 +77,7 @@ _UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
+    FieldsNotStoredError,
     ValueRead,
     ValueReader,
     ValueScope,
@@ -458,9 +459,14 @@ def _make_ext_hook(
                 )
                 unresolved.append(placeholder)
                 return placeholder
+            remedy = (
+                ""
+                if isinstance(exc, FieldsNotStoredError)
+                else f" {_value_transform_remedy(exc)}"
+            )
             errors.append(
                 f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
-                f"{exc}. {_value_transform_remedy(exc)}"
+                f"{exc}.{remedy}"
             )
             raise
 

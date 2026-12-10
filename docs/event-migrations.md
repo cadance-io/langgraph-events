@@ -595,7 +595,7 @@ def legacy_cart(fields: dict[str, Any]) -> dict[str, Any]:
 
 A model that holds itself, for example a tree node with `children: list[Node]`, is its own record. Its transform must call itself on each child.
 
-`NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add.
+`NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add. A dump holds a `NamedTuple` as a list of its items, not as a dict. Build its fields with `dict(zip(Pair._fields, items))` before you call its transform.
 
 The `revive` rule of `check` proves that the transform of the record handles each place. Serde construction only proves that the record has a transform.
 
@@ -610,6 +610,8 @@ The `revive` rule of `check` proves that the transform of the record handles eac
 | `@transform_fields` on an enum | LangGraph stores a member by its value, with no field names |
 | `@transform_fields` on a pydantic root model | LangGraph stores its root value, with no field names. Put the transform on the class that holds it |
 | `@transform_fields` on a `TypedDict` | LangGraph stores a `TypedDict` as a plain dict with no class name. Put the transform on the class that holds it |
+| `@transform_fields` on a `NamedTuple` of a module of the standard library or of a framework package | The serde does not read such a class by name. Pass it in `values=` |
+| A class with a transform inside a pydantic root model | A root model stores its root with no field names, so no transform can run there. Hold the class in a pydantic model or a dataclass |
 | A transform keyed on a class that is neither an event nor a value class stored by name | The transform would never run |
 | A transform keyed on the old identity of a [move](#moving-a-value-class) | A move relabels the old identity first, so key the transform on the live class |
 | `@backfill` or `@split_event`, or their operations, on a class that is not an event | They run on an event only. Use `@transform_fields` to add or reshape a field |
@@ -632,7 +634,7 @@ A stored `None` or a stored plain value at such a place does not fail the read. 
 
 ### Reaching the class
 
-The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
+The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class of a third-party package counts as your own class, because LangGraph stores it by name. So the baseline records its shape, and an upgrade of the package that changes a field gives `baseline-stale` and can fail the `revive` rule. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
 
 ```python
 from langgraph_events import EventGraph, EventTopology

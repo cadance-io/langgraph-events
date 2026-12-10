@@ -258,13 +258,7 @@ class ValueScope:
                 seen.add((inner, holder))
                 value = cast("type", inner)
                 if not stored_by_name and _TRANSFORM_ATTR in value.__dict__:
-                    raise ValueError(
-                        f"{where}: {value.__qualname__} has @transform_fields, "
-                        f"but LangGraph stores a TypedDict as a plain dict with "
-                        f"no class name, so no read can find it. Put the "
-                        f"transform on the dataclass, pydantic model or event "
-                        f"that holds it. {_RESHAPING_A_VALUE}"
-                    )
+                    _refuse_unread_transform(value, where)
                 _refuse_event_decorators(value, where)
                 is_enum = issubclass(value, enum.Enum)
                 # An enum in a model dump with no identity is not an error:
@@ -372,17 +366,34 @@ class ValueScope:
         transformed.update(c for c in self.dumped_in if _TRANSFORM_ATTR in c.__dict__)
         for value in sorted(transformed, key=lambda c: c.__qualname__):
             for record, path in self.dumped_in.get(value, ()):
+                if _is_root_model(record):
+                    raise ValueError(
+                        f"{record.__qualname__} holds {value.__qualname__}, a "
+                        f"class with a transform, but a class with a transform "
+                        f"cannot sit inside a pydantic root model. A root model "
+                        f"stores its root with no field names, so no transform "
+                        f"can run there. Hold the class in a pydantic model or "
+                        f"a dataclass instead. {_RESHAPING_A_VALUE}"
+                    )
                 if (record.__module__, record.__name__) in value_transforms:
                     continue
                 at = "".join(f"[{name!r}]" for name in path)
+                form = (
+                    f"fields{at}. The dump holds {value.__qualname__} as a list "
+                    f"of its items, so build its fields with dict(zip("
+                    f"{value.__qualname__}._fields, fields{at}))"
+                    if _is_named_tuple(value)
+                    else f"fields{at}, a plain dict, or on each dict of it for "
+                    f"a collection"
+                )
                 raise ValueError(
                     f"{record.__qualname__}.{path[0]} holds {value.__qualname__} "
                     f"in a pydantic dump, which stores it as plain data with "
                     f"no class name, so its transform cannot run there. "
                     f"Decorate {record.__qualname__} with @transform_fields, "
                     f"and in that transform call the transform of "
-                    f"{value.__qualname__} on fields{at}, a plain dict, or on "
-                    f"each dict of it for a collection. {_RESHAPING_A_VALUE}"
+                    f"{value.__qualname__} on {form}. "
+                    f"{_RESHAPING_A_VALUE}"
                 )
 
 
@@ -419,6 +430,25 @@ def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
             f"value, with no field names, so a transform cannot reshape it. "
             f"Put the transform on the class that holds it. {_RESHAPING_A_VALUE}"
         )
+
+
+def _refuse_unread_transform(value: type, where: str) -> None:
+    """Raise for ``@transform_fields`` on a ``TypedDict``, or on a
+    ``NamedTuple`` outside the client modules. The serde reads neither by
+    name."""
+    if typing.is_typeddict(value):
+        raise ValueError(
+            f"{where}: {value.__qualname__} has @transform_fields, but LangGraph "
+            f"stores a TypedDict as a plain dict with no class name, so no read "
+            f"can find it. Put the transform on the dataclass, pydantic model or "
+            f"event that holds it. {_RESHAPING_A_VALUE}"
+        )
+    raise ValueError(
+        f"{where}: {value.__qualname__} has @transform_fields, but it is a "
+        f"NamedTuple of the module {value.__module__}, outside the client "
+        f"modules, so the serde does not read it by name. Pass the class in "
+        f"values=. {_RESHAPING_A_VALUE}"
+    )
 
 
 def _refuse_event_decorators(value: type, where: str) -> None:
@@ -560,6 +590,24 @@ class StoredValue(NamedTuple):
 
     def renamed(self, identity: tuple[str, str]) -> StoredValue:
         return self._replace(module=identity[0], name=identity[1])
+
+
+class FieldsNotStoredError(TransformError):
+    """The stored record of a value class with a transform holds no dict of
+    fields, so the transform cannot run. LangGraph writes a dict for each
+    class that can have a transform, so another writer stored the record."""
+
+    def __init__(self, op: TransformFields, fields: object) -> None:
+        super().__init__(
+            op,
+            TypeError(
+                f"the stored record holds a {type(fields).__name__}, not a dict "
+                f"of fields, so the transform cannot run"
+            ),
+        )
+
+    def __str__(self) -> str:
+        return str(self.cause)
 
 
 class ValueRead(NamedTuple):
@@ -801,6 +849,7 @@ class ValueReader:
         Raises:
             TransformError: when the transform raises, returns a non-dict, or
                 returns a value that does not encode.
+            FieldsNotStoredError: when the record holds no dict of fields.
         """
         op = self.transforms.get(stored.identity)
         if op is None:
@@ -810,7 +859,7 @@ class ValueReader:
             before, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
         )
         if not isinstance(fields, dict):
-            return stored, None
+            raise FieldsNotStoredError(op, fields)
         result = _transform_kwargs(op, fields)
         try:
             after = ormsgpack.packb(result, default=_msgpack_default, option=_option)

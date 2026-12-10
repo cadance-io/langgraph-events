@@ -555,6 +555,16 @@ def describe_a_read_that_fails():
             assert [t.status for t in report.threads] == ["refused"]
             assert "history names Plain" in report.threads[0].reason
 
+    def when_the_record_holds_no_dict_of_fields():
+        def it_names_the_value_and_the_stored_form():
+            data = _event("Asked", tally=_ext(2, "Tally", [3]))  # type: ignore[arg-type]
+
+            with pytest.raises(
+                ValueError,
+                match=f"{_HERE}:Tally: the stored record holds a list, not a dict",
+            ):
+                _serde().loads_typed(data)
+
     def when_another_dataclass_holds_the_value():
         def it_raises(temp_module: types.ModuleType):
             @dataclass
@@ -775,6 +785,66 @@ def describe_refused_value_transforms():
                 ValueError, match=r"Decorate \S*Top with.*fields\['branch'\]\['leaf'\]"
             ):
                 NamespaceAwareSerde(values=[Top])
+
+    def when_a_root_model_holds_it():
+        def it_names_the_root_model(temp_module: types.ModuleType):
+            class Leaves(pydantic.RootModel[list[Leaf]]):
+                pass
+
+            _bind(temp_module, Leaves)
+
+            with pytest.raises(
+                ValueError,
+                match=r"Leaves holds Leaf.*cannot sit inside a pydantic root model",
+            ):
+                NamespaceAwareSerde(values=[Leaves])
+
+    def when_a_dump_holds_a_named_tuple_with_a_transform():
+        def it_names_the_list_of_its_items(temp_module: types.ModuleType):
+            class Bare(pydantic.BaseModel):
+                pair: Pair
+
+            _bind(temp_module, Bare)
+
+            with pytest.raises(
+                ValueError, match=r"holds Pair as a list of its items.*_fields"
+            ):
+                NamespaceAwareSerde(values=[Bare])
+
+    def when_a_framework_named_tuple_has_a_transform():
+        def it_names_the_named_tuple_and_values(temp_module: types.ModuleType):
+            @transform_fields(legacy_total)
+            class Span(NamedTuple):
+                total: int
+
+            Span.__module__ = "json.spans"
+
+            @dataclass
+            class Holder:
+                span: Span
+
+            _bind(temp_module, Holder)
+
+            with pytest.raises(
+                ValueError, match=r"Span has @transform_fields.*NamedTuple.*values="
+            ):
+                NamespaceAwareSerde(values=[Holder])
+
+    def when_the_serde_has_two_refusals():
+        def it_raises_the_refusal_of_the_migration_table_first(
+            temp_module: types.ModuleType,
+        ):
+            @transform_fields(legacy_total)
+            class Tone(enum.Enum):
+                LOW = 1
+
+            _bind(temp_module, Tone)
+            stranger = Migration.transform_fields(
+                target=Stranger, transform=legacy_total
+            )
+
+            with pytest.raises(ValueError, match="neither an event nor a value"):
+                NamespaceAwareSerde([stranger], values=[Tone])
 
     def when_two_models_hold_each_other():
         def it_refuses_the_serde(temp_module: types.ModuleType):
