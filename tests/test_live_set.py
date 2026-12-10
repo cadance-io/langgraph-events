@@ -329,7 +329,8 @@ def describe_rewrite_live_set():
 
             assert isinstance(outcome, LiveSetOutcome)
             assert log.getvalue() == (
-                "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
+                "pass 1 (skips 1 refused thread): applied: 1 thread, 1 rewrite, "
+                "0 unchanged, 0 refused\n"
             )
             assert [t.status for t in outcome.final.threads] == [
                 "unchanged",

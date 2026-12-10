@@ -302,7 +302,10 @@ def rewrite_live_set(
         while apply and _to_rewrite(final) and len(reports) < passes:
             report = rewrite_store(thread_ids=_to_rewrite(final))
             reports.append(report)
-            out.write(f"pass {len(reports)}: {report}\n")
+            skipped = len(final.refused)
+            noun = "thread" if skipped == 1 else "threads"
+            skips = f" (skips {skipped} refused {noun})" if skipped else ""
+            out.write(f"pass {len(reports)}{skips}: {report}\n")
             final = plan()
     return LiveSetOutcome(tuple(reports), final, accept_raw_revive)
 

@@ -36,6 +36,8 @@ Each row is one breaking change.
 
 ### Fixed
 
+- `baseline update` prints one line for a changed live shape of a value class: `~ value <class> live <old shape> -> <new shape>`. Before, it also printed `+ value <class> shape <new shape>`, which reads as a new class.
+- A `rewrite --apply` pass line names the refused threads that the pass skips, for example `pass 1 (skips 2 refused threads): ...`. Before, the line said `0 refused` while threads stayed refused.
 - A `rewrite` plan of a value that revives raw prints no `PydanticSerializationUnexpectedValue` warning. Before, the plan compared or wrote the raw value, and pydantic printed its stored data in the warning.
 - A read error of the live shape that holds `None` says that the live shape has no typed sample at a place. Before, the hint said `For a shape that an earlier release stored`.
 - An `unrevivable-value` finding for a pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, says `<class> has a validator or an alias that can convert these fields. The gate cannot run a validator.` It asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data. The field names still decide, as for each other class. Before, the finding said that pydantic ignores an unknown field.

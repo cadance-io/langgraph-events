@@ -435,12 +435,15 @@ class Baseline:
                 for identity in sorted(mine_values.keys() & their_values.keys())
                 if mine_values[identity] != their_values[identity]
             )
+            new_live = set(their_values.items()) - set(mine_values.items())
+        else:
+            new_live = set()
         for handler in sorted(self.handlers - other.handlers):
             lines.append(f"- handler {handler}")
         for handler in sorted(other.handlers - self.handlers):
             lines.append(f"+ handler {handler}")
         lines.extend(self._migration_changes(other))
-        lines.extend(self._value_changes(other))
+        lines.extend(self._value_changes(other, new_live))
         return tuple(lines)
 
     def _migration_changes(self, other: Baseline) -> list[str]:
@@ -462,9 +465,12 @@ class Baseline:
             )
         return lines
 
-    def _value_changes(self, other: Baseline) -> list[str]:
+    def _value_changes(
+        self, other: Baseline, new_live: set[tuple[ValueIdentity, ValueShape]]
+    ) -> list[str]:
         """One line per value identity that only one baseline records, and
-        per recorded shape that differs."""
+        per recorded shape that differs. A shape in *new_live* has its own
+        ``~ value ... live`` line already."""
         if not isinstance(other.values, Mapping):
             return []
         mine, theirs = self.value_history, other.value_history
@@ -482,6 +488,7 @@ class Baseline:
             lines.extend(
                 f"+ value {identity.label} shape {s.text}"
                 for s in sorted(after - before)
+                if (identity, s) not in new_live
             )
         return lines
 
