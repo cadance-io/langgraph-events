@@ -223,11 +223,23 @@ def _payload_failure(
     problems = ". ".join(shape_problems(live, fields))
     if not problems:
         return None
+    if is_pydantic_model(live):
+        effect = (
+            "Pydantic ignores an unknown field by default, and LangGraph builds "
+            "a model that its class refuses with no validation."
+        )
+    else:
+        effect = (
+            f"LangGraph cannot build {live.__qualname__} from these fields. It "
+            f"logs 'Could not reconstruct {live.__module__}.{live.__name__} from "
+            f"checkpoint' and returns the stored fields, or an older "
+            f"langgraph-checkpoint returns None."
+        )
     return problems, (
-        f"After every migration, {label} does not fit: {problems}. LangGraph "
-        f"drops an unknown field with no error. Make the transform of "
-        f"{live.__qualname__} return the live fields at each place. See "
-        f"'Reshaping the fields of a value class' in docs/event-migrations.md."
+        f"After every migration, {label} does not fit: {problems}. {effect} "
+        f"Make the transform of {live.__qualname__} return the live fields at "
+        f"each place. See 'Reshaping the fields of a value class' in "
+        f"docs/event-migrations.md."
     )
 
 

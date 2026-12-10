@@ -1119,6 +1119,28 @@ def describe_the_gate_on_value_fields():
                 ]
                 assert [f.subject for f in findings] == [f"{temp_module.__name__}:Slip"]
                 assert "['count']" in findings[0].error
+                assert "LangGraph cannot build Slip from these fields" in (
+                    findings[0].error
+                )
+                assert "Could not reconstruct" in findings[0].error
+
+            def it_is_a_record_that_langgraph_does_not_build(
+                temp_module: types.ModuleType,
+            ):
+                @dataclass
+                class Slip:
+                    total: int
+
+                _bind(temp_module, Slip)
+                record = ormsgpack.packb(
+                    [temp_module.__name__, "Slip", {"count": 1, "total": 1}],
+                    option=_option,
+                )
+                data = ormsgpack.packb(ormsgpack.Ext(2, record), option=_option)
+
+                read = NamespaceAwareSerde(values=[Slip]).loads_typed(("msgpack", data))
+
+                assert not isinstance(read, Slip)
 
     def when_the_transform_covers_the_dropped_field():
         def it_passes(tmp_path: Path):
@@ -1564,6 +1586,7 @@ def describe_the_gate_on_a_pydantic_dump():
             assert "Inner at inner does not accept the stored fields ['total']" in (
                 _error(report)
             )
+            assert "Pydantic ignores an unknown field" in _error(report)
 
     def when_the_transform_of_the_record_misses_a_place():
         @pytest.mark.parametrize(

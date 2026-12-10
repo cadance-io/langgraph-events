@@ -91,6 +91,8 @@ The `revive` rule sends a `None` placeholder for every required field of the liv
 
 The `revive` rule builds each value class through LangGraph. So LangGraph logs `Deserializing unregistered type <module>.<Name>` once for each class that `allowed_msgpack_modules` does not name. This log is not a finding, and `check` does not fail for it. To allow the classes, see step 2 of [Moving a value class](event-migrations.md#moving-a-value-class). In the default mode, LangGraph still logs each class that a read builds.
 
+A recorded shape of a dataclass or a `NamedTuple` that does not fit its live class makes the constructor refuse the stored fields. A recent langgraph-checkpoint then logs `Could not reconstruct <module>.<Name> from checkpoint (TypeError); returning its serialized data instead.`, and returns the stored fields. An older one returns `None` with no log. The `revive` rule reports such a shape as `unrevivable-value`. The log tells you the class, and the finding tells you the fields.
+
 ### The release rule
 
 A read-time migration ships in release N and leaves the code in release N+1. The `release` rule needs the baseline of the previous release. The library does not run git. Give the file with `--previous`. If the store cannot be made clean in time, keep the migration one more release with `baseline hold`:
