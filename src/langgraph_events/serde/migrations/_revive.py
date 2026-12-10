@@ -30,12 +30,14 @@ from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import UNEXPECTED_KWARG_RE
-from langgraph_events.serde._values import (
+from langgraph_events.serde._stored import (
     StoredValue,
-    ValueRead,
     is_pydantic_model,
-    is_root_model,
     same_stored_value,
+)
+from langgraph_events.serde._values import (
+    ValueRead,
+    is_root_model,
 )
 from langgraph_events.serde.migrations._core import (
     ValueIdentity,

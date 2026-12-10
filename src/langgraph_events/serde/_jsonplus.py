@@ -76,14 +76,13 @@ UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
+from langgraph_events.serde._stored import StoredValue, same_stored_value  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
     FieldsNotStoredError,
-    StoredValue,
     ValueRead,
     ValueReader,
     ValueReadError,
     ValueScope,
-    same_stored_value,
 )
 from langgraph_events.serde.migrations._core import (  # noqa: E402
     PROGRAM,

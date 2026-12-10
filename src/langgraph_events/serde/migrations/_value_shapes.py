@@ -20,10 +20,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
+from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import (
     StoredFields,
     annotation_types,
-    is_pydantic_model,
     is_root_model,
     is_value_class,
     value_field_hints,
