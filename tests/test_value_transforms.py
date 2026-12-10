@@ -811,6 +811,19 @@ class _RefusesEveryRead(pydantic.BaseModel):
         raise TypeError(amount)
 
 
+class _RefusesACall(type(pydantic.BaseModel)):  # type: ignore[misc]
+    def __call__(cls, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(kwargs)
+
+
+class _RefusesInACall(pydantic.BaseModel, metaclass=_RefusesACall):
+    """A call of the class refuses, and ``model_validate`` does not call
+    it. So LangGraph builds it with ``model_construct`` only when its reader
+    calls the class, not ``model_validate``."""
+
+    amount: int
+
+
 class _Formatted(pydantic.BaseModel):
     amount: int
 
@@ -866,6 +879,10 @@ def describe_a_plan_of_a_pydantic_value():
             [
                 (_StrictTuple(t=(1, 2)), "t: tuple_type"),
                 (_Formatted(amount=1000), "amount: int_parsing"),
+                (
+                    _RefusesInACall.model_validate({"amount": 1}),
+                    "the constructor raised RuntimeError",
+                ),
             ],
             ids=type,
         )
