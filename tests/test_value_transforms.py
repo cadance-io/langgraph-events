@@ -1822,7 +1822,7 @@ def describe_the_gate_on_value_fields():
             report = check(target)
 
             findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
-            assert "the current release writes raised" in findings[0].error
+            assert findings[0].error.startswith('The read of a stored value {"total": ')
 
     def when_the_transform_raises_on_a_none_of_an_earlier_shape():
         def it_asks_to_accept_none(tmp_path: Path, temp_module: types.ModuleType):

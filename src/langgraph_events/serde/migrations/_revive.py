@@ -172,13 +172,10 @@ def value_shape_verdict(
     """
     if issubclass(live, enum.Enum) or is_root_model(live):
         return None
-    current = code.live_shape(live).shape
     found: dict[str, str] = {}
     for shape in sorted(shapes):
         for payload in shape.payloads():
-            failure = _payload_failure(
-                code, identity, live, payload, of_live=shape == current
-            )
+            failure = _payload_failure(code, identity, live, payload)
             if failure is not None:
                 found.setdefault(*failure)
     return "\n".join(found.values()) or None
@@ -189,17 +186,11 @@ def _payload_failure(
     identity: ValueIdentity,
     live: type,
     payload: Any,  # noqa: ANN401 - any stored fields
-    *,
-    of_live: bool,
 ) -> tuple[str, str] | None:
     """Why the read of one stored *payload* of *identity* fails, as a key
     that is the same for the same cause, and the message. ``None`` when
-    the read passes. *of_live* says that *payload* is of the live shape."""
-    label = (
-        "a value that the current release writes"
-        if of_live
-        else f"a stored value {json.dumps(payload, sort_keys=True)}"
-    )
+    the read passes."""
+    label = f"a stored value {json.dumps(payload, sort_keys=True)}"
     serde = code.serde
     own = ValueIdentity(live.__module__, live.__name__)
     try:
