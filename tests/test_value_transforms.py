@@ -672,6 +672,13 @@ def describe_a_read_that_fails():
             ) in str(raised.value)
             assert "TransformFields raised" not in str(raised.value)
 
+        def when_the_record_is_a_pydantic_dump():
+            def it_raises_and_returns_no_list():
+                data = _event("Asked", request=_ext(5, "Request", [3]))  # type: ignore[arg-type]
+
+                with pytest.raises(ValueError, match="holds a list, not a dict"):
+                    _serde().loads_typed(data)
+
         def when_a_dataclass_holds_the_record():
             def it_names_the_value_and_the_stored_form(temp_module: types.ModuleType):
                 @dataclass
