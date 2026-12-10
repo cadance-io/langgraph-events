@@ -98,6 +98,15 @@ Before a release, each PR in `[Unreleased]` must have two reviews. Fix each find
 
 Do not run the release script before both reviews are done.
 
+A fix round must not grow the release scope:
+
+- Fix each correctness finding. A name, a type or a message that claims more than the code does
+  is a correctness finding.
+- Put each other finding in the PR description, DX polish included. Do not start a fix round for it.
+- When a finding asks for a new feature, put that feature in a new PR.
+- After a fix round, the next review checks only the diff of that round. A correctness bug counts
+  anywhere.
+
 Run `uv run scripts/release.py {major|minor|patch|X.Y.Z}`. Add `--dry-run` to preview.
 
 WARNING: Do not hand-edit a version string. The script owns every one of them.
