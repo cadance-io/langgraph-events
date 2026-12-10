@@ -87,18 +87,18 @@ from langgraph_events.serde._values import (  # noqa: E402
 from langgraph_events.serde.migrations._core import (  # noqa: E402
     PROGRAM,
     TARGET_PLACEHOLDER,
+    CallableError,
     MigrationSet,
     SplitEvent,
     TransformError,
     TransformFields,
     ValueIdentity,
-    _callable_id,
-    _CallableError,
-    _collect_decorated_migrations,
-    _flatten_and_validate,
-    _init_fields,
-    _unreached_decorated_classes,
+    callable_id,
+    collect_decorated_migrations,
+    flatten_and_validate,
+    init_fields,
     resolve_identity,
+    unreached_decorated_classes,
 )
 from langgraph_events.serde.migrations._value_shapes import (  # noqa: E402
     LiveShape,
@@ -216,11 +216,11 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
     **be** the tombstone: redecorating it with the decorator it already
     carries fixes nothing.
     """
-    op = exc.op if isinstance(exc, _CallableError) else None
+    op = exc.op if isinstance(exc, CallableError) else None
     if isinstance(op, SplitEvent):
         return (
             f"The migration split {op.module}:{op.qualname} via "
-            f"{_callable_id(op.select)} must accept a "
+            f"{callable_id(op.select)} must accept a "
             f"payload of every era. It must return None when the "
             f"discriminating value is absent or None, or a (target, kwargs) "
             f"tuple whose target is in targets=. See 'Splitting one stored "
@@ -229,7 +229,7 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
     if isinstance(op, TransformFields):
         return (
             f"The migration transform {op.module}:{op.qualname} via "
-            f"{_callable_id(op.transform)} must accept a "
+            f"{callable_id(op.transform)} must accept a "
             f"payload from every era and return a dict. Guard a key that can "
             f"be absent or None: kw.pop('x', None) and a None check. See "
             f"'Dropping, merging or retyping a field' in "
@@ -391,7 +391,7 @@ def _value_transform_remedy(exc: TransformError) -> str:
     """The second sentence of a failed value transform."""
     op = exc.op
     return (
-        f"The transform {op.module}:{op.qualname} via {_callable_id(op.transform)} "
+        f"The transform {op.module}:{op.qualname} via {callable_id(op.transform)} "
         f"must accept the fields of every era, including the fields that the "
         f"current release writes, and return a dict that LangGraph can encode. "
         f"Guard a key that can be absent or None. See 'Reshaping the fields of "
@@ -590,15 +590,15 @@ def _make_ext_hook(
                     )
                 )
             return instance
-        except (ImportError, AttributeError, TypeError, _CallableError) as exc:
+        except (ImportError, AttributeError, TypeError, CallableError) as exc:
             # ``TypeError`` is the field-shape mismatch: the identity
             # resolves, but the stored kwargs carry a key the live class
             # has dropped, or omit a field it has gained with no AddField.
-            # ``_CallableError`` wraps whatever a transform or a select
+            # ``CallableError`` wraps whatever a transform or a select
             # raised.
             failure = (
                 str(exc)
-                if isinstance(exc, _CallableError)
+                if isinstance(exc, CallableError)
                 else f"{type(exc).__name__}: {exc}"
             )
             if unresolved is not None:
@@ -722,14 +722,14 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # diagnostic, when a user-passed hand-authored entry conflicts,
         # names the user's migration as the second (more actionable than
         # naming the auto-collected one).
-        decorated, oldest_historic, scope = _collect_decorated_migrations(
+        decorated, oldest_historic, scope = collect_decorated_migrations(
             namespaces, events
         )
         # The legacy_write guards judge the client's tables only. lge's
         # framework migrations are never relabelled on write, so a framework
         # event is always written under its own live identity.
         value_scope = ValueScope.reach(scope.values(), channel_types, values)
-        client = _flatten_and_validate(
+        client = flatten_and_validate(
             (
                 *decorated,
                 *value_scope.decorated_moves(),
@@ -744,7 +744,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
             client.refuse_legacy_write()
         self.client_tables = client
         self.tables = client.with_framework(
-            _flatten_and_validate(FRAMEWORK_MIGRATIONS, scope)
+            flatten_and_validate(FRAMEWORK_MIGRATIONS, scope)
         )
         # The read path resolves through ``scope`` before it falls back to
         # importing — see ``resolve_identity``. ``_live_identities`` is its
@@ -762,7 +762,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         self._record_depth = 0
         self._reads: list[StoredRead] | None = None
         self._decoded: list[DecodedValue] | None = None
-        for cls in _unreached_decorated_classes(scope):
+        for cls in unreached_decorated_classes(scope):
             warn_user(
                 f"{cls.__qualname__} is decorated with @migrate_from, but "
                 f"this serde's namespaces=/events= never reaches it — its "
@@ -922,7 +922,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         those, and the constructor rebuilds an ``init=False`` field.
         """
         return {
-            Identity(*identity): _init_fields(cls)
+            Identity(*identity): init_fields(cls)
             for identity, cls in self.scope.items()
         }
 

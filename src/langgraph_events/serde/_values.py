@@ -31,19 +31,19 @@ from langgraph.checkpoint.serde.jsonplus import (
 from langgraph_events._event import Event, Namespace
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde.migrations._core import (
-    _BACKFILL_ATTR,
-    _RESHAPING_A_VALUE,
-    _SPLIT_ATTR,
-    _TRANSFORM_ATTR,
-    _VALUE_SOURCES_ATTR,
+    BACKFILL_ATTR,
+    RESHAPING_A_VALUE,
+    SPLIT_ATTR,
+    TRANSFORM_ATTR,
+    VALUE_SOURCES_ATTR,
     Migration,
     MoveValue,
     TransformError,
     TransformFields,
     ValueIdentity,
-    _transform_kwargs,
-    _unreached_decorated_classes,
     live_value_class,
+    transform_kwargs,
+    unreached_decorated_classes,
 )
 
 if TYPE_CHECKING:
@@ -257,7 +257,7 @@ class ValueScope:
                     continue
                 seen.add((inner, holder))
                 value = cast("type", inner)
-                if not stored_by_name and _TRANSFORM_ATTR in value.__dict__:
+                if not stored_by_name and TRANSFORM_ATTR in value.__dict__:
                     _refuse_unread_transform(value, where)
                 _refuse_event_decorators(value, where)
                 is_enum = issubclass(value, enum.Enum)
@@ -303,13 +303,13 @@ class ValueScope:
                     TransformFields(
                         identity.module,
                         identity.name,
-                        value.__dict__[_TRANSFORM_ATTR],
+                        value.__dict__[TRANSFORM_ATTR],
                     ),
                 ),
                 name=f"transform {identity.label}",
             )
             for identity, value in self.classes.items()
-            if _TRANSFORM_ATTR in value.__dict__
+            if TRANSFORM_ATTR in value.__dict__
         )
 
     def decorated_moves(self) -> tuple[Migration, ...]:
@@ -318,12 +318,12 @@ class ValueScope:
             Migration(
                 tuple(
                     MoveValue(module, name, value)
-                    for module, name in value.__dict__[_VALUE_SOURCES_ATTR]
+                    for module, name in value.__dict__[VALUE_SOURCES_ATTR]
                 ),
                 name=identity.label,
             )
             for identity, value in self.classes.items()
-            if _VALUE_SOURCES_ATTR in value.__dict__
+            if VALUE_SOURCES_ATTR in value.__dict__
         )
 
     def unreached_transforms(
@@ -337,14 +337,14 @@ class ValueScope:
             *self.classes,
             *(ValueIdentity(c.__module__, c.__name__) for c in self.dumped_in),
         }
-        return _unreached(_TRANSFORM_ATTR, known, modules)
+        return _unreached(TRANSFORM_ATTR, known, modules)
 
     def unreached_moves(self, modules: Collection[str]) -> tuple[ValueIdentity, ...]:
         """Each ``@migrate_value_from`` class in *modules* or in a module of
         this scope that the walk did not reach, so that its move does
         nothing. A class inside a dump does not count: a dump stores no
         name to move."""
-        return _unreached(_VALUE_SOURCES_ATTR, set(self.classes), modules)
+        return _unreached(VALUE_SOURCES_ATTR, set(self.classes), modules)
 
     def refuse_transforms(
         self, value_transforms: Mapping[tuple[str, str], TransformFields]
@@ -363,7 +363,7 @@ class ValueScope:
         """Raise when a pydantic dump holds a class with a transform, and the
         named record whose dump holds it has no transform of its own."""
         transformed = {self.classes[ValueIdentity(*key)] for key in value_transforms}
-        transformed.update(c for c in self.dumped_in if _TRANSFORM_ATTR in c.__dict__)
+        transformed.update(c for c in self.dumped_in if TRANSFORM_ATTR in c.__dict__)
         for value in sorted(transformed, key=lambda c: c.__qualname__):
             for record, path in self.dumped_in.get(value, ()):
                 if is_root_model(record):
@@ -373,7 +373,7 @@ class ValueScope:
                         f"cannot sit inside a pydantic root model. A root model "
                         f"stores its root with no field names, so no transform "
                         f"can run there. Hold the class in a pydantic model or "
-                        f"a dataclass instead. {_RESHAPING_A_VALUE}"
+                        f"a dataclass instead. {RESHAPING_A_VALUE}"
                     )
                 if (record.__module__, record.__name__) in value_transforms:
                     continue
@@ -393,7 +393,7 @@ class ValueScope:
                     f"Decorate {record.__qualname__} with @transform_fields, "
                     f"and in that transform call the transform of "
                     f"{value.__qualname__} on {form}. "
-                    f"{_RESHAPING_A_VALUE}"
+                    f"{RESHAPING_A_VALUE}"
                 )
 
 
@@ -405,7 +405,7 @@ def _unreached(
     return tuple(
         sorted(
             ValueIdentity(cls.__module__, cls.__name__)
-            for cls in _unreached_decorated_classes(
+            for cls in unreached_decorated_classes(
                 known, marker=marker, modules=modules
             )
             if not issubclass(cls, (Event, Namespace))
@@ -422,13 +422,13 @@ def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
         raise ValueError(
             f"{where} is an enum. LangGraph stores a member by its value, with "
             f"no field names, so a transform cannot reshape it. To replace a "
-            f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
+            f"member, move or tombstone the enum. {RESHAPING_A_VALUE}"
         )
     if is_root_model(value):
         raise ValueError(
             f"{where} is a pydantic root model. LangGraph stores its root "
             f"value, with no field names, so a transform cannot reshape it. "
-            f"Put the transform on the class that holds it. {_RESHAPING_A_VALUE}"
+            f"Put the transform on the class that holds it. {RESHAPING_A_VALUE}"
         )
 
 
@@ -441,26 +441,26 @@ def _refuse_unread_transform(value: type, where: str) -> None:
             f"{where}: {value.__qualname__} has @transform_fields, but LangGraph "
             f"stores a TypedDict as a plain dict with no class name, so no read "
             f"can find it. Put the transform on the dataclass, pydantic model or "
-            f"event that holds it. {_RESHAPING_A_VALUE}"
+            f"event that holds it. {RESHAPING_A_VALUE}"
         )
     raise ValueError(
         f"{where}: {value.__qualname__} has @transform_fields, but it is a "
         f"NamedTuple of the module {value.__module__}, outside the client "
         f"modules, so the serde does not read it by name. Pass the class in "
-        f"values=. {_RESHAPING_A_VALUE}"
+        f"values=. {RESHAPING_A_VALUE}"
     )
 
 
 def _refuse_event_decorators(value: type, where: str) -> None:
     """Raise when *value* has a decorator that only an event can use. The
     serde never collects it from a value class."""
-    for marker, name in ((_BACKFILL_ATTR, "backfill"), (_SPLIT_ATTR, "split_event")):
+    for marker, name in ((BACKFILL_ATTR, "backfill"), (SPLIT_ATTR, "split_event")):
         if marker in value.__dict__:
             raise ValueError(
                 f"{where}: {value.__qualname__} has @{name}, but it is a value "
                 f"class, not an event, so the decorator does nothing. Use "
                 f"@transform_fields to add or reshape its stored fields. "
-                f"{_RESHAPING_A_VALUE}"
+                f"{RESHAPING_A_VALUE}"
             )
 
 
@@ -860,7 +860,7 @@ class ValueReader:
         )
         if not isinstance(fields, dict):
             raise FieldsNotStoredError(op, fields)
-        result = _transform_kwargs(op, fields)
+        result = transform_kwargs(op, fields)
         try:
             after = ormsgpack.packb(result, default=_msgpack_default, option=_option)
         except (TypeError, ValueError) as error:

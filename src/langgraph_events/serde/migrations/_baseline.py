@@ -16,8 +16,8 @@ from langgraph_events.serde.migrations._core import (
     MigrationKey,
     MigrationSet,
     ValueIdentity,
-    _rename_sources,
     migration_fingerprint,
+    rename_sources,
 )
 from langgraph_events.serde.migrations._value_shapes import ValueShape
 
@@ -135,7 +135,7 @@ class CodeRecord:
         of a migration changed.
         """
         pruned = dict(history)
-        sources = _rename_sources(self.keys)
+        sources = rename_sources(self.keys)
         kept = {key.identity for key in current.keys if key.kind != "move"}
         for key in current.deleted_since(self.keys):
             if key.kind == "move" or key.identity in kept:

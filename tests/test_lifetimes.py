@@ -371,12 +371,12 @@ def describe_one_class_reached_twice():
 
     # namespaces= and events= can name the same class. Collecting it twice
     # would collect its @migrate_from twice, and a duplicated AddField is
-    # rejected by _flatten_and_validate as a double fill.
+    # rejected by flatten_and_validate as a double fill.
     def when_a_nested_event_is_also_passed_directly():
 
         def it_is_collected_once():
             # Collecting twice would declare the same fill twice, which
-            # _flatten_and_validate rejects as a duplicate AddField.
+            # flatten_and_validate rejects as a duplicate AddField.
             serde = NamespaceAwareSerde(
                 namespaces=[_Filled],
                 events=[_Filled.Do.Done],

@@ -12,9 +12,9 @@ from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events._rewrite import validate_drop
 from langgraph_events.serde.migrations._core import (
-    _declares_migration,
-    _init_fields,
-    _serde_event_classes,
+    declares_migration,
+    init_fields,
+    serde_event_classes,
 )
 from langgraph_events.serde.migrations._value_shapes import LiveShape
 
@@ -324,7 +324,7 @@ class Snapshot:
         fields = self.serde.live_fields()
         for cls in self._graph_classes():
             fields.setdefault(
-                Identity(cls.__module__, cls.__qualname__), _init_fields(cls)
+                Identity(cls.__module__, cls.__qualname__), init_fields(cls)
             )
         return fields
 
@@ -340,10 +340,10 @@ class Snapshot:
             sorted(
                 identity
                 for cls in self._graph_classes()
-                if _declares_migration(cls)
+                if declares_migration(cls)
                 and (identity := Identity(cls.__module__, cls.__qualname__)) not in read
             )
         )
 
     def _graph_classes(self) -> list[type]:
-        return _serde_event_classes(*self.store.topology._serde_scope())
+        return serde_event_classes(*self.store.topology._serde_scope())
