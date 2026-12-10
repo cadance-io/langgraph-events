@@ -192,6 +192,7 @@ class Asked(IntegrationEvent):
     tally: Tally | None = None
     pair: Pair | None = None
     plain: Plain | None = None
+    inner: Inner | None = None
 
 
 class Retold(IntegrationEvent):
@@ -493,6 +494,26 @@ def describe_the_rewrite():
 
             assert [t.status for t in report.threads] == ["refused"]
             assert "history names Plain" in report.threads[0].reason
+            assert "TransformFields raised KeyError: 'total'" in (
+                report.threads[0].reason
+            )
+
+    def when_a_value_does_not_fit_its_live_class():
+        def it_names_the_value(tmp_path: Path):
+            saver = MemorySaver()
+
+            class OldInner(pydantic.BaseModel):
+                total: int
+
+            OldInner.__module__, OldInner.__name__ = _HERE, "Inner"
+            event = Asked(inner=OldInner(total=1))  # type: ignore[arg-type]
+            _graph(saver).invoke(event, config=_cfg("t1"))
+            store = _target(saver, tmp_path).build(saver).store
+
+            report = store.plan_rewrite(thread_ids=["t1"])
+
+            assert report.threads[0].unfit_values == (f"{_HERE}:Inner",)
+            assert f"  t1: does not fit its live class: {_HERE}:Inner." in str(report)
 
 
 def describe_a_read_that_fails():

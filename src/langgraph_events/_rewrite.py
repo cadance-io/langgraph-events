@@ -57,8 +57,9 @@ class ThreadRewrite:
     order. ``dropped`` counts the stored events ``drop`` removed, per
     identity. ``reason`` says what to do when the status is
     ``"refused"``. ``lost_values`` names each value class that a
-    re-encode of its stored value removes. A thread that history refuses
-    is not judged, so its ``lost_values`` is empty.
+    re-encode of its stored value removes. ``unfit_values`` names each
+    pydantic value class whose stored fields its class refuses. A thread
+    that history refuses is not judged, so both are empty.
     """
 
     thread_id: str
@@ -67,6 +68,7 @@ class ThreadRewrite:
     dropped: dict[str, int] = field(default_factory=dict)
     reason: str = ""
     lost_values: tuple[str, ...] = ()
+    unfit_values: tuple[str, ...] = ()
 
     @property
     def dropped_label(self) -> str:
@@ -78,16 +80,38 @@ class ThreadRewrite:
         )
 
     @property
-    def lost_values_line(self) -> str | None:
-        """The report line of the lost values. A refused thread has none,
-        because its ``reason`` states the refusal."""
-        if self.status == "refused" or not self.lost_values:
-            return None
-        labels = ", ".join(self.lost_values)
-        return (
-            f"  {self.thread_id}: reads as raw data: {labels}. To remove it, "
-            f"follow 'Removing a damaged value on purpose'."
+    def migrated_label(self) -> str:
+        """``migrated`` as text, such as ``"m:Old to m:New"``, joined by
+        ``", "``. A pair with one identity, such as a value transform,
+        names it once."""
+        return ", ".join(
+            stored if stored == live else f"{stored} to {live}"
+            for stored, live in self.migrated
         )
+
+    @property
+    def value_lines(self) -> tuple[str, ...]:
+        """The report lines of the lost values and of the unfit values. A
+        refused thread has none, because its ``reason`` states the
+        refusal."""
+        if self.status == "refused":
+            return ()
+        lines: list[str] = []
+        if self.lost_values:
+            lines.append(
+                f"  {self.thread_id}: reads as raw data: "
+                f"{', '.join(self.lost_values)}. To remove it, follow 'Removing "
+                f"a damaged value on purpose'."
+            )
+        if self.unfit_values:
+            lines.append(
+                f"  {self.thread_id}: does not fit its live class: "
+                f"{', '.join(self.unfit_values)}. LangGraph builds it with no "
+                f"validation, so its fields hold raw data. Add or fix "
+                f"@transform_fields on the class, then rerun. See 'Reshaping the "
+                f"fields of a value class' in docs/event-migrations.md."
+            )
+        return tuple(lines)
 
 
 @dataclass(frozen=True)
@@ -108,17 +132,22 @@ class RewriteReport:
         """Every thread the walk refused, with its reason."""
         return tuple(t for t in self.threads if t.status == "refused")
 
-    def __str__(self) -> str:
+    @property
+    def summary(self) -> str:
+        """The count of threads, then the count of each status."""
         counts = {"rewrite": 0, "unchanged": 0, "refused": 0}
         for thread in self.threads:
             counts[thread.status] += 1
-        mode = "applied" if self.applied else "plan"
         total = len(self.threads)
         noun = "thread" if total == 1 else "threads"
-        lines = [
-            f"{mode}: {total} {noun}, {counts['rewrite']} rewrite, "
+        return (
+            f"{total} {noun}, {counts['rewrite']} rewrite, "
             f"{counts['unchanged']} unchanged, {counts['refused']} refused"
-        ]
+        )
+
+    def __str__(self) -> str:
+        mode = "applied" if self.applied else "plan"
+        lines = [f"{mode}: {self.summary}"]
         verb = "dropped" if self.applied else "drops"
         lines.extend(
             f"  {t.thread_id}: {verb} {t.dropped_label}"
@@ -126,7 +155,7 @@ class RewriteReport:
             if t.status == "rewrite" and t.dropped
         )
         lines.extend(f"  {t.thread_id}: refused, {t.reason}" for t in self.refused)
-        lines.extend(line for t in self.threads if (line := t.lost_values_line))
+        lines.extend(line for t in self.threads for line in t.value_lines)
         return "\n".join(lines)
 
 
@@ -184,23 +213,29 @@ def _migrated_pairs(reads: Sequence[StoredRead]) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _lost_names(
+def _damaged_names(
     records: Sequence[StoredRead], drop_identities: set[tuple[str, str]]
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Each class name that a write removes from *records*, before any
-    migration. A record inside an event of ``drop`` does not count."""
+    migration, and each pydantic class whose stored fields its class
+    refuses. A record inside an event of ``drop`` does not count."""
     from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
 
     lost: list[tuple[str, str]] = []
+    unfit: list[tuple[str, str]] = []
     skip = 0
     for read in reversed(records):
         if skip:
             skip -= 1
         elif isinstance(read, ValueRead):
             lost.extend(read.lost)
+            unfit.extend([read.resolved] if read.unfit else [])
         elif read.resolved in drop_identities:
             skip = read.nested
-    return tuple(dict.fromkeys(Identity(*i).label for i in lost))
+    return (
+        tuple(dict.fromkeys(Identity(*i).label for i in lost)),
+        tuple(dict.fromkeys(Identity(*i).label for i in reversed(unfit))),
+    )
 
 
 def _records_of(
@@ -237,7 +272,7 @@ def _written_loss(
             if isinstance(value, (str, int, float, type(None))):
                 continue
             return f"get_tuple() returned {place} as a copy, so no check can run"
-        labels = _lost_names(records, drop_identities)
+        labels, _unfit = _damaged_names(records, drop_identities)
         if labels:
             return (
                 f"{', '.join(labels)} in {place} reads back as raw data, so the "
@@ -324,21 +359,29 @@ def plan_thread(
     reads = [record for _value, records in decoded for record in records]
     pairs = _migrated_pairs(reads)
     lost_values: tuple[str, ...] = ()
+    unfit_values: tuple[str, ...] = ()
     values: dict[str, Any] = tup.checkpoint["channel_values"]
     dropped = _count_drops(values, drop)
     drop_identities = {(cls.__module__, cls.__qualname__) for cls in drop}
     present = any(read.resolved in drop_identities for read in reads)
 
     def refused(reason: str) -> ThreadRewrite:
-        return ThreadRewrite(thread_id, "refused", pairs, dropped, reason, lost_values)
+        return ThreadRewrite(
+            thread_id, "refused", pairs, dropped, reason, lost_values, unfit_values
+        )
 
     pending = list(tup.pending_writes or ())
     reason = _history_refusal(unresolved, values, pending)
     if reason is not None:
         return refused(reason)
-    lost_values = _lost_names(reads, drop_identities)
+    lost_values, unfit_values = _damaged_names(reads, drop_identities)
     if not pairs and not dropped and not present:
-        return ThreadRewrite(thread_id, "unchanged", lost_values=lost_values)
+        return ThreadRewrite(
+            thread_id,
+            "unchanged",
+            lost_values=lost_values,
+            unfit_values=unfit_values,
+        )
 
     reason = _pending_refusal(pending, values, drop, decoded)
     if reason is not None:
@@ -374,7 +417,14 @@ def plan_thread(
     if reason is not None:
         return refused(reason)
     return RewritePlan(
-        ThreadRewrite(thread_id, "rewrite", pairs, dropped, lost_values=lost_values),
+        ThreadRewrite(
+            thread_id,
+            "rewrite",
+            pairs,
+            dropped,
+            lost_values=lost_values,
+            unfit_values=unfit_values,
+        ),
         checkpoint=checkpoint,
         new_versions=new_versions,
         interrupt_writes=interrupt_writes,
@@ -389,12 +439,17 @@ def _history_refusal(
     """Why the stored history stops this rewrite, or ``None``. A resume
     appends a completed write to ``events`` or ``_pending`` to the log, so
     that write counts as history."""
+    from langgraph_events.serde._jsonplus import (  # noqa: PLC0415
+        UnrevivedIdentity,
+    )
+
     if unresolved:
         names = ", ".join(dict.fromkeys(u.qualname for u in unresolved))
         return (
-            f"history names {names}, which the serde cannot revive. Add a "
-            f"tombstone for a deleted class, or fix the transform or the split "
-            f"that raised for it"
+            f"history names {names}, which the serde cannot revive. The read "
+            f"raised: {UnrevivedIdentity.causes(unresolved)} Add a tombstone "
+            f"for a deleted class, or fix the transform or the split that "
+            f"raised for it"
         )
     return _entries_not_events(values) or _writes_not_events(pending)
 

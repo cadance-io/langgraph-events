@@ -129,16 +129,16 @@ class LiveSetOutcome:
         verdict is not accepted or the passes ran out. A refused
         checkpoint needs the action that its reason names first.
         """
-        head = str(self.final).splitlines()[0]
-        lost = {
-            t.thread_id: line
+        head = self.final.summary
+        damaged = {
+            (t.thread_id, i): line
             for report in (*self.passes, self.final)
             for t in report.threads
-            if (line := t.lost_values_line)
+            for i, line in enumerate(t.value_lines)
         }
         if self.clean:
             return "\n".join(
-                (f"lge rewrite: clean (last plan: {head})", *lost.values())
+                (f"lge rewrite: clean (last plan: {head})", *damaged.values())
             )
         accepted = self.accepted(accept)
         if accepted:
@@ -153,12 +153,17 @@ class LiveSetOutcome:
         for thread in self.final.threads:
             if thread.status == "rewrite":
                 refusal = pass_refusals.get(thread.thread_id)
+                migrates = (
+                    f", migrates {thread.migrated_label}" if thread.migrated else ""
+                )
                 drops = f", drops {thread.dropped_label}" if thread.dropped else ""
                 suffix = f", the last pass refused it: {refusal}" if refusal else ""
-                lines.append(f"  {thread.thread_id}: needs a rewrite{drops}{suffix}")
+                lines.append(
+                    f"  {thread.thread_id}: needs a rewrite{migrates}{drops}{suffix}"
+                )
             elif thread.status == "refused":
                 lines.append(f"  {thread.thread_id}: refused, {thread.reason}")
-        lines.extend(lost.values())
+        lines.extend(damaged.values())
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
                 noun = "pass" if len(self.passes) == 1 else "passes"
@@ -166,6 +171,11 @@ class LiveSetOutcome:
                     f"  The store did not settle after {len(self.passes)} {noun}."
                 )
             lines.append(f"  Run: {invocation.rewrite(expect, apply=True)}")
+            if self.final.refused:
+                lines.append(
+                    "  The rewrite skips each refused thread. Do the action that "
+                    "its reason names, then run the rewrite again."
+                )
         return "\n".join(lines)
 
 

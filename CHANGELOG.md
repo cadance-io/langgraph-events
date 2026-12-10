@@ -18,10 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `baseline update` prints each difference that it writes, or says that the file matches the code. `update_baseline()` returns those lines.
+- A `rewrite` plan names a pydantic value whose class refuses its stored fields, under `does not fit its live class`. LangGraph builds such a value with no validation, so its fields hold raw data. Before, the plan could say `clean`. `ThreadRewrite.unfit_values` holds the classes.
+- A `rewrite` plan names each class that a migration rewrites, for example `t1: needs a rewrite, migrates myapp.order:Shipping`. `ThreadRewrite.migrated_label` holds the text.
+- When a plan refuses a thread and rewrites another, the output says that the rewrite skips the refused thread.
+- `UnrevivedIdentity.cause` holds the error of the read. A refused thread whose history names such an identity gives the error in its reason.
 
 ### Fixed
 
 - The value shape of a pydantic model now holds the fields of each class at a field whose annotation is a subscripted generic alias, such as `list[Answer[Said, Done]]` for `type Answer[S, D] = ...`. The shape binds each type parameter of the alias to its argument. Before, `check` printed the place as `not verified`, and the gate did not see a changed field of a class that the alias holds.
+- The `rewrite` output says `last plan: 1 thread, ...`. Before, it said `last plan: plan: 1 thread, ...`. `RewriteReport.summary` holds the counts.
+- `abandon()` on a thread whose history names an identity that does not revive also asks to fix the transform or the split that raised, and gives the error. Before, it asked only for a tombstone.
 - `check` prints each `not verified` place once. Before, it printed a place once for each option of a union that holds it.
 - The `revive` rule judges the fields at a place against each option of a union that has their tag. A tag is the value of a `Literal` field with one value, such as `kind`. Before, fields that fit any option passed. So a changed option could pass `check`, and a message could name another option.
 - The `revive` rule reads each payload of the live shape of a value class, and the read must return it unchanged. Before, a transform that changed a value of the live shape passed `check`, and each value that the current release writes changed on read.

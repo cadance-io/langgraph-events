@@ -179,7 +179,7 @@ The read path runs the origin stage (transform, then origin fills), the rename, 
 - **Idempotent.** A class-stage transform sees current payloads for ever, so it must accept a payload from every era. Use `kw.pop("x", None)`, not `del kw["x"]` or `kw["x"]`. Do not pop a field that the live class still has. The rewrite writes that field back, and the plan then refuses the thread with `does not settle`. Set the field to its new value instead.
 - **One transform per identity and stage.** Compose the steps in one callable. A second decorator is rejected at decoration. A second hand-authored operation is rejected at serde construction.
 - **The target must resolve**, live or as a rename source, the same rule as `AddField`.
-- **A transform that raises, or returns a non-dict,** fails the read with `Cannot revive <stored identity>: TransformFields raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it.
+- **A transform that raises, or returns a non-dict,** fails the read with `Cannot revive <stored identity>: TransformFields raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. Its `cause` holds the error.
 - `migrate_from(transform=...)` takes exactly one historic qualname per decorator, the same rule as `backfill=`. The two can sit on one decorator. The transform runs first.
 - A transform cannot be written under `legacy_write`. See [Rolling deploys](#rolling-deploys).
 
@@ -230,7 +230,7 @@ assert failed == Job.Failed(reason="disk full")
 - **The source must resolve live.** A split keyed on a rename source is refused at serde construction. Declare the split on the live target instead. It runs after the rename, on every era.
 - **A target is not split again.** A split runs once, on the stored identity. A target that is itself a split source keeps the kwargs `select` returned.
 - **A split changes what the retirement tools see.** `threads_paused_on(Source)` does not return a thread whose pending interrupt splits to a target. Filter on the target class instead.
-- **A `select` failure fails the read** with `Cannot revive <stored identity>: SplitEvent raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the stored identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. A failure is: `select` raises, returns a value that is not `None` or a `(target, kwargs)` tuple, returns a target outside `targets`, or returns kwargs that are not a `dict`.
+- **A `select` failure fails the read** with `Cannot revive <stored identity>: SplitEvent raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the stored identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. Its `cause` holds the error. A failure is: `select` raises, returns a value that is not `None` or a `(target, kwargs)` tuple, returns a target outside `targets`, or returns kwargs that are not a `dict`.
 - **There is no dotted discriminator path.** A nested value normally arrives revived, so `result.status` means `getattr`. Under `LANGGRAPH_STRICT_MSGPACK=true`, or when the module of the value is not in `allowed_msgpack_modules`, the same stored bytes arrive as a plain `dict`. Your `select` owns the access, and a `KeyError` there is ordinary Python.
 - A split cannot be written under `legacy_write`. See [Rolling deploys](#rolling-deploys).
 
@@ -657,6 +657,8 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
     The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. When the fields at a place hold the tag of an option, the rule judges them against each option with that tag only. The rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
+
+A pydantic model whose class refuses its stored fields still reads. LangGraph builds it with `model_construct`, with no validation, so its fields hold raw data. Pydantic can then warn `PydanticSerializationUnexpectedValue` when the value is written. A `rewrite` plan names such a thread under `does not fit its live class`. The line does not fail the command. Add or fix the transform, then plan again.
 
 A read of a record whose bytes hold the module and the name of a class with a transform revives the fields and runs the transform. This applies to the values that the current release writes too. The read of any other value record pays one byte search.
 

@@ -921,7 +921,7 @@ def describe_NamespaceAwareSerde():
         def when_a_placeholder_is_in_the_payload():
             def it_raises_naming_the_identity_and_the_remedy():
                 serde = NamespaceAwareSerde()
-                placeholder = UnrevivedIdentity(module="app.events", qualname="Gone")
+                placeholder = UnrevivedIdentity("app.events", "Gone", "ImportError: x")
 
                 with pytest.raises(
                     ValueError,
@@ -3342,15 +3342,13 @@ def describe_TransformFields():
 
         def with_tolerate_unresolved():
             def it_degrades_and_collects_the_identity():
-                from langgraph_events.serde._jsonplus import UnrevivedIdentity
-
                 serde = _serde()
                 with serde.tolerate_unresolved() as unresolved:
                     revived = serde.loads_typed(_payload)
 
-                placeholder = UnrevivedIdentity(Reshaped.__module__, "Reshaped.Trimmed")
-                assert revived == placeholder
-                assert unresolved == [placeholder]
+                assert revived[:2] == (Reshaped.__module__, "Reshaped.Trimmed")
+                assert revived.cause.startswith("TransformFields raised ")
+                assert unresolved == [revived]
 
     def when_the_transform_returns_a_non_dict():
         def it_raises_naming_the_stored_identity_and_the_type():
@@ -3726,9 +3724,12 @@ def describe_SplitEvent():
                 with serde.tolerate_unresolved() as unresolved:
                     revived = serde.loads_typed(_stored)
 
-                placeholder = UnrevivedIdentity(Work.__module__, "Work.Completed")
-                assert revived == placeholder
-                assert unresolved == [placeholder]
+                assert revived == UnrevivedIdentity(
+                    Work.__module__,
+                    "Work.Completed",
+                    "SplitEvent raised KeyError: 'missing'",
+                )
+                assert unresolved == [revived]
 
     def when_select_returns_the_wrong_shape():
         # ``targets`` was validated at construction. A target outside it
@@ -4280,9 +4281,10 @@ def describe_pending_reducer_write():
             with serde.tolerate_unresolved() as unresolved:
                 revived = serde.loads_typed(stored)
 
-            placeholder = UnrevivedIdentity(Tally.__module__, "Tally.Gone")
+            (placeholder,) = unresolved
+            assert placeholder[:2] == (Tally.__module__, "Tally.Gone")
+            assert placeholder.cause.startswith(("ImportError", "AttributeError"))
             assert revived == _Contributions([placeholder])
-            assert unresolved == [placeholder]
 
     def when_LangGraph_reads_the_FoldReducer_write():
         # A release up to 0.51.0 reads an unknown ext code through LangGraph,

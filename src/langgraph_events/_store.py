@@ -519,11 +519,14 @@ class EventStore:
         if not names:
             return
         thread_id = config.get("configurable", {}).get("thread_id")
+        causes = UnrevivedIdentity.causes([*stored, *nested])
         raise ValueError(
             f"{method}() refuses to settle thread {thread_id!r}: its settled "
             f"history names {', '.join(names)}, which the checkpointer's serde "
-            f"cannot revive. Settling would write a placeholder into the log. "
-            f"Map each identity onto a tombstone with @migrate_from instead. "
+            f"cannot revive. The read raised: {causes} "
+            f"Settling would write a placeholder into the log. "
+            f"Map each identity onto a tombstone with @migrate_from instead, "
+            f"or fix the transform or the split that raised for it. "
             f"See 'Recovering a delete-first deployment' in "
             f"docs/retiring-interrupted.md."
         )

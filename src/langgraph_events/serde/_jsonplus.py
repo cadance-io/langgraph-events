@@ -28,7 +28,7 @@ from langgraph_events.serde._ext_codes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from langgraph_events.serde.migrations._core import Migration, MigrationTables
 from langgraph.checkpoint.serde.jsonplus import (
@@ -109,9 +109,10 @@ class UnrevivedIdentity(NamedTuple):
     produced only inside :meth:`NamespaceAwareSerde.tolerate_unresolved`.
 
     Carries the identity exactly as stored: ``module`` and ``qualname``.
-    None of the original fields carry over. There is no live class to
-    hold them. Not an ``Event`` subclass: a caller must never mistake
-    this for a real, dispatchable event.
+    ``cause`` is the error of the read, such as a missing class or a
+    transform that raised. None of the original fields carry over. There
+    is no live class to hold them. Not an ``Event`` subclass: a caller
+    must never mistake this for a real, dispatchable event.
 
     Exists for ``EventStore.threads_paused_on()``/``abandon()``. These
     are the retirement tools that must keep working on a thread whose
@@ -122,6 +123,16 @@ class UnrevivedIdentity(NamedTuple):
 
     module: str
     qualname: str
+    cause: str
+
+    @staticmethod
+    def causes(placeholders: Iterable[UnrevivedIdentity]) -> str:
+        """Each distinct ``cause`` of *placeholders* as one sentence, in
+        read order."""
+        return " ".join(
+            f"{cause.rstrip('.')}."
+            for cause in dict.fromkeys(p.cause for p in placeholders)
+        )
 
 
 class EventRead(NamedTuple):
@@ -439,7 +450,9 @@ def _make_ext_hook(
             if unresolved is not None:
                 # As for an event: a retirement or rewrite read degrades, so
                 # the plan refuses the thread with a reason.
-                placeholder = UnrevivedIdentity(exc.op.module, exc.op.qualname)
+                placeholder = UnrevivedIdentity(
+                    exc.op.module, exc.op.qualname, str(exc)
+                )
                 unresolved.append(placeholder)
                 return placeholder
             errors.append(
@@ -573,6 +586,11 @@ def _make_ext_hook(
             # has dropped, or omit a field it has gained with no AddField.
             # ``_CallableError`` wraps whatever a transform or a select
             # raised.
+            failure = (
+                str(exc)
+                if isinstance(exc, _CallableError)
+                else f"{type(exc).__name__}: {exc}"
+            )
             if unresolved is not None:
                 # Retirement cleanup only (see the *unresolved* parameter
                 # docstring above). The caller is a tool that exists to
@@ -580,14 +598,9 @@ def _make_ext_hook(
                 # instead of raising. Keep no partial kwargs: there is
                 # no live class to hold them. The collector sees every
                 # degrade, however deep the identity sat in the blob.
-                placeholder = UnrevivedIdentity(module=module_name, qualname=qualname)
+                placeholder = UnrevivedIdentity(module_name, qualname, failure)
                 unresolved.append(placeholder)
                 return placeholder
-            failure = (
-                str(exc)
-                if isinstance(exc, _CallableError)
-                else f"{type(exc).__name__}: {exc}"
-            )
             errors.append(
                 f"Cannot revive {module_name}:{qualname}: {failure}. "
                 f"{_revival_remedy(qualname, exc)}"

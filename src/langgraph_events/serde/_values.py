@@ -572,6 +572,10 @@ class ValueRead(NamedTuple):
     lost: tuple[tuple[str, str], ...] = ()
     reshaped: tuple[bytes, bytes] | None = None
     """The packed fields before and after a transform that changed bytes."""
+    unfit: bool = False
+    """The record is a pydantic model whose class refuses its stored fields,
+    after every value migration. LangGraph then builds it with no
+    validation, so its fields hold raw data."""
 
     @property
     def touched(self) -> bool:
@@ -665,6 +669,9 @@ class ValueReader:
                 if encode is not None and met:
                     lost = self._lost(value, met, fallback, encode)
                     met[-1] = met[-1]._replace(lost=lost)
+                    met[:] = [
+                        r._replace(unfit=not _validates(r, fallback)) for r in met
+                    ]
                 reads.extend(met)
             return value
 
@@ -865,6 +872,31 @@ def _form(node: object) -> str:
     if isinstance(node, list):
         return f"array {[_form(item) for item in node]}"
     return f"{type(node).__name__} {node!r}"
+
+
+def _validates(read: ValueRead, fallback: Callable[[int, bytes], Any]) -> bool:
+    """The class of a pydantic record of *read* accepts its stored fields.
+
+    On a refusal, LangGraph builds the record with ``model_construct``, with
+    no validation. Any other record counts as valid here. A record that
+    LangGraph cannot build reads as raw data, and ``_lost`` judges it.
+    """
+    stored = StoredValue.read(*read.source)
+    if stored.code not in (EXT_PYDANTIC_V1, EXT_PYDANTIC_V2):
+        return True
+    revived = fallback(*read.source)
+    if not _is_pydantic_model(type(revived)):
+        return True
+    fields = ormsgpack.unpackb(
+        ormsgpack.packb(stored.fields, option=_option),
+        ext_hook=fallback,
+        option=ormsgpack.OPT_NON_STR_KEYS,
+    )
+    try:
+        type(revived)(**fields)
+    except Exception:  # pydantic raises ValidationError, a constructor any type
+        return False
+    return True
 
 
 def _revives_alone(

@@ -59,6 +59,12 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.memory import MemorySaver
 
 
+_PLACED_RENAME = (
+    "_live_set_fixtures:_releases.<locals>._OldPlaced to "
+    "_live_set_fixtures:_releases.<locals>._Placed"
+)
+
+
 CLI_TARGET: MigrationTarget | None = None
 
 
@@ -161,7 +167,7 @@ def _applied_clean(dropped: str) -> str:
     return (
         "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
         f"  t1: dropped {dropped}\n"
-        "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+        "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
         "1 unchanged, 0 refused)\n"
     )
 
@@ -514,7 +520,7 @@ def describe_rewrite_command():
                 assert code == 0
                 assert out == (
                     "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
-                    "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+                    "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
                     "1 unchanged, 0 refused)\n"
                 )
                 assert err == ""
@@ -533,10 +539,34 @@ def describe_rewrite_command():
 
                 assert code == 1
                 assert capsys.readouterr().out == (
-                    "lge rewrite: not clean (last plan: plan: 1 thread, 1 rewrite, "
+                    "lge rewrite: not clean (last plan: 1 thread, 1 rewrite, "
                     "0 unchanged, 0 refused)\n"
-                    "  t1: needs a rewrite\n"
+                    f"  t1: needs a rewrite, migrates {_PLACED_RENAME}\n"
                     f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}\n"
+                )
+
+        def when_the_plan_also_refuses_a_thread():
+            def it_says_that_the_rewrite_skips_the_refused_thread(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                releases = _releases(tmp_path)
+                releases.seed("t1")
+                target = MigrationTarget(
+                    graph=releases.current.graph,
+                    baseline=releases.current.baseline,
+                    store=releases.current.store,
+                    threads=lambda saver: ["t1", "ghost"],
+                )
+                spec = _install(monkeypatch, target)
+
+                main(["rewrite", spec, "--expect", releases.expect])
+
+                assert capsys.readouterr().out.endswith(
+                    f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}\n"
+                    "  The rewrite skips each refused thread. Do the action that "
+                    "its reason names, then run the rewrite again.\n"
                 )
 
         def when_the_last_plan_refuses_a_thread():
@@ -642,7 +672,8 @@ def describe_rewrite_command():
                     report = out[start:]
                     assert code == 1
                     assert report[1].startswith(
-                        f"  t1: needs a rewrite, the last pass refused it: the "
+                        f"  t1: needs a rewrite, migrates {_PLACED_RENAME}, the "
+                        f"last pass refused it: the "
                         f"saver did not overwrite checkpoint {checkpoint_id}; "
                     )
 
@@ -663,7 +694,7 @@ def describe_rewrite_command():
                     out, err = capsys.readouterr()
                     assert code == 0
                     assert out == (
-                        "lge rewrite: clean (last plan: plan: 0 threads, "
+                        "lge rewrite: clean (last plan: 0 threads, "
                         "0 rewrite, 0 unchanged, 0 refused)\n"
                     )
                     assert err == ""
@@ -685,7 +716,7 @@ def describe_rewrite_command():
 
                     assert code == 0
                     assert capsys.readouterr().out == (
-                        "lge rewrite: clean (last plan: plan: 0 threads, "
+                        "lge rewrite: clean (last plan: 0 threads, "
                         "0 rewrite, 0 unchanged, 0 refused)\n"
                     )
                     with contextlib.closing(sqlite3.connect(path)) as conn:
@@ -852,7 +883,7 @@ def describe_rewrite_drop():
 
                 assert code == 1
                 assert capsys.readouterr().out == (
-                    "lge rewrite: not clean (last plan: plan: 1 thread, 1 rewrite, "
+                    "lge rewrite: not clean (last plan: 1 thread, 1 rewrite, "
                     "0 unchanged, 0 refused)\n"
                     "  t1: needs a rewrite, drops 1 event of "
                     "test_migration_cli:_Gone\n"
@@ -1017,7 +1048,7 @@ def describe_rewrite_drop():
 
             assert code == 1
             assert capsys.readouterr().out == (
-                "lge rewrite: not clean (last plan: plan: 1 thread, 0 rewrite, "
+                "lge rewrite: not clean (last plan: 1 thread, 0 rewrite, "
                 "0 unchanged, 1 refused)\n"
                 "  t1: refused, thread is paused on _Hold, a dropped class; "
                 "abandon it first\n"
@@ -1035,7 +1066,7 @@ def describe_rewrite_drop():
 
             assert code == 0
             assert capsys.readouterr().out == (
-                "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+                "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
                 "1 unchanged, 0 refused)\n"
             )
             assert _stored_types(saver, "t1") == [Started, _Gone]
@@ -1067,8 +1098,8 @@ def describe_rewrite_accept():
                 assert code == 0
                 assert capsys.readouterr().out == (
                     "lge rewrite: accepted, rewrite (--accept rewrite; last plan: "
-                    "plan: 1 thread, 1 rewrite, 0 unchanged, 0 refused)\n"
-                    "  t1: needs a rewrite\n"
+                    "1 thread, 1 rewrite, 0 unchanged, 0 refused)\n"
+                    f"  t1: needs a rewrite, migrates {_PLACED_RENAME}\n"
                 )
 
     def when_the_last_plan_refuses_a_thread():
