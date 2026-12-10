@@ -7,7 +7,6 @@ command, rendered with the caller's own arguments.
 
 import shlex
 import typing
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -58,14 +57,17 @@ class Invocation:
     target: str
     previous: str | None = None
 
-    def baseline_update(self, *, prune: bool = False) -> str:
-        """The ``baseline update`` command. *prune* asks for ``--previous``."""
+    def baseline_update(
+        self, *, prune: bool = False, no_value_change: bool = False
+    ) -> str:
+        """The ``baseline update`` command. *prune* asks for ``--previous``.
+        *no_value_change* adds ``--no-value-change``."""
         command = f"{PROGRAM} baseline update {self.target}"
         if self.previous is not None:
-            return f"{command} --previous {shlex.quote(self.previous)}"
-        if prune:
-            return f"{command} --previous {_PREVIOUS_PLACEHOLDER}"
-        return command
+            command += f" --previous {shlex.quote(self.previous)}"
+        elif prune:
+            command += f" --previous {_PREVIOUS_PLACEHOLDER}"
+        return f"{command} --no-value-change" if no_value_change else command
 
     def baseline_hold(self, label: str) -> str:
         """The ``baseline hold`` command for the migration *label*."""
@@ -112,6 +114,30 @@ class PreviousRequiredError(ValueError):
         )
 
 
+class ValueFieldsUnrecordedError(ValueError):
+    """The committed baseline records no value field, and the update does
+    not state that the code changes no value.
+
+    A file of version 1 to 5 records no value field. The first version 6
+    file records the value shapes of the code as the shapes that a release
+    stored. So a value field that the same code changed is never judged.
+    """
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(self.render(Invocation(TARGET_PLACEHOLDER)))
+
+    def render(self, invocation: Invocation) -> str:
+        return (
+            f"The committed baseline is version {self.version} and records no "
+            f"value field. This update records the value fields of the code as "
+            f"the fields that a release stored. So the gate never judges a value "
+            f"class that this code moves, or a value field that it changes. Run "
+            f"this update on code that changes no value, and state it. Run: "
+            f"{invocation.baseline_update(no_value_change=True)}"
+        )
+
+
 def _identity_label(identity: Identity, *, retired: bool) -> str:
     return f"{identity.label} (retired)" if retired else identity.label
 
@@ -146,7 +172,7 @@ class BaselineStale:
             (
                 "The committed baseline records no value field, so run this "
                 "update on code that moves no value class and changes no value "
-                "field.",
+                "field. --no-value-change states that fact.",
             )
             if self.values_unrecorded
             else ()
@@ -156,7 +182,8 @@ class BaselineStale:
                 *explanation,
                 *changes,
                 *values,
-                f"Run: {invocation.baseline_update()}",
+                "Run: "
+                + invocation.baseline_update(no_value_change=self.values_unrecorded),
             )
         changed = tuple(
             f"{old.label} and {new.label} are of the same kind on the same "
@@ -171,7 +198,10 @@ class BaselineStale:
             "A migration left the code. When the previous release shipped it, "
             "the update with --previous drops the history it covered.",
             *values,
-            f"Run: {invocation.baseline_update(prune=True)}",
+            "Run: "
+            + invocation.baseline_update(
+                prune=True, no_value_change=self.values_unrecorded
+            ),
         )
 
 
@@ -544,7 +574,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
                 committed.changes_to(want),
                 deleted,
                 _changed(deleted, committed, code),
-                values_unrecorded=not isinstance(committed.values, Mapping),
+                values_unrecorded=committed.value_fields_unrecorded is not None,
             )
         )
     findings.extend(
@@ -584,16 +614,25 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
     )
 
 
-def update_baseline(target: MigrationTarget, *, previous: Path | None = None) -> None:
-    """Write the baseline the code of *target* needs.
+def update_baseline(
+    target: MigrationTarget,
+    *,
+    previous: Path | None = None,
+    no_value_change: bool = False,
+) -> tuple[str, ...]:
+    """Write the baseline the code of *target* needs, and return one line
+    per difference from the committed baseline.
 
     With *previous*, the baseline of the previous release, the update drops
     the history of each migration that release shipped and the code no
-    longer holds.
+    longer holds. *no_value_change* states that the code changes no value
+    class and no value field. A committed file of version 1 to 5 needs it.
 
     Raises:
         PreviousRequiredError: when *previous* is not given and a migration
             that the committed baseline records left the code.
+        ValueFieldsUnrecordedError: when the committed baseline records no
+            value field and *no_value_change* is false.
     """
     code = target.snapshot()
     committed = Baseline.read(target.baseline)
@@ -601,7 +640,12 @@ def update_baseline(target: MigrationTarget, *, previous: Path | None = None) ->
         deleted = _deleted(committed, code)
         if deleted:
             raise PreviousRequiredError(deleted)
-    committed.updated(code, _read_previous(previous)).write(target.baseline)
+    unrecorded = committed.value_fields_unrecorded
+    if unrecorded is not None and not no_value_change:
+        raise ValueFieldsUnrecordedError(unrecorded.version)
+    updated = committed.updated(code, _read_previous(previous))
+    updated.write(target.baseline)
+    return committed.changes_to(updated)
 
 
 def hold_migration(

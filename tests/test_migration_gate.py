@@ -81,7 +81,8 @@ if TYPE_CHECKING:
 
 _NO_VALUES_LINE = (
     "The committed baseline records no value field, so run this update on "
-    "code that moves no value class and changes no value field."
+    "code that moves no value class and changes no value field. "
+    "--no-value-change states that fact."
 )
 
 
@@ -691,7 +692,7 @@ def describe_check():
                     HandlerMissing("handle_2"),
                 )
 
-                update_baseline(target)
+                update_baseline(target, no_value_change=True)
 
                 assert check(target).findings == ()
 

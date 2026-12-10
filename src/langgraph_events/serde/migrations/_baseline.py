@@ -435,8 +435,9 @@ class Baseline:
         """The version line of an older file, then one line per migration
         that only one baseline records."""
         lines: list[str] = []
-        if isinstance(self.values, (ValuesUnrecorded, ValueFieldsUnrecorded)):
-            lines.append(f"~ version {self.values.version} -> {BASELINE_VERSION}")
+        unrecorded = self.value_fields_unrecorded
+        if unrecorded is not None:
+            lines.append(f"~ version {unrecorded.version} -> {BASELINE_VERSION}")
         mine_keys, their_keys = self.recorded_keys, other.recorded_keys
         if isinstance(mine_keys, MigrationsUnrecorded):
             mine_keys = frozenset()
@@ -471,6 +472,16 @@ class Baseline:
                 for s in sorted(after - before)
             )
         return lines
+
+    @property
+    def value_fields_unrecorded(
+        self,
+    ) -> ValuesUnrecorded | ValueFieldsUnrecorded | None:
+        """Why this baseline records no value field, or ``None`` for a
+        version 6 file. A file of version 1 to 5 records none."""
+        if isinstance(self.values, (ValuesUnrecorded, ValueFieldsUnrecorded)):
+            return self.values
+        return None
 
     @property
     def value_history(self) -> dict[ValueIdentity, Shapes]:

@@ -54,6 +54,8 @@ python -m langgraph_events.serde.migrations check myapp.lge_target:target
 python -m langgraph_events.serde.migrations baseline update myapp.lge_target:target
 ```
 
+`baseline update` prints each difference that it writes, or says that the file matches the code.
+
 ```python
 from langgraph_events.serde.migrations import assert_migration_gate
 from myapp.lge_target import target
@@ -108,6 +110,7 @@ python -m langgraph_events.serde.migrations baseline hold myapp.lge_target:targe
 | A migration leaves the code | Run `baseline update --previous <file>`. If the previous release shipped the migration, the update drops the history that it covered. The fields of its class reset to the `live` fields of the previous file. A class that keeps another migration in the code keeps its fields |
 | A changed key, for example a new factory argument or a renamed callable | It reads as a deletion and an addition. The `baseline-stale` finding names each deleted key and each new key of the same kind on the same class |
 | `baseline update` without `--previous` when a recorded migration left the code | Exit 2. The error names the command with `--previous`. `update_baseline()` raises `PreviousRequiredError`, a `ValueError` whose `.deleted` holds the `MigrationKey` of each migration that left the code |
+| `baseline update` without `--no-value-change` when the committed file is version 1 to 5 | Exit 2. The error names the command with `--no-value-change`. `update_baseline()` raises `ValueFieldsUnrecordedError`. See [What the file records](#what-the-file-records) |
 
 The hold records the digest of the whole previous file. The baseline of the next release holds the hold record, so its digest is different, and a check against that file ignores the hold. So a hold lasts one release, also when the migrations did not change. To keep the migration one more release, hold it again. Every check lists each hold that applies. Each `survived-release` finding gives the command to hold its migration, and an expired hold shows in it. A hold on a migration that the committed baseline does not record yet adds its record.
 
@@ -162,7 +165,7 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
 | `migrations` | The label of every migration of your own that the code holds, and any hold. The framework migrations of the library are not in it |
 | `values` | Each value class that a checkpoint can store by name. Cumulative. `live` is the stored shape of the current class, and `earlier` lists each other shape that a release stored. A shape is a payload template with `null` for each value. In a pydantic dump it holds an object for each nested class, inside a list for a list or a tuple, and under the key `""` for a mapping. The options of a union are `{"|": [...]}`, in the order of their JSON text, and `null` last. So a new order of the union in the annotation does not change the shape. The shape of an enum holds no field. A value has neither key when a version 5 file recorded it and the code no longer reaches it. A value transform that the previous release shipped and the code dropped removes `earlier`. An enum member is not a field, so a deleted member passes `check`. The `rewrite` plan names a thread that holds the member under `reads as raw data`. The plan does not fail, and its verdict can stay `clean` |
 
-`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1 to 5 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 6. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values, and a file of version 5 recorded no value shapes. So the gate cannot see a value class that moved, or a value field that changed, before the first version 6 baseline. Write the version 6 baseline on the old code first.
+`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1 to 5 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 6. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values, and a file of version 5 recorded no value shapes. So the gate cannot see a value class that moved, or a value field that changed, before the first version 6 baseline. Write the version 6 baseline on the old code first. `baseline update` refuses a file of version 1 to 5 and exits 2. Add `--no-value-change` to state that the code changes no value class and no value field. Commit that baseline, then change a value field in a later commit. No deploy is necessary between the two commits.
 
 ## Lifecycle of a read-time migration
 

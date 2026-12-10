@@ -41,6 +41,7 @@ from langgraph_events.serde.migrations import (
     MoveValue,
     SurvivedRelease,
     UnrevivableValue,
+    ValueFieldsUnrecordedError,
     check,
     rewrite_live_set,
     update_baseline,
@@ -976,6 +977,21 @@ def describe_the_gate_on_value_fields():
 
             lines = report.findings[0].lines(Invocation("app:target"))
             assert "  ~ version 5 -> 6" in lines
+            assert lines[-1] == (
+                "Run: python -m langgraph_events.serde.migrations baseline update "
+                "app:target --no-value-change"
+            )
+
+        def it_refuses_an_update_without_the_flag(tmp_path: Path):
+            path = tmp_path / "b.json"
+            raw = {"events": [], "migrations": [], "values": []}
+            path.write_text(json.dumps({"version": 5, **raw}))
+
+            with pytest.raises(ValueFieldsUnrecordedError) as raised:
+                update_baseline(MigrationTarget(graph=_graph, baseline=path))
+
+            assert raised.value.version == 5
+            assert json.loads(path.read_text())["version"] == 5
 
     def when_a_shape_is_not_an_object():
         def it_refuses_the_file(tmp_path: Path):

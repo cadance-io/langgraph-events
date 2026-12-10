@@ -19,6 +19,7 @@ from langgraph_events.serde.migrations._core import PROGRAM, TARGET_PLACEHOLDER
 from langgraph_events.serde.migrations._gate import (
     Invocation,
     PreviousRequiredError,
+    ValueFieldsUnrecordedError,
     check,
     hold_migration,
     update_baseline,
@@ -90,6 +91,12 @@ def _parser() -> argparse.ArgumentParser:
     update = actions.add_parser("update", help="write the baseline the code needs")
     update.add_argument("target", help=_TARGET_HELP)
     update.add_argument("--previous", type=Path)
+    update.add_argument(
+        "--no-value-change",
+        action="store_true",
+        help="state that the code changes no value class and no value field. "
+        "The first update of a version 1 to 5 baseline needs it",
+    )
     update.set_defaults(run=_update)
     hold = actions.add_parser("hold", help="keep a shipped migration one release")
     hold.add_argument("target", help=_TARGET_HELP)
@@ -158,11 +165,24 @@ def _check(options: argparse.Namespace) -> int:
 
 
 def _update(options: argparse.Namespace) -> int:
+    target = _load(options.target)
+    previous = str(options.previous) if options.previous is not None else None
     try:
-        update_baseline(_load(options.target), previous=options.previous)
-    except PreviousRequiredError as refusal:
-        print(f"error: {refusal.render(Invocation(options.target))}", file=sys.stderr)
+        changes = update_baseline(
+            target,
+            previous=options.previous,
+            no_value_change=options.no_value_change,
+        )
+    except (PreviousRequiredError, ValueFieldsUnrecordedError) as refusal:
+        invocation = Invocation(options.target, previous)
+        print(f"error: {refusal.render(invocation)}", file=sys.stderr)
         return 2
+    if not changes:
+        print(f"lge baseline: {target.baseline} matches the code")
+        return 0
+    print(f"lge baseline: updated {target.baseline}")
+    for change in changes:
+        print(f"  {change}")
     return 0
 
 

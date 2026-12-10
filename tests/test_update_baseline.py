@@ -110,7 +110,7 @@ def describe_update_baseline():
                 )
             )
 
-            update_baseline(target)
+            update_baseline(target, no_value_change=True)
 
             assert _fields(target.baseline)["Shop.Place.Placed"] == ["note"]
 
@@ -122,7 +122,7 @@ def describe_update_baseline():
                     json.dumps({"version": 1, "events": [_ghost()]})
                 )
 
-                update_baseline(target)
+                update_baseline(target, no_value_change=True)
 
                 assert _read(target.baseline)["retired"] == [_ghost()]
 
@@ -133,7 +133,7 @@ def describe_update_baseline():
                     json.dumps({"version": 3, "events": [_ghost(["x"])]})
                 )
 
-                update_baseline(target)
+                update_baseline(target, no_value_change=True)
 
                 assert _read(target.baseline)["retired"] == [_ghost(["x"])]
 
@@ -155,7 +155,7 @@ def describe_update_baseline():
                 json.dumps({"version": 3, "events": [], "retired": [placed]})
             )
 
-            update_baseline(target)
+            update_baseline(target, no_value_change=True)
 
             assert _read(target.baseline)["retired"] == []
             assert {**placed, "live": ["note"]} in _read(target.baseline)["events"]

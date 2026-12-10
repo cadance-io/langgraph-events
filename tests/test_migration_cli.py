@@ -22,6 +22,7 @@ from _live_set_fixtures import (
 )
 from _migration_fixtures import (
     _CLI,
+    _MODULE,
     _TRIMMED,
     Shop,
     Trimmed,
@@ -314,6 +315,71 @@ def describe_gate_commands():
 
                 assert main(["baseline", "update", spec]) == 0
                 assert _read(target.baseline)["version"] == 6
+
+            def it_prints_each_change(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _target(tmp_path, Shop)
+                spec = _install(monkeypatch, target)
+
+                main(["baseline", "update", spec])
+
+                out = capsys.readouterr().out
+                assert out.startswith(f"lge baseline: updated {target.baseline}\n")
+                assert f"  + event {_MODULE}:Shop.Place.Placed\n" in out
+
+            def when_the_file_already_matches_the_code():
+                def it_says_so(
+                    tmp_path: Path,
+                    monkeypatch: pytest.MonkeyPatch,
+                    capsys: pytest.CaptureFixture[str],
+                ):
+                    target = _target(tmp_path, Shop)
+                    spec = _install(monkeypatch, target)
+                    main(["baseline", "update", spec])
+                    capsys.readouterr()
+
+                    main(["baseline", "update", spec])
+
+                    assert capsys.readouterr().out == (
+                        f"lge baseline: {target.baseline} matches the code\n"
+                    )
+
+        def when_the_committed_file_records_no_value_field():
+            def it_exits_two_and_names_the_flag(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _target(tmp_path, Shop)
+                target.baseline.write_text(
+                    json.dumps({"version": 5, "events": [], "values": []})
+                )
+                spec = _install(monkeypatch, target)
+
+                assert main(["baseline", "update", spec]) == 2
+                assert (
+                    f"Run: {_CLI} baseline update {spec} --no-value-change"
+                    in capsys.readouterr().err
+                )
+                assert _read(target.baseline)["version"] == 5
+
+            def with_the_flag():
+                def it_writes_version_6(
+                    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+                ):
+                    target = _target(tmp_path, Shop)
+                    target.baseline.write_text(
+                        json.dumps({"version": 5, "events": [], "values": []})
+                    )
+                    spec = _install(monkeypatch, target)
+
+                    code = main(["baseline", "update", spec, "--no-value-change"])
+
+                    assert code == 0
+                    assert _read(target.baseline)["version"] == 6
 
         def when_a_shipped_migration_left_the_code():
             def it_exits_two_and_prints_the_callers_command(
