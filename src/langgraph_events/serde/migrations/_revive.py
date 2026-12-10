@@ -11,7 +11,7 @@ import enum
 import inspect
 import json
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import ormsgpack
 
@@ -146,47 +146,6 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
         f"LangGraph blocks {live.__qualname__}. "
         f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules."
     )
-
-
-class ValidationIssue(NamedTuple):
-    """One error of a pydantic validation: its place and its type, with no
-    message, because a message can hold a stored value. The place is the
-    ``loc`` that pydantic gives, so a place inside a dict holds the stored
-    key."""
-
-    loc: tuple[str | int, ...]
-    type: str
-
-    def __str__(self) -> str:
-        return f"{'.'.join(map(str, self.loc)) or 'the value'}: {self.type}"
-
-
-class ConstructorRaised(NamedTuple):
-    """The constructor raised an error that is not a validation error."""
-
-    type_name: str
-
-    def __str__(self) -> str:
-        return f"the constructor raised {self.type_name}"
-
-
-def constructor_error(
-    cls: type,
-    fields: Any,  # noqa: ANN401 - any stored fields
-) -> tuple[ValidationIssue, ...] | ConstructorRaised | None:
-    """Why the call ``cls(**fields)`` of LangGraph's reader raises, or
-    ``None`` when it builds the value. The validators of *cls* run in the
-    call."""
-    try:
-        cls(**fields)
-    except Exception as error:  # LangGraph catches any Exception here
-        errors = getattr(error, "errors", None)
-        return (
-            tuple(ValidationIssue(tuple(e["loc"]), e["type"]) for e in errors())
-            if callable(errors)
-            else ConstructorRaised(type(error).__name__)
-        )
-    return None
 
 
 def value_shape_verdict(

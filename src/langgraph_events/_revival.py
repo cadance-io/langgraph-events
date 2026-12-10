@@ -9,7 +9,7 @@ the data that a read in production meets, not a sample.
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import ormsgpack
 from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
@@ -18,11 +18,6 @@ from langgraph_events._identity import Identity
 from langgraph_events.serde._jsonplus import EventRead
 from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import ValueRead
-from langgraph_events.serde.migrations._revive import (
-    ConstructorRaised,
-    ValidationIssue,
-    constructor_error,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -33,6 +28,56 @@ _RAW_DATA_TYPES = (dict, list, str, int, float, bool, bytes, type(None))
 """The types that LangGraph returns for a record that it cannot revive."""
 
 
+class ValidationIssue(NamedTuple):
+    """One error of a pydantic validation: its place and its type, with no
+    message, because a message can hold a stored value. The place is the
+    ``loc`` that pydantic gives, so a place inside a dict holds the stored
+    key."""
+
+    loc: tuple[str | int, ...]
+    type: str
+
+    def __str__(self) -> str:
+        return f"{'.'.join(map(str, self.loc)) or 'the value'}: {self.type}"
+
+
+class ValidationFailed(NamedTuple):
+    """The constructor raised a validation error with these issues."""
+
+    issues: tuple[ValidationIssue, ...]
+
+    def __str__(self) -> str:
+        return "; ".join(map(str, self.issues))
+
+
+class ConstructorRaised(NamedTuple):
+    """The constructor raised an error that is not a validation error."""
+
+    type_name: str
+
+    def __str__(self) -> str:
+        return f"the constructor raised {self.type_name}"
+
+
+def constructor_error(
+    cls: type,
+    fields: Any,  # noqa: ANN401 - any stored fields
+) -> ValidationFailed | ConstructorRaised | None:
+    """Why the call ``cls(**fields)`` of LangGraph's reader raises, or
+    ``None`` when it builds the value. The validators of *cls* run in the
+    call."""
+    try:
+        cls(**fields)
+    except Exception as error:  # LangGraph catches any Exception here
+        errors = getattr(error, "errors", None)
+        if callable(errors):
+            return ValidationFailed(
+                tuple(ValidationIssue(tuple(e["loc"]), e["type"]) for e in errors())
+            )
+        return ConstructorRaised(type(error).__name__)
+    return None
+
+
 @dataclass(frozen=True)
 class RevivedRaw:
     """LangGraph called the class of a stored pydantic value on its stored
@@ -41,15 +86,10 @@ class RevivedRaw:
     holds raw data with no validation, and LangGraph logs nothing."""
 
     label: str
-    cause: tuple[ValidationIssue, ...] | ConstructorRaised
+    cause: ValidationFailed | ConstructorRaised
 
     def __str__(self) -> str:
-        cause = (
-            str(self.cause)
-            if isinstance(self.cause, ConstructorRaised)
-            else "; ".join(map(str, self.cause))
-        )
-        return f"{self.label}: {cause}"
+        return f"{self.label}: {self.cause}"
 
 
 @dataclass(frozen=True)
