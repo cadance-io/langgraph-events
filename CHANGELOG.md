@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-10
+
 ### Breaking
 
 `@transform_fields` and `TransformFields` now reshape the stored fields of a value class, and the baseline records the fields of each value class. Before, a transform ran on an event only, and on any other class it did nothing with no error.
@@ -2763,7 +2765,8 @@ stale pending state. Any completed sibling write from a fanned-out superstep sur
 - BDD-style test suite with pytest-describe
 - CI workflow (lint, typecheck, test)
 
-[Unreleased]: https://github.com/cadance-io/langgraph-events/compare/v0.58.0...HEAD
+[Unreleased]: https://github.com/cadance-io/langgraph-events/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/cadance-io/langgraph-events/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/cadance-io/langgraph-events/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/cadance-io/langgraph-events/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/cadance-io/langgraph-events/compare/v0.55.0...v0.56.0
