@@ -147,6 +147,24 @@ class ValueFieldsUnrecordedError(ValueError):
         )
 
 
+class NoValueChangeRefusedError(ValueError):
+    """``no_value_change`` states that the code changes no value, and the
+    update cannot accept the statement for the *cause*."""
+
+    def __init__(self, cause: str) -> None:
+        self.cause = cause
+        super().__init__(self.render(Invocation(TARGET_PLACEHOLDER)))
+
+    def render(self, invocation: Invocation) -> str:
+        return (
+            f"--no-value-change states that the code changes no value, but "
+            f"{self.cause}. Run: "
+            f"{invocation.baseline_update(no_value_change=True)} on the commit "
+            f"before the value change, then {invocation.baseline_update()} on "
+            f"this commit."
+        )
+
+
 def _identity_label(identity: Identity, *, retired: bool) -> str:
     return f"{identity.label} (retired)" if retired else identity.label
 
@@ -689,24 +707,34 @@ def update_baseline(
 
 
 def _refuse_value_migrations(committed: Baseline, code: Snapshot) -> None:
-    """Raise ``ValueError`` when the code holds a value transform or a value
-    move that *committed* does not record. Such a migration proves that the
-    code changes a value, so ``no_value_change`` would state a false fact."""
-    recorded = committed.recorded_keys
-    known = frozenset() if isinstance(recorded, MigrationsUnrecorded) else recorded
+    """Raise when the code holds a value transform or a value move that
+    *committed* does not record. Such a migration proves that the code
+    changes a value, so ``no_value_change`` would state a false fact.
+
+    Raises:
+        NoValueChangeRefusedError: when the update adds a value migration,
+            or when *committed* records no migration and the code holds one.
+    """
     values = code.serde.client_tables.value_transform_table
-    added = sorted(
-        key.label
-        for key in code.migrations.keys - known
+    migrations = sorted(
+        key
+        for key in code.migrations.keys
         if key.kind == "move"
         or (key.kind == "transform" and (key.module, key.qualname) in values)
     )
+    recorded = committed.recorded_keys
+    if isinstance(recorded, MigrationsUnrecorded):
+        if migrations:
+            raise NoValueChangeRefusedError(
+                f"the committed baseline of version {recorded.version} records "
+                f"no migration, so the update cannot tell whether the value "
+                f"migrations {', '.join(k.label for k in migrations)} are new"
+            )
+        return
+    added = [k.label for k in migrations if k not in recorded]
     if added:
-        raise ValueError(
-            f"--no-value-change states that the code changes no value, but the "
-            f"update adds the value migrations {', '.join(added)}. Update the "
-            f"baseline with --no-value-change on the commit before the value "
-            f"change, then update it again with no flag on this commit."
+        raise NoValueChangeRefusedError(
+            f"the update adds the value migrations {', '.join(added)}"
         )
 
 

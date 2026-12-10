@@ -18,6 +18,7 @@ from langgraph_events.serde.migrations._baseline import (
 from langgraph_events.serde.migrations._core import PROGRAM, TARGET_PLACEHOLDER
 from langgraph_events.serde.migrations._gate import (
     Invocation,
+    NoValueChangeRefusedError,
     PreviousRequiredError,
     ValueFieldsUnrecordedError,
     check,
@@ -182,7 +183,11 @@ def _update(options: argparse.Namespace) -> int:
             previous=options.previous,
             no_value_change=options.no_value_change,
         )
-    except (PreviousRequiredError, ValueFieldsUnrecordedError) as refusal:
+    except (
+        PreviousRequiredError,
+        ValueFieldsUnrecordedError,
+        NoValueChangeRefusedError,
+    ) as refusal:
         invocation = Invocation(options.target, previous)
         print(f"error: {refusal.render(invocation)}", file=sys.stderr)
         return 2

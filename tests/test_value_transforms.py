@@ -51,7 +51,9 @@ from langgraph_events.serde.migrations import (
     rewrite_live_set,
     update_baseline,
 )
+from langgraph_events.serde.migrations.__main__ import main
 from langgraph_events.serde.migrations._baseline import Baseline
+from langgraph_events.serde.migrations._core import PROGRAM
 from langgraph_events.serde.migrations._value_shapes import LiveShape, ValueShape
 
 if TYPE_CHECKING:
@@ -837,6 +839,9 @@ def _no_spied_builds() -> Iterator[None]:
     _SPIED.clear()
     yield
     _Spied.__name__ = "_Spied"
+
+
+CLI_TARGET: MigrationTarget | None = None
 
 
 def _cleared(fields: dict[str, Any]) -> dict[str, Any]:
@@ -1948,6 +1953,44 @@ def describe_the_gate_on_value_fields():
                     raised.value
                 )
                 assert json.loads(path.read_text())["version"] == 5
+
+            def it_prints_the_refusal_as_the_other_baseline_errors(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                path = tmp_path / "b.json"
+                raw = {"events": [], "migrations": [], "values": []}
+                path.write_text(json.dumps({"version": 5, **raw}))
+                monkeypatch.setattr(
+                    sys.modules[__name__],
+                    "CLI_TARGET",
+                    MigrationTarget(graph=_graph, baseline=path),
+                )
+                spec = f"{__name__}:CLI_TARGET"
+
+                code = main(["baseline", "update", spec, "--no-value-change"])
+
+                err = capsys.readouterr().err
+                assert code == 2
+                assert err.startswith("error: --no-value-change states that")
+                assert f"Run: {PROGRAM} baseline update {spec} --no-value-change" in (
+                    err
+                )
+
+    def when_the_baseline_records_no_migration():
+        def with_a_value_migration_in_the_code():
+            def it_refuses_the_flag_and_says_why(tmp_path: Path):
+                path = tmp_path / "b.json"
+                path.write_text(json.dumps({"version": 3, "events": []}))
+                target = MigrationTarget(graph=_graph, baseline=path)
+
+                with pytest.raises(ValueError, match="--no-value-change") as raised:
+                    update_baseline(target, no_value_change=True)
+
+                assert "version 3 records no migration" in str(raised.value)
+                assert "the update adds" not in str(raised.value)
+                assert json.loads(path.read_text())["version"] == 3
 
     def when_the_baseline_is_an_older_version():
         @pytest.mark.parametrize(
