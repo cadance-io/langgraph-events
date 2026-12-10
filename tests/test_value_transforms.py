@@ -799,6 +799,15 @@ class _StrictTuple(pydantic.BaseModel):
     t: tuple[int, int]
 
 
+class _RefusesEveryRead(pydantic.BaseModel):
+    amount: int
+
+    @pydantic.field_validator("amount", mode="before")
+    @classmethod
+    def _refuse(cls, amount: object) -> object:
+        raise TypeError(amount)
+
+
 class _Formatted(pydantic.BaseModel):
     amount: int
 
@@ -900,6 +909,18 @@ def describe_a_plan_of_a_pydantic_value():
 
             assert thread.status == "refused"
             assert f"V: amount: {cause} revives raw" in thread.reason
+
+    def when_the_constructor_raises_an_error_that_is_not_a_validation_error():
+        def it_names_the_error_as_raised_by_the_constructor(
+            temp_module: types.ModuleType,
+        ):
+            old = pydantic.create_model("V", amount=(object, ...))
+            _bind(temp_module, old)
+
+            thread = _plan_value(temp_module, old(amount=1), _RefusesEveryRead)
+
+            assert thread.status == "refused"
+            assert "V: the constructor raised TypeError revives raw" in thread.reason
 
     def when_a_valid_value_meets_a_constraint():
         @pytest.mark.parametrize(

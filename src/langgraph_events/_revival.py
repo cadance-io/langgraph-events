@@ -45,9 +45,9 @@ class RevivedRaw:
 
     def __str__(self) -> str:
         cause = (
-            "; ".join(map(str, self.cause))
-            if isinstance(self.cause, tuple)
-            else str(self.cause)
+            str(self.cause)
+            if isinstance(self.cause, ConstructorRaised)
+            else "; ".join(map(str, self.cause))
         )
         return f"{self.label}: {cause}"
 
