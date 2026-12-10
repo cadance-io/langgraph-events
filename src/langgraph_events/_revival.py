@@ -9,7 +9,7 @@ the data that a read in production meets, not a sample.
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import ormsgpack
 from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
@@ -17,12 +17,13 @@ from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
 from langgraph_events._identity import Identity
 from langgraph_events.serde._jsonplus import EventRead
 from langgraph_events.serde._stored import is_pydantic_model
-from langgraph_events.serde._values import ValueRead
+from langgraph_events.serde._values import ExtRead
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde, StoredRead
+    from langgraph_events.serde._values import ValueRead
 
 _RAW_DATA_TYPES = (dict, list, str, int, float, bool, bytes, type(None))
 """The types that LangGraph returns for a record that it cannot revive."""
@@ -131,16 +132,14 @@ def judge_values(
     while index:
         index -= 1
         read = records[index]
-        if isinstance(read, ValueRead) and read.ext is not None:
-            first = index + 1 - read.ext.records
-            group = cast("list[ValueRead]", records[first : index + 1])
-            loss = _lost(group, read.ext.value, serde, fallback)
+        if isinstance(read, ExtRead):
+            loss = _lost(read.records, read.value, serde, fallback)
             if isinstance(loss, UnjudgedLoss):
                 unjudged.append(loss)
             else:
                 lost.extend(loss)
-            raw.extend(r for value in group if (r := _raw_revive(value, fallback)))
-            index = first
+            raw.extend(r for v in read.records if (r := _raw_revive(v, fallback)))
+            index -= len(read.records)
         elif isinstance(read, EventRead) and read.resolved in drop_identities:
             index -= read.nested
     return ValueJudgment(tuple(lost), tuple(unjudged), tuple(raw))

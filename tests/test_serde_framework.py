@@ -37,6 +37,7 @@ from langgraph_events.agui import FrontendToolCallRequested
 from langgraph_events.serde import Migration, NamespaceAwareSerde
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS
 from langgraph_events.serde._jsonplus import EXT_INTERRUPT, scan_identities
+from langgraph_events.serde._values import ExtRead
 from langgraph_events.serde.migrations import RenameEvent
 
 if TYPE_CHECKING:
@@ -368,9 +369,13 @@ def describe_framework_migrations():
                 with client_serde.record_reads() as four:
                     revived = client_serde.loads_typed(stored("extra"))
 
-                assert [read.touched for read in three] == [True]
+                assert [r.touched for r in three if not isinstance(r, ExtRead)] == [
+                    True
+                ]
                 assert type(revived) is Halted
-                assert [read.touched for read in four] == [False]
+                assert [r.touched for r in four if not isinstance(r, ExtRead)] == [
+                    False
+                ]
 
         def when_its_class_is_not_an_event():
             def it_revives_through_langgraph(client_serde):
@@ -385,7 +390,9 @@ def describe_framework_migrations():
                 with client_serde.record_reads() as reads:
                     revived = client_serde.loads_typed(("msgpack", stored))
                 assert revived == SourceDropped(**_DROPPED)
-                assert not any(read.touched for read in reads)
+                assert not any(
+                    read.touched for read in reads if not isinstance(read, ExtRead)
+                )
 
     def describe_inside_an_interrupt():
         def it_revives_an_old_HandlerRaised_in_the_value(client_serde):

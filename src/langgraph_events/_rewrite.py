@@ -26,10 +26,12 @@ if TYPE_CHECKING:
     from langgraph_events._revival import RevivedRaw, UnjudgedLoss, ValueJudgment
     from langgraph_events.serde._jsonplus import (
         DecodedValue,
+        EventRead,
         NamespaceAwareSerde,
         StoredRead,
         UnrevivedIdentity,
     )
+    from langgraph_events.serde._values import ValueRead
 
 _INTERRUPT_CHANNEL = "__interrupt__"
 """The pending-write channel the rewrite writes back in place."""
@@ -202,11 +204,19 @@ def validate_drop(
     return tuple(classes)
 
 
-def _migrated_pairs(reads: Sequence[StoredRead]) -> tuple[tuple[str, str], ...]:
+def _records(reads: Iterable[StoredRead]) -> list[EventRead | ValueRead]:
+    """Each read of a stored record. An ext record read only groups the
+    value reads before it."""
+    from langgraph_events.serde._values import ExtRead  # noqa: PLC0415
+
+    return [read for read in reads if not isinstance(read, ExtRead)]
+
+
+def _migrated_pairs(reads: Iterable[StoredRead]) -> tuple[tuple[str, str], ...]:
     """The touched records as ``(stored, live)`` labels, deduped in read
     order."""
     pairs: list[tuple[str, str]] = []
-    for read in reads:
+    for read in _records(reads):
         pair = (Identity(*read.stored).label, Identity(*read.resolved).label)
         if read.touched and pair not in pairs:
             pairs.append(pair)
@@ -337,7 +347,7 @@ def plan_thread(
     from langgraph_events._revival import judge_values  # noqa: PLC0415
     from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
 
-    reads = [record for _value, records in decoded for record in records]
+    reads = _records(record for _value, records in decoded for record in records)
     pairs = _migrated_pairs(reads)
     judgment = ThreadRewrite(thread_id, "refused")
     values: dict[str, Any] = tup.checkpoint["channel_values"]
@@ -576,7 +586,7 @@ def _write_problem(
     an ``events`` entry. A position in the write then names another event.
     """
     dropped = {(cls.__module__, cls.__qualname__) for cls in drop}
-    for read in records:
+    for read in _records(records):
         if read.resolved in dropped:
             return f"holds {Identity(*read.resolved).label}, a class in drop"
         if read.touched:

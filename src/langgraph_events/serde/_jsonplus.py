@@ -78,6 +78,7 @@ from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
 from langgraph_events.serde._stored import StoredValue, same_stored_value  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
+    ExtRead,
     FieldsNotStoredError,
     ValueRead,
     ValueReader,
@@ -153,10 +154,9 @@ class EventRead(NamedTuple):
     nested: int
 
 
-StoredRead = EventRead | ValueRead
-
-
-"""One stored record that a read met: an event or a recorded value."""
+StoredRead = EventRead | ValueRead | ExtRead
+"""One stored record that a read met: an event, a recorded value, or the
+ext record that holds recorded values."""
 
 DecodedValue = tuple[object, tuple[StoredRead, ...]]
 """One value that ``loads_typed`` returned, and the :data:`StoredRead` of
@@ -829,7 +829,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         of the ``with`` block.
 
         Yields a collector of :data:`StoredRead` entries. There is one
-        :class:`ValueRead` per named record of any class, and one
+        :class:`ValueRead` per named record of any class, one
+        :class:`ExtRead` after the value records of each ext record, and one
         :class:`EventRead` per stored ``EXT_NAMESPACE_AWARE_EVENT`` record
         that revived, wherever the record sat in the blob. A record that degraded to an
         :class:`UnrevivedIdentity` is not collected. The ``touched`` flag

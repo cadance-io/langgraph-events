@@ -510,15 +510,6 @@ type ValueReadError = TransformError | FieldsNotStoredError
 """Why a read of a value record with a transform fails."""
 
 
-class ExtResult(NamedTuple):
-    """What LangGraph returned for one ext record that a read met at the top
-    level of the hook, and the count of the value records that the ext
-    record holds, itself included."""
-
-    value: object
-    records: int
-
-
 class ValueRead(NamedTuple):
     """One named record that a read met in the stored bytes. *record* is the
     record after every value migration."""
@@ -527,9 +518,6 @@ class ValueRead(NamedTuple):
     record: StoredValue
     reshaped: tuple[bytes, bytes] | None = None
     """The packed fields before and after a transform that changed bytes."""
-    ext: ExtResult | None = None
-    """Set on the last value record of each ext record at the top level of
-    the hook. The other records of that ext record come just before it."""
 
     @property
     def resolved(self) -> tuple[str, str]:
@@ -552,6 +540,15 @@ class ValueRead(NamedTuple):
     def body(self) -> bytes:
         """The stored record without its ``module`` and ``name``."""
         return ormsgpack.packb([self.record.fields, *self.record.tail], option=_option)
+
+
+class ExtRead(NamedTuple):
+    """One ext record that a read met at the top level of the hook: what
+    LangGraph returned for it, and the read of each value record that it
+    holds, itself included. Those reads come just before it."""
+
+    value: object
+    records: tuple[ValueRead, ...]
 
 
 type _Step = Callable[[StoredValue], tuple[StoredValue, tuple[bytes, bytes] | None]]
@@ -603,7 +600,8 @@ class ValueReader:
 
         A transform receives the fields as LangGraph revives them, through
         *fallback*, because LangGraph wrote the value. With *reads*, each
-        named record is appended to it. Nothing is judged here."""
+        named record is appended to it, then one :class:`ExtRead`. Nothing
+        is judged here."""
         if not self.needles and reads is None:
             return fallback
 
@@ -618,8 +616,7 @@ class ValueReader:
             met: list[ValueRead] = []
             value = fallback(code, self._walk(code, data, met, migrate))
             if reads is not None and met:
-                met[-1] = met[-1]._replace(ext=ExtResult(value, len(met)))
-                reads.extend(met)
+                reads.extend((*met, ExtRead(value, tuple(met))))
             return value
 
         return read

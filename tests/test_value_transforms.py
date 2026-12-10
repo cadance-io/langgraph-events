@@ -37,6 +37,7 @@ from langgraph_events.serde import (
     split_event,
     transform_fields,
 )
+from langgraph_events.serde._values import ExtRead
 from langgraph_events.serde.migrations import (
     Invocation,
     Migration,
@@ -310,7 +311,7 @@ def _untouched(data: tuple[str, bytes]) -> bool:
     serde = _serde()
     with serde.record_reads() as reads:
         serde.loads_typed(data)
-    return not any(read.touched for read in reads)
+    return not any(read.touched for read in reads if not isinstance(read, ExtRead))
 
 
 def _written_in_a_fresh_process(seed: int) -> bytes:
@@ -379,7 +380,7 @@ def _retyped_read_is_touched(retype: Callable[[Any], Any], stored: object) -> bo
     )
     with serde.record_reads() as reads:
         serde.loads_typed(serde.dumps_typed(Retyped(stored)))
-    return any(read.touched for read in reads)
+    return any(read.touched for read in reads if not isinstance(read, ExtRead))
 
 
 @on(Asked)
@@ -714,7 +715,7 @@ def describe_a_transform_that_only_retypes_a_field():
             value = serde.loads_typed(data).value
 
         assert (type(value), value) == (type(expected), expected)
-        assert any(read.touched for read in reads)
+        assert any(read.touched for read in reads if not isinstance(read, ExtRead))
 
 
 class Flagged(IntegrationEvent):
