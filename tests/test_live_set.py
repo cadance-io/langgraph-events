@@ -27,8 +27,14 @@ from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from test_rewrite_store import _settled_drop_pair
 
-from langgraph_events import EventGraph, RewriteReport, ThreadRewrite, ValueJudgment
-from langgraph_events._revival import ConstructorRaised, RevivedRaw
+from langgraph_events import (
+    ConstructorRaised,
+    EventGraph,
+    RevivedRaw,
+    RewriteReport,
+    ThreadRewrite,
+    ValueJudgment,
+)
 from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.serde.migrations import (
     BackupOutcome,

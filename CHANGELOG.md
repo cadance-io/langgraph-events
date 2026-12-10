@@ -28,6 +28,7 @@ Each row is one breaking change.
 - A `rewrite` plan refuses a thread that holds a value whose write raises, because no rule can tell whether the write keeps its class names. The reason starts with `no rule can tell whether a write keeps the class names of`, and the output adds `not verified: <class>: <reason>`. `ValueJudgment.unjudged` holds these values. Before, the plan reported each class of such a value as `reads as raw data`.
 - A `rewrite` plan names each class that a migration rewrites, for example `t1: needs a rewrite, migrates myapp.order:Shipping`. `ThreadRewrite.migrated_label` holds the text.
 - When a plan refuses a thread and rewrites another, the output says that the rewrite skips the refused thread.
+- `langgraph_events` exports `RevivedRaw`, `ValidationFailed`, `ValidationIssue`, `ConstructorRaised` and `UnjudgedLoss`, the types that `ValueJudgment` holds. `langgraph_events.serde.migrations` exports `NoValueChangeRefusedError`, which `update_baseline()` raises.
 - `UnrevivedIdentity.cause` holds the error of the read. A refused thread whose history names such an identity gives the error in its reason.
 
 ### Changed

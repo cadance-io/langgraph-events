@@ -669,6 +669,9 @@ def update_baseline(
             that the committed baseline records left the code.
         ValueFieldsUnrecordedError: when the committed baseline records no
             value field and *no_value_change* is false.
+        NoValueChangeRefusedError: when *no_value_change* is true, and the
+            update adds a value transform or a value move, or the committed
+            baseline records no migration and the code holds one.
     """
     code = target.snapshot()
     committed = Baseline.read(target.baseline)

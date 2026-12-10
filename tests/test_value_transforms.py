@@ -28,7 +28,16 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer, _option
 
-from langgraph_events import EventGraph, IntegrationEvent, ValueJudgment, on
+from langgraph_events import (
+    EventGraph,
+    IntegrationEvent,
+    RevivedRaw,
+    UnjudgedLoss,
+    ValidationFailed,
+    ValidationIssue,
+    ValueJudgment,
+    on,
+)
 from langgraph_events.serde import (
     NamespaceAwareSerde,
     UnreachableMigrationWarning,
@@ -42,6 +51,7 @@ from langgraph_events.serde.migrations import (
     Migration,
     MigrationTarget,
     MoveValue,
+    NoValueChangeRefusedError,
     SurvivedRelease,
     UnrevivableValue,
     ValueFieldsUnrecordedError,
@@ -557,9 +567,12 @@ def describe_the_rewrite():
             report = store.plan_rewrite(thread_ids=["t1"])
 
             assert report.threads[0].status == "refused"
-            assert [str(raw) for raw in report.threads[0].values.raw] == [
-                f"{_HERE}:Inner: amount: missing"
-            ]
+            assert report.threads[0].values.raw == (
+                RevivedRaw(
+                    f"{_HERE}:Inner",
+                    ValidationFailed((ValidationIssue(("amount",), "missing"),)),
+                ),
+            )
             assert (
                 f"  t1: refused, {_HERE}:Inner: amount: missing revives raw. "
             ) in str(report)
@@ -987,6 +1000,12 @@ def describe_a_plan_of_a_pydantic_value():
                 )
 
                 assert thread.reason.startswith("no rule can tell whether a write")
+                assert thread.values.unjudged == (
+                    UnjudgedLoss(
+                        (f"{temp_module.__name__}:_Formatted",),
+                        "a write of the revived value raises TypeError",
+                    ),
+                )
                 assert thread.value_lines == (
                     f"  t1: not verified: {temp_module.__name__}:_Formatted: a "
                     f"write of the revived value raises TypeError",
@@ -2092,7 +2111,9 @@ def describe_the_gate_on_value_fields():
                 path.write_text(json.dumps({"version": 5, **raw}))
                 target = MigrationTarget(graph=_graph, baseline=path)
 
-                with pytest.raises(ValueError, match="--no-value-change") as raised:
+                with pytest.raises(
+                    NoValueChangeRefusedError, match="--no-value-change"
+                ) as raised:
                     update_baseline(target, no_value_change=True)
 
                 assert f"transform {_HERE}:Change via {_HERE}:legacy_place" in str(
@@ -2131,7 +2152,9 @@ def describe_the_gate_on_value_fields():
                 path.write_text(json.dumps({"version": 3, "events": []}))
                 target = MigrationTarget(graph=_graph, baseline=path)
 
-                with pytest.raises(ValueError, match="--no-value-change") as raised:
+                with pytest.raises(
+                    NoValueChangeRefusedError, match="--no-value-change"
+                ) as raised:
                     update_baseline(target, no_value_change=True)
 
                 assert "version 3 records no migration" in str(raised.value)

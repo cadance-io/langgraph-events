@@ -83,7 +83,14 @@ from langgraph_events._reducer import (
 )
 from langgraph_events._reflection import QueryTool, Reflection
 from langgraph_events._retry import RetryPolicy
-from langgraph_events._revival import ValueJudgment
+from langgraph_events._revival import (
+    ConstructorRaised,
+    RevivedRaw,
+    UnjudgedLoss,
+    ValidationFailed,
+    ValidationIssue,
+    ValueJudgment,
+)
 from langgraph_events._rewrite import RewriteReport, ThreadRewrite
 from langgraph_events._run_signals import ResumeStoppedError
 from langgraph_events._services import RunScoped
@@ -132,6 +139,7 @@ __all__ = [
     "Command",
     "CommandChainWarning",
     "CommandPrivacyError",
+    "ConstructorRaised",
     "Derived",
     "Dismissed",
     "DomainEvent",
@@ -173,6 +181,7 @@ __all__ = [
     "ResumeStoppedError",
     "Resumed",
     "RetryPolicy",
+    "RevivedRaw",
     "RewriteReport",
     "RunPaused",
     "RunPausedOnDeadline",
@@ -186,9 +195,12 @@ __all__ = [
     "SystemEvent",
     "SystemPromptSet",
     "ThreadRewrite",
+    "UnjudgedLoss",
     "UnknownCause",
     "Unresumable",
     "UnresumableError",
+    "ValidationFailed",
+    "ValidationIssue",
     "ValueJudgment",
     "aemit_custom",
     "aemit_state_snapshot",
