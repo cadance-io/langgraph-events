@@ -119,6 +119,12 @@ def _is_pydantic_model(tp: object) -> TypeGuard[type]:
     )
 
 
+def _is_root_model(tp: object) -> bool:
+    """*tp* is a pydantic ``RootModel``, which stores its root value with
+    no field names."""
+    return bool(getattr(tp, "__pydantic_root_model__", False))
+
+
 def _enclosing_names(cls: type) -> dict[str, Any]:
     """Names visible from *cls*'s enclosing class bodies, outermost first.
 
@@ -342,13 +348,22 @@ class ValueScope:
             if not issubclass(cls, (Event, Namespace))
         ]
 
-    def refuse_unplaced(self, value_transforms: Collection[tuple[str, str]]) -> None:
-        """Raise when a pydantic dump holds a class with a transform, and the
-        named record whose dump holds it has no transform of its own.
+    def refuse_transforms(
+        self, value_transforms: Mapping[tuple[str, str], TransformFields]
+    ) -> None:
+        """Raise ``ValueError`` for each value transform that no read can run.
 
-        The dump stores the class as plain data with no name, so the read
-        cannot find it. Only the transform of the record can reshape it.
+        An enum and a pydantic root model store no field names. A pydantic
+        dump stores a class as plain data with no name, so only the
+        transform of the named record that holds the dump can reshape it.
         """
+        for key, op in value_transforms.items():
+            _refuse_fieldless_value(self.classes[ValueIdentity(*key)], op)
+        self._refuse_unplaced(value_transforms)
+
+    def _refuse_unplaced(self, value_transforms: Collection[tuple[str, str]]) -> None:
+        """Raise when a pydantic dump holds a class with a transform, and the
+        named record whose dump holds it has no transform of its own."""
         transformed = {self.classes[ValueIdentity(*key)] for key in value_transforms}
         transformed.update(c for c in self.dumped_in if _TRANSFORM_ATTR in c.__dict__)
         for value in sorted(transformed, key=lambda c: c.__qualname__):
@@ -365,6 +380,25 @@ class ValueScope:
                     f"{value.__qualname__} on fields{at}, a plain dict, or on "
                     f"each dict of it for a collection. {_RESHAPING_A_VALUE}"
                 )
+
+
+def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
+    """Raise when *value* stores no field names, so no transform can
+    reshape it: an enum stores its value only, and a pydantic root model
+    stores its root only."""
+    where = f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__}"
+    if issubclass(value, enum.Enum):
+        raise ValueError(
+            f"{where} is an enum. LangGraph stores a member by its value, with "
+            f"no field names, so a transform cannot reshape it. To replace a "
+            f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
+        )
+    if _is_root_model(value):
+        raise ValueError(
+            f"{where} is a pydantic root model. LangGraph stores its root "
+            f"value, with no field names, so a transform cannot reshape it. "
+            f"Put the transform on the class that holds it. {_RESHAPING_A_VALUE}"
+        )
 
 
 def _refuse_event_decorators(value: type, where: str) -> None:

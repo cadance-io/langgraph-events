@@ -726,6 +726,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
             scope,
             values=value_scope.classes,
         )
+        value_scope.refuse_transforms(client.value_transform_table)
         if legacy_write:
             client.refuse_legacy_write()
         self._client_tables = client
@@ -737,7 +738,6 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # key set: the identities revivable with no migration at all.
         self._scope = scope
         self._value_scope = value_scope
-        value_scope.refuse_unplaced(client.value_transform_table)
         self._value_reader = ValueReader.build(
             client.value_move_table, client.value_transform_table
         )

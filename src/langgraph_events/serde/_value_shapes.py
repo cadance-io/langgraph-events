@@ -21,10 +21,10 @@ from langgraph_events.serde._values import (
     StoredFields,
     _annotation_types,
     _is_pydantic_model,
+    _is_root_model,
     _is_value_class,
     _value_field_hints,
 )
-from langgraph_events.serde.migrations._core import _is_root_model
 
 _OPTIONS = "|"
 """The template key of the options of one place. No field has this name."""
