@@ -1211,10 +1211,13 @@ def describe_rewrite_accept():
 
                 assert code == 0
                 assert capsys.readouterr().out == (
-                    "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
-                    "1 unchanged, 0 refused)\n"
+                    "lge rewrite: accepted, clean (--accept rewrite --accept "
+                    "raw-revive; last plan: 1 thread, 0 rewrite, 1 unchanged, "
+                    "0 refused)\n"
                     f"  t1: revives raw, accepted: {__name__}:_StrictPair: "
                     f"t: tuple_type\n"
+                    "  Each later plan refuses these values again, unless it gets "
+                    "--accept raw-revive too.\n"
                 )
 
     def when_accept_names_two_verdicts():

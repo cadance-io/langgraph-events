@@ -587,6 +587,10 @@ def describe_LiveSetOutcome():
                     "transform convert the value, or relax the constraint."
                 ) in text
                 assert "pass --accept raw-revive" in text
+                assert (
+                    "Each later plan refuses the value again, unless it gets "
+                    "--accept raw-revive too."
+                ) in text
 
             def with_an_accepted_raw_revive():
                 def it_prints_no_remedy():
@@ -601,6 +605,38 @@ def describe_LiveSetOutcome():
                     text = outcome.render(Invocation("app:target"), "fp")
 
                     assert "A value revives raw when" not in text
+
+            def with_an_accepted_raw_revive_and_a_clean_last_plan():
+                def it_names_the_accept_and_that_later_plans_need_it():
+                    raw = ValueJudgment(
+                        raw=(RevivedRaw("m:A", ConstructorRaised("E")),)
+                    )
+                    last = (ThreadRewrite("t1", "unchanged", values=raw),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                    assert lines[0].startswith(
+                        "lge rewrite: accepted, clean (--accept raw-revive; last plan:"
+                    )
+                    assert lines[-1] == (
+                        "  Each later plan refuses these values again, unless it "
+                        "gets --accept raw-revive too."
+                    )
+
+            def with_the_flag_and_no_raw_value():
+                def it_reads_clean():
+                    last = (ThreadRewrite("t1", "unchanged", values=ValueJudgment()),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    text = outcome.render(Invocation("app:target"), "fp")
+
+                    assert text.startswith("lge rewrite: clean (last plan:")
+                    assert "later plan" not in text
 
         def when_the_plans_accept_a_raw_revive():
             def it_keeps_the_accept_in_the_next_command():

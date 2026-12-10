@@ -959,6 +959,24 @@ def describe_a_plan_of_a_pydantic_value():
                     f"  t1: revives raw, accepted: {label}: t: tuple_type",
                 )
 
+            def when_a_later_plan_runs():
+                def without_the_flag():
+                    def it_refuses_the_thread_again(temp_module: types.ModuleType):
+                        _bind(temp_module, _StrictTuple)
+                        saver = MemorySaver()
+                        saver.serde = NamespaceAwareSerde(events=[Holds])
+                        graph = EventGraph([_on_holds], checkpointer=saver)
+                        graph.invoke(
+                            Holds(value=_StrictTuple(t=(1, 2))), config=_cfg("t1")
+                        )
+                        graph.event_store.rewrite_store(
+                            thread_ids=["t1"], accept_raw_revive=True
+                        )
+
+                        later = graph.event_store.plan_rewrite(thread_ids=["t1"])
+
+                        assert later.threads[0].status == "refused"
+
             def it_still_refuses_a_value_that_no_write_can_store(
                 temp_module: types.ModuleType,
             ):

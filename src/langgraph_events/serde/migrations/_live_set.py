@@ -92,8 +92,9 @@ _RAW_REVIVE_REMEDY = (
     "the class. If a stored value breaks a constraint of the class, make the "
     "transform convert the value, or relax the constraint. If the class "
     "revives raw by its own design, fix the class. Then rerun, or pass "
-    "--accept raw-revive to keep the raw value. See 'Reshaping the fields of a "
-    "value class' in docs/event-migrations.md."
+    "--accept raw-revive to keep the raw value. Each later plan refuses the "
+    "value again, unless it gets --accept raw-revive too. See 'Reshaping the "
+    "fields of a value class' in docs/event-migrations.md."
 )
 """The remedy of each thread that a raw value refuses, printed once."""
 
@@ -179,7 +180,10 @@ class LiveSetOutcome:
         that the rewrite drops, with its count of events. The next command is
         printed when the last plan reads a checkpoint as a rewrite, and the
         verdict is not accepted or the passes ran out. A refused
-        checkpoint needs the action that its reason names first.
+        checkpoint needs the action that its reason names first. When the
+        last plan holds a raw value that the run accepted, the head names
+        each ``--accept`` word, also for a clean plan, and a last note says
+        that each later plan needs ``--accept raw-revive`` too.
         """
         head = self.final.summary
         damaged = dict.fromkeys(
@@ -188,7 +192,10 @@ class LiveSetOutcome:
             for t in report.threads
             for line in t.value_lines
         )
-        if self.clean:
+        raw_accepted = self.accept_raw_revive and any(
+            t.values is not None and t.values.raw for t in self.final.threads
+        )
+        if self.clean and not raw_accepted:
             return "\n".join((f"lge rewrite: clean (last plan: {head})", *damaged))
         accepted = self.accepted(accept)
         if accepted:
@@ -219,6 +226,11 @@ class LiveSetOutcome:
             t.values is not None and t.values.raw for t in self.final.refused
         ):
             lines.append(f"  {_RAW_REVIVE_REMEDY}")
+        if raw_accepted:
+            lines.append(
+                f"  Each later plan refuses these values again, unless it gets "
+                f"--accept {RAW_REVIVE} too."
+            )
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
                 noun = "pass" if len(self.passes) == 1 else "passes"
