@@ -1636,6 +1636,38 @@ def describe_the_gate_on_a_pydantic_dump():
                 ) in _error(report)
                 assert "Product" not in _error(report)
 
+    def when_a_stored_tag_names_no_option():
+        def it_reports_the_tag(tmp_path: Path, temp_module: types.ModuleType):
+            holder = _lines_holder(temp_module, Discount)
+            gone = {"kind": "voucher", "amount": None}
+
+            report = _check_value(tmp_path, holder, {"lines": [gone]})
+
+            assert "lines[]: no option accepts the tag 'voucher'" in _error(report)
+
+        def it_is_a_value_that_pydantic_refuses(temp_module: types.ModuleType):
+            holder = _lines_holder(temp_module, Discount)
+
+            with pytest.raises(pydantic.ValidationError):
+                holder.model_validate({"lines": [{"kind": "voucher", "amount": 1}]})
+
+    def when_a_stored_tag_differs_from_the_tag_of_its_class():
+        def it_reports_the_tag(tmp_path: Path, temp_module: types.ModuleType):
+            holder = pydantic.create_model("Holder", line=(Discount, ...))
+            _bind(temp_module, holder)
+            other = {"kind": "voucher", "amount": None}
+
+            report = _check_value(tmp_path, holder, {"line": other})
+
+            assert (
+                "line.kind holds the tag 'voucher', and its annotation accepts only "
+                "'discount'"
+            ) in _error(report)
+
+        def it_is_a_value_that_pydantic_refuses():
+            with pytest.raises(pydantic.ValidationError):
+                Discount.model_validate({"kind": "voucher", "amount": 1})
+
     def when_the_place_cannot_be_judged():
         def it_names_the_place(tmp_path: Path, temp_module: types.ModuleType):
             @transform_fields(keep_fields)

@@ -187,6 +187,14 @@ class Leaf(Place):
         return self.sample
 
     def problems(self, data: object, path: str) -> list[Problem]:
+        if self.tag is not None and data is not None and data != self.tag:
+            return [
+                Problem(
+                    "fields",
+                    f"{path} holds the tag {data!r}, and its annotation accepts "
+                    f"only {self.tag!r}",
+                )
+            ]
         return _misfit(data, path) if self.scalar else []
 
 
@@ -211,18 +219,26 @@ class Model(Place):
             self.cls, data, path
         )
 
+    def held_tags(self, data: object) -> list[str]:
+        """Each tag field of this class that *data* holds, in name order."""
+        if not isinstance(data, dict):
+            return []
+        return sorted(
+            name
+            for name, place in _field_places(self.cls).items()
+            if isinstance(place, Leaf) and place.tag is not None and name in data
+        )
+
     def tagged_as(self, data: object) -> bool:
         """*data* holds a tag field of this class, and each tag field that
         it holds has the tag of this class."""
-        if not isinstance(data, dict):
-            return False
-        tags = {
-            name: place.tag
-            for name, place in _field_places(self.cls).items()
-            if isinstance(place, Leaf) and place.tag is not None
-        }
-        held = tags.keys() & data.keys()
-        return bool(held) and all(data[name] == tags[name] for name in held)
+        held = self.held_tags(data)
+        places = _field_places(self.cls)
+        return bool(held) and all(
+            typing.cast("dict[str, Any]", data)[name]
+            == typing.cast("Leaf", places[name]).tag
+            for name in held
+        )
 
 
 @dataclass(frozen=True)
@@ -309,7 +325,12 @@ class OneOf(Place):
         return kept[0] if len(kept) == 1 else {_OPTIONS: kept}
 
     def problems(self, data: object, path: str) -> list[Problem]:
-        tagged = [o for o in self.options if isinstance(o, Model) and o.tagged_as(data)]
+        models = [o for o in self.options if isinstance(o, Model)]
+        tagged = [o for o in models if o.tagged_as(data)]
+        held = next((tags for o in models if (tags := o.held_tags(data))), [])
+        if held and not tagged:
+            tag = typing.cast("dict[str, Any]", data)[held[0]]
+            return [Problem("fields", f"{path}: no option accepts the tag {tag!r}")]
         results = [option.problems(data, path) for option in tagged or self.options]
         # The fitting kind first, so a message names fields, not the kind.
         return [] if [] in results else max(results, key=_names_fields)
