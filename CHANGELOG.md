@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `unrevivable-value` finding for a shape that does not fit asks to add or fix `@transform_fields` on the live class, then to run `check`. Before, it asked to fix the class or the allowlist, then to run `baseline update`.
 - An `unrevivable-value` finding says that a transform must accept `None` only when the gate sent `None`.
 - The serde reaches a value class under a `NewType`, and the `revive` rule judges its place in a pydantic dump. Before, the gate did not judge the place and did not print it as `not verified`.
+- An `unrevivable-value` finding gives one line for each cause, with the stored value that the rule sent. Before, it gave the first failure only, and it printed the recorded template with its `"|"` union key.
 - A tuple with another count of items gives `<place> holds 3 items, and its annotation holds 2`. Before, the message said that the annotation does not accept a list.
 - A value shape holds the options of a union in one order. So a new order of the union in the annotation does not give `baseline-stale`. A read of a baseline file puts the options in that order too.
 

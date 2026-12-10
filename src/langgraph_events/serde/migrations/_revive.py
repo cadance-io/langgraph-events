@@ -9,6 +9,7 @@ import annotationlib
 import dataclasses
 import enum
 import inspect
+import json
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -149,7 +150,8 @@ def value_shape_failure(
 ) -> str | None:
     """Why a stored value of *identity* loses a field, or lacks a required
     one, when it revives as the live class *live*. ``None`` when each of
-    *shapes* passes.
+    *shapes* passes. Each cause gives one line, which names the first
+    payload that shows it.
 
     Each payload of each shape goes through the real read path, value moves
     and value transforms included. A payload of the live shape holds a
@@ -167,55 +169,66 @@ def value_shape_failure(
     """
     if issubclass(live, enum.Enum) or is_root_model(live):
         return None
-    serde = code.serde
     current = code.live_shape(live)
-    own = ValueIdentity(live.__module__, live.__name__)
+    found: dict[str, str] = {}
     for shape in sorted(shapes):
         sampled = shape == current.shape and bool(current.samples)
-        label = (
-            "a value that the current release writes"
-            if shape == current.shape
-            else f"a stored value of the recorded shape {shape.text}"
-        )
         payloads = (
             [_stored_form(sample) for sample in current.samples]
             if sampled
             else shape.payloads()
         )
         for payload in payloads:
-            try:
-                fields = _received_fields(
-                    serde, StoredValue.written(identity, live, payload)
-                )
-                again = _received_fields(serde, StoredValue.written(own, live, fields))
-            except Exception as exc:  # report every failure, do not abort the sweep
-                return (
-                    f"The read of {label} raised {type(exc).__name__}: "
-                    f"{str(exc).rstrip('.')}.{_none_hint(payload)}"
-                )
-            if sampled and not _same_fields(payload, fields):
-                return (
-                    f"A read of {label} changes it{_first_change(payload, fields)}. "
-                    f"The transform of {live.__qualname__} must return its input "
-                    f"unchanged when the input already has the live shape."
-                )
-            if not _same_fields(fields, again):
-                return (
-                    f"A second read of {label} changes it again"
-                    f"{_first_change(fields, again)}. The transform of "
-                    f"{live.__qualname__} must return its input unchanged when the "
-                    f"input already has the live shape."
-                )
-            problems = shape_problems(live, fields)
-            if problems:
-                return (
-                    f"After every migration, {label} does not fit: "
-                    f"{'. '.join(problems)}. LangGraph drops an unknown field "
-                    f"with no error. Make the transform of {live.__qualname__} "
-                    f"return the live fields at each place. See 'Reshaping the "
-                    f"fields of a value class' in docs/event-migrations.md."
-                )
-    return None
+            label = (
+                "a value that the current release writes"
+                if shape == current.shape
+                else f"a stored value {json.dumps(payload, sort_keys=True)}"
+            )
+            failure = _payload_failure(code, identity, live, payload, label, sampled)
+            if failure is not None:
+                found.setdefault(*failure)
+    return "\n".join(found.values()) or None
+
+
+def _payload_failure(
+    code: Snapshot,
+    identity: ValueIdentity,
+    live: type,
+    payload: Any,  # noqa: ANN401 - any stored fields
+    label: str,
+    sampled: bool,
+) -> tuple[str, str] | None:
+    """Why the read of one stored *payload* of *identity* fails, as a key
+    that is the same for the same cause, and the message. ``None`` when
+    the read passes. *sampled* says that the read must return the payload
+    unchanged."""
+    serde = code.serde
+    own = ValueIdentity(live.__module__, live.__name__)
+    remedy = (
+        f"The transform of {live.__qualname__} must return its input unchanged "
+        f"when the input already has the live shape."
+    )
+    try:
+        fields = _received_fields(serde, StoredValue.written(identity, live, payload))
+        again = _received_fields(serde, StoredValue.written(own, live, fields))
+    except Exception as exc:  # report every failure, do not abort the sweep
+        cause = f"{type(exc).__name__}: {str(exc).rstrip('.')}"
+        return cause, f"The read of {label} raised {cause}.{_none_hint(payload)}"
+    if sampled and not _same_fields(payload, fields):
+        change = _first_change(payload, fields)
+        return change, f"A read of {label} changes it{change}. {remedy}"
+    if not _same_fields(fields, again):
+        change = _first_change(fields, again)
+        return change, f"A second read of {label} changes it again{change}. {remedy}"
+    problems = ". ".join(shape_problems(live, fields))
+    if not problems:
+        return None
+    return problems, (
+        f"After every migration, {label} does not fit: {problems}. LangGraph "
+        f"drops an unknown field with no error. Make the transform of "
+        f"{live.__qualname__} return the live fields at each place. See "
+        f"'Reshaping the fields of a value class' in docs/event-migrations.md."
+    )
 
 
 def _same_fields(left: object, right: object) -> bool:

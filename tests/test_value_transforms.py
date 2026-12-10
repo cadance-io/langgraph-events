@@ -1655,6 +1655,32 @@ def describe_the_gate_on_a_pydantic_dump():
                 LiveShape.of(first).shape
             )
 
+    def when_two_options_of_a_recorded_union_do_not_fit():
+        def it_reports_each_payload_that_it_sent(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            holder = pydantic.create_model("Holder", held=(Inner | Plainer, ...))
+            _bind(temp_module, holder)
+            old = {"held": {"|": [{"total": None}, {"words": None}]}}
+
+            error = _error(_check_value(tmp_path, holder, old))
+
+            assert 'a stored value {"held": {"total": null}} does not fit' in error
+            assert 'a stored value {"held": {"words": null}} does not fit' in error
+            assert '"|"' not in error
+
+        def it_reports_one_cause_once(tmp_path: Path, temp_module: types.ModuleType):
+            holder = transform_fields(refuse_total)(
+                pydantic.create_model("Holder", held=(Inner | Plainer, ...))
+            )
+            _bind(temp_module, holder)
+            old = {"held": {"|": [{"total": None}, {"words": None}]}}
+
+            error = _error(_check_value(tmp_path, holder, old))
+
+            assert len(error.splitlines()) == 1
+            assert "raised ValueError" in error
+
     def when_a_tuple_holds_another_count_of_items():
         def it_reports_the_count(tmp_path: Path, temp_module: types.ModuleType):
             holder = pydantic.create_model("Holder", held=(tuple[Inner, int], ...))

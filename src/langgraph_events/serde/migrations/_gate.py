@@ -422,8 +422,10 @@ class UnrevivableValue:
                 f"Fix the class or the allowlist, then run: "
                 f"{invocation.baseline_update()}"
             )
+        first, *rest = self.error.splitlines()
         return (
-            f"A stored value of this identity does not revive. {self.error}",
+            f"A stored value of this identity does not revive. {first}",
+            *rest,
             remedy,
         )
 
