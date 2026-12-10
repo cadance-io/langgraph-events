@@ -2092,6 +2092,24 @@ def describe_the_gate_on_value_fields():
             )
             assert "update_baseline(target, no_value_change=True)" in lines[-2]
 
+        def with_the_flag():
+            def it_prints_each_live_shape_that_it_records(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                path = tmp_path / "b.json"
+                _bind(temp_module, pydantic.create_model("V", a=(int, ...)))
+                values = [{"module": temp_module.__name__, "name": "V"}]
+                raw = {"events": [], "migrations": [], "values": values}
+                path.write_text(json.dumps({"version": 5, **raw}))
+
+                changes = update_baseline(
+                    _values_target(path, temp_module.V), no_value_change=True
+                )
+
+                assert f'+ value {temp_module.__name__}:V shape {{"a": null}}' in (
+                    changes
+                )
+
         def without_the_flag():
             def it_refuses_an_update(tmp_path: Path):
                 path = tmp_path / "b.json"

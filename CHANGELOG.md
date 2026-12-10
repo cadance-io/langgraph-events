@@ -37,6 +37,7 @@ Each row is one breaking change.
 
 ### Fixed
 
+- `baseline update --no-value-change` on a file of version 1 to 5 prints `+ value <class> shape <shape>` for each live shape that it records. Before, it printed no line for these shapes, so the output did not show what the update recorded.
 - `baseline update` prints one line for a changed live shape of a value class: `~ value <class> live <old shape> -> <new shape>`. Before, it also printed `+ value <class> shape <new shape>`, which reads as a new class.
 - A `rewrite --apply` pass line names the refused threads that the pass skips, for example `pass 1 (skips 2 refused threads): ...`. Before, the line said `0 refused` while threads stayed refused.
 - A `rewrite` plan of a value that revives raw prints no `PydanticSerializationUnexpectedValue` warning. A rewrite under `accept_raw_revive=True` prints none either, also when it writes the accepted raw value back. The filter that hides the warning holds only while the rewrite encodes a value. So it does not hide a warning of other code, also when two rewrites run at the same time. Before, the plan and the rewrite wrote the raw value, and pydantic printed its stored data in the warning.
