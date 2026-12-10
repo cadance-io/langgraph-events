@@ -310,7 +310,8 @@ class Positions(Place):
 @dataclass(frozen=True)
 class OneOf(Place):
     """A union. Data that fits one option fits the union. When the data
-    holds the tag of an option, only each option with that tag is judged."""
+    holds the tag of an option, only each option with that tag is judged.
+    Otherwise each option with no tag field in the data is judged."""
 
     options: tuple[Place, ...]
 
@@ -327,11 +328,14 @@ class OneOf(Place):
     def problems(self, data: object, path: str) -> list[Problem]:
         models = [o for o in self.options if isinstance(o, Model)]
         tagged = [o for o in models if o.tagged_as(data)]
-        held = next((tags for o in models if (tags := o.held_tags(data))), [])
-        if held and not tagged:
+        untagged = [
+            o for o in self.options if not (isinstance(o, Model) and o.held_tags(data))
+        ]
+        if not tagged and not untagged:
+            held = next(tags for o in models if (tags := o.held_tags(data)))
             tag = typing.cast("dict[str, Any]", data)[held[0]]
             return [Problem("fields", f"{path}: no option accepts the tag {tag!r}")]
-        results = [option.problems(data, path) for option in tagged or self.options]
+        results = [option.problems(data, path) for option in tagged or untagged]
         # The fitting kind first, so a message names fields, not the kind.
         return [] if [] in results else max(results, key=_names_fields)
 

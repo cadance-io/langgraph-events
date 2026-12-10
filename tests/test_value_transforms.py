@@ -844,19 +844,35 @@ def describe_a_plan_of_a_pydantic_value():
             assert thread.reason.startswith(f"{label}: {cause} revives raw. ")
             assert "pass --accept raw-revive" in thread.reason
 
-        def and_the_caller_accepts_a_raw_revive():
-            @_cases
+        def with_an_accepted_raw_revive():
             def it_plans_the_thread_and_names_the_value(
-                temp_module: types.ModuleType, stored: pydantic.BaseModel, cause: str
+                temp_module: types.ModuleType,
             ):
-                _bind(temp_module, type(stored))
+                _bind(temp_module, _StrictTuple)
 
-                thread = _plan_value(temp_module, stored, accept_raw_revive=True)
+                thread = _plan_value(
+                    temp_module, _StrictTuple(t=(1, 2)), accept_raw_revive=True
+                )
 
-                label = f"{temp_module.__name__}:{type(stored).__name__}"
+                label = f"{temp_module.__name__}:_StrictTuple"
                 assert thread.status == "unchanged"
                 assert thread.value_lines == (
-                    f"  t1: revives raw, accepted: {label}: {cause}",
+                    f"  t1: revives raw, accepted: {label}: t: tuple_type",
+                )
+
+            def it_still_refuses_a_value_that_no_write_can_store(
+                temp_module: types.ModuleType,
+            ):
+                _bind(temp_module, _Formatted)
+
+                thread = _plan_value(
+                    temp_module, _Formatted(amount=1000), accept_raw_revive=True
+                )
+
+                assert thread.reason.startswith("cannot encode the value")
+                assert thread.value_lines == (
+                    f"  t1: not verified: {temp_module.__name__}:_Formatted: a "
+                    f"write of the revived value raises TypeError",
                 )
 
     def when_a_stale_value_breaks_a_constraint():
@@ -2040,6 +2056,37 @@ def describe_the_gate_on_a_pydantic_dump():
 
             with pytest.raises(pydantic.ValidationError):
                 holder.model_validate({"lines": [{"kind": "voucher", "amount": 1}]})
+
+        def with_an_option_whose_tag_field_holds_any_str():
+            class Tagged(pydantic.BaseModel):
+                kind: Literal["a"] = "a"
+                x: int
+
+            class Open(pydantic.BaseModel):
+                kind: str
+                y: int
+
+            def it_passes_the_unchanged_code(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                holder = pydantic.create_model("Holder", item=(Tagged | Open, ...))
+                _bind(temp_module, Tagged, Open, holder)
+
+                def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                    saver.serde = _serde(values=[holder])
+                    return EventGraph([_on_asked], checkpointer=saver)
+
+                target = MigrationTarget(graph=graph, baseline=tmp_path / "b.json")
+                update_baseline(target)
+
+                assert _error(check(target)) == ""
+
+            def it_is_a_value_that_pydantic_accepts():
+                holder = pydantic.create_model("Holder", item=(Tagged | Open, ...))
+
+                held = holder.model_validate({"item": {"kind": "custom", "y": 1}})
+
+                assert held.item == Open(kind="custom", y=1)
 
     def when_a_stored_tag_differs_from_the_tag_of_its_class():
         def it_reports_the_tag(tmp_path: Path, temp_module: types.ModuleType):
