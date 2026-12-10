@@ -95,7 +95,7 @@ from langgraph_events.serde.migrations._core import (  # noqa: E402
     _flatten_and_validate,
     _init_fields,
     _resolve_identity,
-    _unreachable_migrate_from_siblings,
+    _unreached_decorated_classes,
 )
 from langgraph_events.serde.migrations._value_shapes import (  # noqa: E402
     LiveShape,
@@ -735,7 +735,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         self._record_depth = 0
         self._reads: list[StoredRead] | None = None
         self._decoded: list[DecodedValue] | None = None
-        for cls in _unreachable_migrate_from_siblings(scope):
+        for cls in _unreached_decorated_classes(scope):
             warn_user(
                 f"{cls.__qualname__} is decorated with @migrate_from, but "
                 f"this serde's namespaces=/events= never reaches it — its "

@@ -2108,7 +2108,7 @@ def _collect_decorated_migrations(
     return tuple(out), oldest_historic, scope
 
 
-def _unreachable_migrate_from_siblings(
+def _unreached_decorated_classes(
     scope: Collection[tuple[str, str]],
     *,
     marker: str = _MIGRATE_FROM_ATTR,

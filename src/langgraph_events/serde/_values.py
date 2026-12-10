@@ -42,7 +42,7 @@ from langgraph_events.serde.migrations._core import (
     TransformFields,
     ValueIdentity,
     _transform_kwargs,
-    _unreachable_migrate_from_siblings,
+    _unreached_decorated_classes,
     live_value_class,
 )
 
@@ -390,7 +390,7 @@ def _unreached(
     return tuple(
         sorted(
             ValueIdentity(cls.__module__, cls.__name__)
-            for cls in _unreachable_migrate_from_siblings(
+            for cls in _unreached_decorated_classes(
                 known, marker=marker, modules=modules
             )
             if not issubclass(cls, (Event, Namespace))
