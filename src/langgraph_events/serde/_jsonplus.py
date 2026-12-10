@@ -78,9 +78,7 @@ from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
 from langgraph_events.serde._stored import (  # noqa: E402
     StoredValue,
-    no_stored_data_in_warnings,
     same_stored_value,
-    writes_accepted_raw_values,
 )
 from langgraph_events.serde._values import (  # noqa: E402
     ExtRead,
@@ -378,17 +376,14 @@ def _same_kwargs(left: dict[str, Any], right: dict[str, Any]) -> bool:
     one msgpack array.
 
     A value that does not encode makes the kwargs differ. The rewrite
-    then refuses the record when it encodes the value. Only a rewrite plan
-    compares kwargs, so pydantic gets no warning to print: a raw value
-    warns with its stored data.
+    then refuses the record when it encodes the value.
     """
     default = _make_default(False, {}, [])
     try:
-        with no_stored_data_in_warnings():
-            return same_stored_value(
-                ormsgpack.packb(left, default=default, option=_option),
-                ormsgpack.packb(right, default=default, option=_option),
-            )
+        return same_stored_value(
+            ormsgpack.packb(left, default=default, option=_option),
+            ormsgpack.packb(right, default=default, option=_option),
+        )
     except TypeError:
         return False
 
@@ -949,8 +944,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         refusals: list[str] = []
         default = _make_default(self.legacy_write, self._oldest_historic, refusals)
         try:
-            with no_stored_data_in_warnings(active=writes_accepted_raw_values()):
-                return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
+            return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
         except ormsgpack.MsgpackEncodeError as exc:
             if refusals:
                 raise ValueError(refusals[-1]) from exc

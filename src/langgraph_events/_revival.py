@@ -16,10 +16,7 @@ from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
 
 from langgraph_events._identity import Identity
 from langgraph_events.serde._jsonplus import EventRead
-from langgraph_events.serde._stored import (
-    is_pydantic_model,
-    no_stored_data_in_warnings,
-)
+from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import ExtRead
 
 if TYPE_CHECKING:
@@ -181,14 +178,12 @@ def judge_values(
         index -= 1
         read = records[index]
         if isinstance(read, ExtRead):
-            found = tuple(_raw_revives(read, fallback))
-            with no_stored_data_in_warnings(active=bool(found)):
-                loss = _lost(read.records, read.value, serde, fallback)
+            loss = _lost(read.records, read.value, serde, fallback)
             if isinstance(loss, UnjudgedLoss):
                 unjudged.append(loss)
             else:
                 lost.extend(loss)
-            raw.extend(found)
+            raw.extend(_raw_revives(read, fallback))
             index -= len(read.records)
         elif isinstance(read, EventRead) and read.resolved in drop_identities:
             index -= read.nested

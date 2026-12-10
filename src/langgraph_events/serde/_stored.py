@@ -1,11 +1,8 @@
 """The stored form of a named record that LangGraph writes, and the
 compare of two stored payloads by value and type."""
 
-import contextlib
 import struct
-import warnings
-from contextvars import ContextVar
-from typing import TYPE_CHECKING, NamedTuple, TypeGuard
+from typing import NamedTuple, TypeGuard
 
 import ormsgpack
 from langgraph.checkpoint.serde.jsonplus import (
@@ -18,9 +15,6 @@ from langgraph.checkpoint.serde.jsonplus import (
 )
 
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 _NAMED_RECORD_CODES = frozenset(
     {
@@ -35,44 +29,6 @@ _NAMED_RECORD_CODES = frozenset(
 """The ext codes whose payload starts ``[module, name, ...]`` and whose name
 can revive a class. A method record is absent: LangGraph allows only
 ``datetime.datetime.fromisoformat``, so a subclass name holds no fact."""
-
-
-@contextlib.contextmanager
-def no_stored_data_in_warnings(*, active: bool = True) -> Iterator[None]:
-    """Ignore, when *active*, the warning that pydantic gives when it
-    writes a field whose value is not of its type, for example in a raw
-    value. The warning holds the stored value. The filter is process-wide
-    while the block runs, so the block must not hold an ``await``. When
-    not *active*, the block does not touch the filters."""
-    if not active:
-        yield
-        return
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "Pydantic serializer warnings", UserWarning)
-        yield
-
-
-_WRITES_ACCEPTED_RAW: ContextVar[bool] = ContextVar(
-    "writes_accepted_raw", default=False
-)
-
-
-@contextlib.contextmanager
-def writing_accepted_raw_values(*, active: bool) -> Iterator[None]:
-    """State, when *active*, that a write in this context can hold a raw
-    value that the caller accepted. Each asyncio task and each thread has
-    its own state, so the block can hold an ``await``."""
-    token = _WRITES_ACCEPTED_RAW.set(active)
-    try:
-        yield
-    finally:
-        _WRITES_ACCEPTED_RAW.reset(token)
-
-
-def writes_accepted_raw_values() -> bool:
-    """A write in this context can hold a raw value that the caller
-    accepted. See :func:`writing_accepted_raw_values`."""
-    return _WRITES_ACCEPTED_RAW.get()
 
 
 def is_pydantic_model(tp: object) -> TypeGuard[type]:

@@ -1,6 +1,5 @@
 """A value class keeps its name and reshapes its stored fields on read."""
 
-import asyncio
 import base64
 import contextlib
 import enum
@@ -10,7 +9,6 @@ import subprocess
 import sys
 import types
 import uuid
-import warnings
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -777,52 +775,23 @@ def _plan_value(
     *,
     accept_raw_revive: bool = False,
     allowed: Any = True,
-    apply: Literal["sync", "async"] | None = None,
 ) -> Any:
     """Store *stored* through a real run, put *live* under its name, and
-    plan the thread with *allowed* as the allowlist. With *apply*, the
-    serde reaches *live*, and the function rewrites the thread through the
-    sync or async walk and returns the report."""
+    plan the thread with *allowed* as the allowlist."""
     saver = MemorySaver()
     saver.serde = NamespaceAwareSerde(events=[Holds])
     EventGraph([_on_holds], checkpointer=saver).invoke(
         Holds(value=stored), config=_cfg("t1")
     )
+    saver.serde = NamespaceAwareSerde(events=[Holds], allowed_msgpack_modules=allowed)
+    graph = EventGraph([_on_holds], checkpointer=saver)
     if live is not None:
         live.__name__ = type(stored).__name__
         _bind(module, live)
-    saver.serde = NamespaceAwareSerde(
-        events=[Holds],
-        values=[live] if apply and live is not None else [],
-        allowed_msgpack_modules=allowed,
-    )
-    graph = EventGraph([_on_holds], checkpointer=saver)
-    if apply == "async":
-        return asyncio.run(
-            graph.event_store.arewrite_store(
-                thread_ids=["t1"], accept_raw_revive=accept_raw_revive
-            )
-        )
-    if apply == "sync":
-        return graph.event_store.rewrite_store(
-            thread_ids=["t1"], accept_raw_revive=accept_raw_revive
-        )
     report = graph.event_store.plan_rewrite(
         thread_ids=["t1"], accept_raw_revive=accept_raw_revive
     )
     return report.threads[0]
-
-
-class _SlowSaver(MemorySaver):
-    """A saver whose async read and write yield to the event loop first."""
-
-    async def aget_tuple(self, config: Any) -> Any:
-        await asyncio.sleep(0.01)
-        return self.get_tuple(config)
-
-    async def aput(self, *args: Any, **kwargs: Any) -> Any:
-        await asyncio.sleep(0.01)
-        return self.put(*args, **kwargs)
 
 
 def _constructed(
@@ -1222,125 +1191,6 @@ def describe_a_plan_of_a_pydantic_value():
                 after = graph.event_store.plan_rewrite(thread_ids=["t1"]).threads[0]
                 assert (thread.status, after.status) == ("rewrite", "unchanged")
                 assert after.values == ValueJudgment()
-
-    def when_a_write_of_the_raw_value_warns():
-        def it_prints_no_stored_value(temp_module: types.ModuleType):
-            old = pydantic.create_model("V", note=(dict[str, str], ...))
-            _bind(temp_module, old)
-            inner = pydantic.create_model("Inner", code=(int, ...))
-            live = pydantic.create_model("Live", note=(inner, ...))
-
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                thread = _plan_value(temp_module, old(note={"code": "s3cr3t"}), live)
-
-            assert "V: note.code: int_parsing revives raw" in thread.reason
-            assert not [w for w in caught if "s3cr3t" in str(w.message)]
-
-        def with_an_accepted_raw_revive_that_the_rewrite_writes():
-            @pytest.mark.parametrize("apply", ["sync", "async"])
-            def it_prints_no_stored_value(temp_module: types.ModuleType, apply: str):
-                old = pydantic.create_model(
-                    "V", a=(int, ...), note=(dict[str, str], ...)
-                )
-                _bind(temp_module, old)
-                inner = pydantic.create_model("Inner", code=(int, ...))
-
-                def renamed(fields: dict[str, Any]) -> dict[str, Any]:
-                    return {"b": fields.pop("a", fields.get("b")), **fields}
-
-                live = transform_fields(renamed)(
-                    pydantic.create_model("Live", b=(int, ...), note=(inner, ...))
-                )
-
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    report = _plan_value(
-                        temp_module,
-                        old(a=1, note={"code": "s3cr3t"}),
-                        live,
-                        accept_raw_revive=True,
-                        apply=apply,
-                    )
-
-                assert report.applied
-                assert report.threads[0].status == "rewrite"
-                assert not [w for w in caught if "s3cr3t" in str(w.message)]
-
-        def with_two_accepted_rewrites_that_run_at_the_same_time():
-            def _rewrite_two(module: types.ModuleType) -> list[str]:
-                """Store two threads, then rewrite them in two concurrent
-                ``arewrite_store`` calls whose saver yields at each read
-                and write. Then warn as an app does. Return the text of
-                each warning that was shown."""
-                old = pydantic.create_model("V", a=(int, ...), note=(str, ...))
-                _bind(module, old)
-                saver = _SlowSaver()
-                saver.serde = NamespaceAwareSerde(events=[Holds])
-                for tid in ("t1", "t2"):
-                    EventGraph([_on_holds], checkpointer=saver).invoke(
-                        Holds(value=old(a=1, note=f"s3cr3t-{tid}")), config=_cfg(tid)
-                    )
-
-                def renamed(fields: dict[str, Any]) -> dict[str, Any]:
-                    return {"b": fields.pop("a", fields.get("b")), **fields}
-
-                live = transform_fields(renamed)(
-                    pydantic.create_model("V", b=(int, ...), note=(int, ...))
-                )
-                _bind(module, live)
-                saver.serde = NamespaceAwareSerde(events=[Holds], values=[live])
-                store = EventGraph([_on_holds], checkpointer=saver).event_store
-
-                async def both() -> None:
-                    await asyncio.gather(
-                        *(
-                            store.arewrite_store(
-                                thread_ids=[tid], accept_raw_revive=True
-                            )
-                            for tid in ("t1", "t2")
-                        )
-                    )
-
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    asyncio.run(both())
-                    warnings.warn(
-                        "Pydantic serializer warnings: app", UserWarning, stacklevel=1
-                    )
-                return [str(w.message) for w in caught]
-
-            def it_prints_no_stored_value(temp_module: types.ModuleType):
-                shown = _rewrite_two(temp_module)
-
-                assert not [text for text in shown if "s3cr3t" in text]
-
-            def it_leaves_no_filter_that_hides_a_later_warning(
-                temp_module: types.ModuleType,
-            ):
-                shown = _rewrite_two(temp_module)
-
-                assert shown[-1:] == ["Pydantic serializer warnings: app"]
-
-        def it_is_a_write_that_pydantic_warns_on():
-            inner = pydantic.create_model("Inner", code=(int, ...))
-            live = pydantic.create_model("Live", note=(inner, ...))
-            raw = live.model_construct(note={"code": "s3cr3t"})
-
-            with pytest.warns(UserWarning, match="s3cr3t"):
-                raw.model_dump()
-
-        def when_a_run_of_the_app_writes_it():
-            def it_shows_the_warning():
-                live = pydantic.create_model("Live", code=(int, ...))
-                saver = MemorySaver()
-                saver.serde = NamespaceAwareSerde(events=[Holds])
-                graph = EventGraph([_on_holds], checkpointer=saver)
-
-                with pytest.warns(UserWarning, match="Pydantic serializer"):
-                    graph.invoke(
-                        Holds(value=live.model_construct(code="x")), config=_cfg("t1")
-                    )
 
     def when_an_error_message_holds_a_stored_value():
         class V(pydantic.BaseModel):
