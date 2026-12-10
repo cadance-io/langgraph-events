@@ -1949,7 +1949,7 @@ class SampledSlip:
 
 def describe_the_live_samples():
     @pytest.mark.parametrize("live", [Sampled, SampledSlip])
-    def it_holds_only_values_that_the_live_class_accepts(live: type):
+    def it_holds_at_each_field_a_value_that_its_annotation_accepts(live: type):
         shape = LiveShape.of(live)
 
         assert shape.unsampled == ()

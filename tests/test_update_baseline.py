@@ -1,6 +1,7 @@
 """Tests for ``update_baseline`` and ``hold_migration``."""
 
 import json
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -175,9 +176,10 @@ def describe_update_baseline():
         def it_does_not_write_the_file(tmp_path: Path):
             target = _target(tmp_path, Renamed)
             update_baseline(target)
-            target.baseline.chmod(0o444)
+            os.utime(target.baseline, ns=(0, 0))
 
             assert update_baseline(target) == ()
+            assert target.baseline.stat().st_mtime_ns == 0
 
         def when_only_the_layout_of_the_file_differs():
             def it_writes_the_file_and_says_so(tmp_path: Path):

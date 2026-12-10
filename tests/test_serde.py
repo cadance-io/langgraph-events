@@ -46,7 +46,7 @@ from langgraph_events.serde._jsonplus import (
     EXT_NAMESPACE_AWARE_EVENT,
     UnrevivedIdentity,
     _option,
-    _scan_identities,
+    scan_identities,
 )
 from langgraph_events.serde.migrations import (
     RenameEvent,
@@ -3987,7 +3987,7 @@ def describe_scan_identities():
             [_ScanOuter(inner=_ScanInner()), Interrupt(value=_ScanInner(), id="i1")]
         )
 
-        assert _scan_identities(data) == [
+        assert scan_identities(data) == [
             (_ScanOuter.__module__, "_ScanOuter"),
             (_ScanInner.__module__, "_ScanInner"),
             (_ScanInner.__module__, "_ScanInner"),
@@ -3997,7 +3997,7 @@ def describe_scan_identities():
         serde = NamespaceAwareSerde(events=())
         _, data = serde.dumps_typed({"_cursor": 3, "items": [1, "a"]})
 
-        assert _scan_identities(data) == []
+        assert scan_identities(data) == []
 
 
 def describe_record_reads():

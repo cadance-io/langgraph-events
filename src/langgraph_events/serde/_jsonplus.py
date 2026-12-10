@@ -163,7 +163,7 @@ DecodedValue = tuple[object, tuple[StoredRead, ...]]
 each stored record that its decode read, in read order."""
 
 
-def _scan_identities(data: bytes) -> list[tuple[str, str]]:
+def scan_identities(data: bytes) -> list[tuple[str, str]]:
     """Every ``(module, qualname)`` event identity stored in *data*, in
     read order, outer record before the records nested inside it.
 

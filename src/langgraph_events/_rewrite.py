@@ -766,7 +766,7 @@ def _verify_value(
     knows that the channel needs a write.
     """
     from langgraph_events.serde._jsonplus import (  # noqa: PLC0415
-        _scan_identities,
+        scan_identities,
     )
 
     try:
@@ -777,7 +777,7 @@ def _verify_value(
         return f"cannot encode the value in {where} ({exc})", []
     if data[0] != "msgpack":
         return None, []
-    identities = _scan_identities(data[1])
+    identities = scan_identities(data[1])
     for identity in identities:
         if identity in forbidden:
             return (

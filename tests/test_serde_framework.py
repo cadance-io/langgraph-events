@@ -36,7 +36,7 @@ from langgraph_events._event import SeededAnswer, is_abstract_event
 from langgraph_events.agui import FrontendToolCallRequested
 from langgraph_events.serde import Migration, NamespaceAwareSerde
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS
-from langgraph_events.serde._jsonplus import EXT_INTERRUPT, _scan_identities
+from langgraph_events.serde._jsonplus import EXT_INTERRUPT, scan_identities
 from langgraph_events.serde.migrations import RenameEvent
 
 if TYPE_CHECKING:
@@ -351,7 +351,7 @@ def describe_framework_migrations():
                     client_serde.loads_typed(written)
                 assert [read.touched for read in first] == [True]
                 assert [read.touched for read in second] == [False]
-                assert _scan_identities(written[1]) == [
+                assert scan_identities(written[1]) == [
                     ("langgraph_events._event", "Halted")
                 ]
 

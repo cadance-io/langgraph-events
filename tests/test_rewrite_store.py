@@ -45,7 +45,7 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.serde import NamespaceAwareSerde, backfill, migrate_from
-from langgraph_events.serde._jsonplus import _scan_identities
+from langgraph_events.serde._jsonplus import scan_identities
 from langgraph_events.serde.migrations import Migration, TransformFields
 
 if typing.TYPE_CHECKING:
@@ -275,7 +275,7 @@ def _stored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, str]]:
         blob = saver.blobs.get((tid, "", channel, version))
         if blob is None or blob[0] != "msgpack":
             continue
-        found.update(_scan_identities(blob[1]))
+        found.update(scan_identities(blob[1]))
     return found
 
 
@@ -288,7 +288,7 @@ async def _astored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, st
         blob = saver.blobs.get((tid, "", channel, version))
         if blob is None or blob[0] != "msgpack":
             continue
-        found.update(_scan_identities(blob[1]))
+        found.update(scan_identities(blob[1]))
     return found
 
 
@@ -547,7 +547,7 @@ def _dict_identities(saver: DictSaver, cfg: dict[str, typing.Any]) -> set:
     thread = cfg["configurable"]["thread_id"]
     rows = saver.rows[(thread, "")]
     checkpoint, _metadata, _parent = rows[max(rows)]
-    return set(_scan_identities(checkpoint[1]))
+    return set(scan_identities(checkpoint[1]))
 
 
 async def _arenamed_history_pair(saver: MemorySaver, tid: str):
