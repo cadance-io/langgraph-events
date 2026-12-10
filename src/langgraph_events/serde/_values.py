@@ -328,25 +328,25 @@ class ValueScope:
             if _VALUE_SOURCES_ATTR in value.__dict__
         )
 
-    def unreached(self, marker: str, modules: Iterable[str]) -> list[type]:
-        """Each value class with the decorator *marker* in *modules* or in a
-        module of this scope that the walk did not reach, so that the
-        decorator does nothing. An event class is not a value class.
+    def unreached_transforms(
+        self, modules: Collection[str]
+    ) -> tuple[ValueIdentity, ...]:
+        """Each ``@transform_fields`` value class in *modules* or in a module
+        of this scope that the walk did not reach, so that its transform
+        does nothing. A class inside a dump counts as reached, because the
+        transform of the named record that holds the dump calls it."""
+        known = {
+            *self.classes,
+            *(ValueIdentity(c.__module__, c.__name__) for c in self.dumped_in),
+        }
+        return _unreached(_TRANSFORM_ATTR, known, modules)
 
-        A transform also counts as reached inside a dump, because the
-        transform of the named record that holds the dump calls it. A move
-        does not: a dump stores no name to move.
-        """
-        known: set[tuple[str, str]] = set(self.classes)
-        if marker == _TRANSFORM_ATTR:
-            known.update((c.__module__, c.__name__) for c in self.dumped_in)
-        return [
-            cls
-            for cls in _unreachable_migrate_from_siblings(
-                known, marker=marker, modules=modules
-            )
-            if not issubclass(cls, (Event, Namespace))
-        ]
+    def unreached_moves(self, modules: Collection[str]) -> tuple[ValueIdentity, ...]:
+        """Each ``@migrate_value_from`` class in *modules* or in a module of
+        this scope that the walk did not reach, so that its move does
+        nothing. A class inside a dump does not count: a dump stores no
+        name to move."""
+        return _unreached(_VALUE_SOURCES_ATTR, set(self.classes), modules)
 
     def refuse_transforms(
         self, value_transforms: Mapping[tuple[str, str], TransformFields]
@@ -380,6 +380,22 @@ class ValueScope:
                     f"{value.__qualname__} on fields{at}, a plain dict, or on "
                     f"each dict of it for a collection. {_RESHAPING_A_VALUE}"
                 )
+
+
+def _unreached(
+    marker: str, known: Collection[tuple[str, str]], modules: Collection[str]
+) -> tuple[ValueIdentity, ...]:
+    """Each value class with the decorator *marker* that is not in *known*.
+    An event class is not a value class."""
+    return tuple(
+        sorted(
+            ValueIdentity(cls.__module__, cls.__name__)
+            for cls in _unreachable_migrate_from_siblings(
+                known, marker=marker, modules=modules
+            )
+            if not issubclass(cls, (Event, Namespace))
+        )
+    )
 
 
 def _refuse_fieldless_value(value: type, op: TransformFields) -> None:

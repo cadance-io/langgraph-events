@@ -84,8 +84,6 @@ from langgraph_events.serde._values import (  # noqa: E402
     ValueScope,
 )
 from langgraph_events.serde.migrations._core import (  # noqa: E402
-    _TRANSFORM_ATTR,
-    _VALUE_SOURCES_ATTR,
     PROGRAM,
     TARGET_PLACEHOLDER,
     MigrationSet,
@@ -924,26 +922,18 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         )
         return stored[2]
 
-    def _unreached_values(self, marker: str) -> tuple[ValueIdentity, ...]:
-        """Each value class with the decorator *marker* that this serde does
-        not reach, so that the decorator does nothing."""
-        modules = {module for module, _qualname in self._scope}
-        return tuple(
-            sorted(
-                ValueIdentity(cls.__module__, cls.__name__)
-                for cls in self._value_scope.unreached(marker, modules)
-            )
-        )
-
     def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
         """Each ``@transform_fields`` value class that this serde does not
         reach, so that its transform does nothing."""
-        return self._unreached_values(_TRANSFORM_ATTR)
+        return self._value_scope.unreached_transforms(self._modules())
 
     def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
         """Each ``@migrate_value_from`` class that this serde does not
         reach, so that its move does nothing."""
-        return self._unreached_values(_VALUE_SOURCES_ATTR)
+        return self._value_scope.unreached_moves(self._modules())
+
+    def _modules(self) -> set[str]:
+        return {module for module, _qualname in self._scope}
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:
         """The init fields of every live event class this serde speaks for.
