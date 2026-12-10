@@ -3,15 +3,12 @@
 import asyncio
 import base64
 import contextlib
-import datetime  # noqa: TC003 - pydantic reads the annotations of Sampled
-import decimal  # noqa: TC003 - pydantic reads the annotations of Sampled
 import enum
 import json
 import os
 import subprocess
 import sys
 import types
-import typing
 import uuid
 import warnings
 from dataclasses import dataclass
@@ -1572,10 +1569,6 @@ def describe_the_gate():
             ]
 
 
-def _upper_unit(fields: dict[str, Any]) -> dict[str, Any]:
-    return {**fields, "unit": fields["unit"].upper()}
-
-
 def check_live(tmp_path: Path, value: type) -> Any:
     target = _values_target(tmp_path / "b.json", value)
     update_baseline(target)
@@ -1809,7 +1802,6 @@ def describe_the_gate_on_value_fields():
 
             findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
             assert "the current release writes raised" in findings[0].error
-            assert "must accept None" not in findings[0].error
 
     def when_the_transform_raises_on_a_none_of_an_earlier_shape():
         def it_asks_to_accept_none(tmp_path: Path, temp_module: types.ModuleType):
@@ -1846,8 +1838,10 @@ def describe_the_gate_on_value_fields():
             assert "raised KeyError" in _error(report)
             assert "must accept None" not in _error(report)
 
-    def when_the_transform_changes_a_value_of_the_live_shape():
-        def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
+    def when_the_transform_overwrites_a_value_of_the_live_shape():
+        def it_passes_because_the_gate_does_not_check_a_live_read(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
             def reset_unit(fields: dict[str, Any]) -> dict[str, Any]:
                 fields["unit"] = "percent"
                 return fields
@@ -1859,10 +1853,23 @@ def describe_the_gate_on_value_fields():
 
             _bind(temp_module, Money)
 
-            report = _check_value(tmp_path, Money, {"value": None, "unit": None})
+            assert _error(check_live(tmp_path, Money)) == ""
 
-            assert "Money must return its input unchanged" in _error(report)
-            assert "changes it at unit: '' -> 'percent'" in _error(report)
+    def when_the_transform_raises_a_value_that_breaks_a_constraint():
+        def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+            def legacy_coupon(fields: dict[str, Any]) -> dict[str, Any]:
+                if fields.get("pct") == 0:
+                    fields["pct"] = 1
+                return fields
+
+            @transform_fields(legacy_coupon)
+            class Coupon(pydantic.BaseModel):
+                code: str
+                pct: int = pydantic.Field(gt=0)
+
+            _bind(temp_module, Coupon)
+
+            assert _error(check_live(tmp_path, Coupon)) == ""
 
     def when_the_transform_fills_only_a_missing_value():
         def it_passes(tmp_path: Path, temp_module: types.ModuleType):
@@ -1881,50 +1888,6 @@ def describe_the_gate_on_value_fields():
             report = _check_value(tmp_path, Weight, {"value": None})
 
             assert _error(report) == ""
-
-    def when_the_transform_reads_an_enum_member():
-        def it_receives_the_member_as_langgraph_stores_it(
-            tmp_path: Path, temp_module: types.ModuleType
-        ):
-            def to_color(fields: dict[str, Any]) -> dict[str, Any]:
-                if not isinstance(fields.get("color"), Color):
-                    fields["color"] = Color.RED
-                return fields
-
-            @transform_fields(to_color)
-            class Paint(pydantic.BaseModel):
-                color: Color
-
-            _bind(temp_module, Paint)
-
-            report = _check_value(tmp_path, Paint, {"color": None})
-
-            assert _error(report) == ""
-
-    def when_a_field_has_no_typed_sample():
-        def it_does_not_run_the_live_read_and_names_the_class(
-            tmp_path: Path, temp_module: types.ModuleType
-        ):
-            def reset_note(fields: dict[str, Any]) -> dict[str, Any]:
-                fields["note"] = "reset"
-                return fields
-
-            @transform_fields(reset_note)
-            class Memo(pydantic.BaseModel):
-                note: str
-                blob: Any
-
-            _bind(temp_module, Memo)
-
-            report = _check_value(tmp_path, Memo, {"note": None, "blob": None})
-
-            assert report.passed
-            assert report.unsampled == (f"{temp_module.__name__}:Memo at blob",)
-            assert (
-                f"  not verified  {temp_module.__name__}:Memo at blob: the gate has "
-                f"no typed sample value there, so it does not prove that a read of "
-                f"a value that the current release writes returns it unchanged"
-            ) in report.render(Invocation("app:target")).splitlines()
 
     def when_a_recorded_shape_does_not_fit():
         def it_names_the_transform_and_the_check_command(
@@ -1955,25 +1918,6 @@ def describe_the_gate_on_value_fields():
             report = _check_value(tmp_path, Count, {"n": None})
 
             assert "Count must return its input unchanged" in _error(report)
-
-    def when_a_transform_refuses_none_at_an_unsampled_place_of_the_live_shape():
-        def it_says_that_the_gate_sent_none_for_the_live_shape(
-            tmp_path: Path, temp_module: types.ModuleType
-        ):
-            @transform_fields(_upper_unit)
-            class Weight(pydantic.BaseModel):
-                unit: str
-                note: Any = None
-
-            _bind(temp_module, Weight)
-
-            report = check_live(tmp_path, Weight)
-
-            assert "The read of a value that the current release writes raised" in (
-                _error(report)
-            )
-            assert "The live shape has no typed sample" in _error(report)
-            assert "earlier release" not in _error(report)
 
     def when_the_live_shape_returns_to_an_earlier_shape():
         def it_names_the_live_shape_change(
@@ -2300,49 +2244,6 @@ def _lines_holder(module: types.ModuleType, other: type) -> type:
     holder = pydantic.create_model("Basket", lines=(list[line], ...))  # type: ignore[valid-type]
     _bind(module, holder)
     return holder
-
-
-class Sampled(pydantic.BaseModel):
-    text: str
-    count: int
-    ratio: float
-    flag: bool
-    kind: Literal["a", "b"]
-    color: Color
-    maybe: int | None
-    at: datetime.datetime
-    day: datetime.date
-    key: uuid.UUID
-    price: decimal.Decimal
-    tags: list[str]
-    scores: dict[str, int]
-    pair: tuple[int, str]
-    rest: tuple[int, ...]
-    seen: set[int]
-    held: Inner | Plainer
-    given: list[Said | Done]
-    boxed: Boxed[Inner]
-    named: NewType("Named", str)  # type: ignore[valid-type]
-
-
-@dataclass
-class SampledSlip:
-    total: int
-    label: str | None
-    when: datetime.datetime
-
-
-def describe_the_live_samples():
-    @pytest.mark.parametrize("live", [Sampled, SampledSlip])
-    def it_holds_at_each_field_a_value_that_its_annotation_accepts(live: type):
-        shape = LiveShape.of(live)
-
-        assert shape.unsampled == ()
-        assert len(shape.samples) > 1 if live is Sampled else shape.samples
-        hints = typing.get_type_hints(live)
-        for sample in shape.samples:
-            for name, value in sample.items():
-                pydantic.TypeAdapter(hints[name]).validate_python(value, strict=True)
 
 
 def describe_the_gate_on_a_pydantic_dump():

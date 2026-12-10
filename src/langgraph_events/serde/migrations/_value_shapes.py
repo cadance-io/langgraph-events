@@ -11,13 +11,10 @@ import annotationlib
 import collections.abc
 import contextlib
 import dataclasses
-import datetime
-import decimal
 import enum
 import json
 import typing
-import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from langgraph_events.serde._stored import is_pydantic_model
@@ -30,7 +27,7 @@ from langgraph_events.serde._values import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Mapping
 
     from langgraph_events.serde.migrations._core import ValueIdentity
 
@@ -54,58 +51,14 @@ _CUT: Any = object()
 enough, or is too deep."""
 
 
-_NO_SAMPLE: Any = object()
-"""The sample of a place whose annotation gives no value."""
-
-_SAMPLES: dict[object, object] = {
-    str: "",
-    int: 0,
-    float: 0.0,
-    bool: False,
-    bytes: b"",
-    type(None): None,
-    datetime.datetime: datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC),
-    datetime.date: datetime.date(2000, 1, 1),
-    datetime.time: datetime.time(0),
-    datetime.timedelta: datetime.timedelta(0),
-    uuid.UUID: uuid.UUID(int=0),
-    decimal.Decimal: decimal.Decimal(0),
-}
-"""A fixed value of each plain type that a live sample holds."""
-
-_EMPTY: dict[object, type] = {
-    list: list,
-    collections.abc.Sequence: list,
-    set: set,
-    frozenset: frozenset,
-    collections.abc.Set: frozenset,
-    dict: dict,
-    collections.abc.Mapping: dict,
-}
-"""The container that a live sample holds, empty, for each origin."""
-
-
 class _Build:
     """One build of a template. *depth* limits how many classes nest, and
-    zero also lifts the size limit, so a build always ends.
+    zero also lifts the size limit, so a build always ends."""
 
-    With *samples*, each plain place holds a value of its type, not
-    ``None``. *unsampled* lists each place with no such value."""
-
-    def __init__(self, depth: int, *, samples: bool = False) -> None:
+    def __init__(self, depth: int) -> None:
         self.depth = depth
-        self.samples = samples
         self.nodes = 0
         self.unverified: list[str] = []
-        self.unsampled: list[str] = []
-
-    def kept(self, node: object, path: str) -> object:
-        """*node*, or ``None`` for a cut place. A cut place has no sample."""
-        if node is not _CUT:
-            return node
-        if self.samples:
-            self.unsampled.append(path)
-        return None
 
     def fields(
         self, cls: type, path: str = "", stack: tuple[type, ...] = ()
@@ -115,10 +68,8 @@ class _Build:
             self.nodes += 1
             if self.depth and self.nodes > _MAX_TEMPLATE_NODES:
                 raise _TooLargeError
-            below = _below(path, name)
-            template[name] = self.kept(
-                place.template(self, below, (*stack, cls)), below
-            )
+            node = place.template(self, _below(path, name), (*stack, cls))
+            template[name] = None if node is _CUT else node
         return template
 
 
@@ -170,23 +121,16 @@ class Leaf(Place):
     that a transform can branch on. It is ``None`` for each other place.
     *scalar* says that no ``dict`` or ``list`` belongs there. *hides* says
     that a dump can hold a value class there, in a form that this module
-    does not place. *sample* is a value of the annotation, or
-    ``_NO_SAMPLE``."""
+    does not place."""
 
     scalar: bool = False
     hides: bool = False
     tag: str | int | bool | None = None
-    sample: object = field(default=_NO_SAMPLE, compare=False)
 
     def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
-        if not build.samples:
-            if self.hides:
-                build.unverified.append(path)
-            return self.tag
-        if self.sample is _NO_SAMPLE:
-            build.unsampled.append(path)
-            return None
-        return self.sample
+        if self.hides:
+            build.unverified.append(path)
+        return self.tag
 
     def problems(self, data: object, path: str) -> list[Problem]:
         if self.tag is not None and data is not None and data != self.tag:
@@ -286,10 +230,11 @@ class Positions(Place):
     items: tuple[Place, ...]
 
     def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
-        return [
-            build.kept(item.template(build, f"{path}[{i}]", stack), f"{path}[{i}]")
+        nodes = (
+            item.template(build, f"{path}[{i}]", stack)
             for i, item in enumerate(self.items)
-        ]
+        )
+        return [None if node is _CUT else node for node in nodes]
 
     def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, list):
@@ -430,41 +375,7 @@ def _leaf(annotation: object) -> Leaf:
             for tp in annotation_types(annotation)
         ),
         tag=_tag(annotation),
-        sample=_sample(annotation),
     )
-
-
-def _sample(annotation: object) -> object:  # noqa: PLR0911 - one return per kind of annotation
-    """A value of *annotation* that LangGraph can store, or ``_NO_SAMPLE``.
-    A union holds the sample of its first option that has one."""
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
-    if isinstance(annotation, typing.NewType):
-        return _sample(annotation.__supertype__)
-    alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
-    if isinstance(alias, typing.TypeAliasType):
-        try:
-            return _sample(_alias_value(alias, args))
-        except NameError, TypeError, AttributeError, KeyError, ValueError:
-            return _NO_SAMPLE
-    if origin is typing.Annotated:
-        return _sample(args[0])
-    if origin is typing.Literal:
-        return args[0]
-    if origin is typing.Union:
-        samples = (_sample(arg) for arg in args)
-        return next((v for v in samples if v is not _NO_SAMPLE), _NO_SAMPLE)
-    if origin is tuple and args and args[1:] != (Ellipsis,):
-        items = tuple(_sample(arg) for arg in args)
-        return _NO_SAMPLE if _NO_SAMPLE in items else items
-    if annotation is tuple or origin is tuple:
-        return ()
-    container = _EMPTY.get(origin or annotation)
-    if container is not None:
-        return container()
-    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
-        return next(iter(annotation), _NO_SAMPLE)
-    return _SAMPLES.get(annotation, _NO_SAMPLE)
 
 
 def _tag(annotation: object) -> str | int | bool | None:
@@ -531,54 +442,32 @@ class ValueShape:
 
 
 class LiveShape(NamedTuple):
-    """The shape that the code stores for a value class, each place whose
-    fields the shape does not hold, and samples of the fields that the code
-    stores."""
+    """The shape that the code stores for a value class, and each place
+    whose fields the shape does not hold."""
 
     shape: ValueShape
     unverified: tuple[str, ...]
     """Each place in a form that this module does not place, or below the
     size limit of a template. Each place is named once, also when two
     options of a union hold it."""
-    samples: tuple[Any, ...]
-    """Fields of the shape, with a value of its type at each plain place.
-    Each option of each union is in at least one sample. Empty when
-    *unsampled* names a place."""
-    unsampled: tuple[str, ...]
-    """Each place whose annotation gives no sample value."""
 
     @classmethod
     def of(cls, value: type) -> LiveShape:
         """The live shape of *value*. A pydantic root model stores its root,
         with no field names, so its shape holds no field, and its root is
-        neither verified nor sampled."""
+        not verified."""
         if is_root_model(value):
-            return cls(ValueShape.read({}), ("root",), (), ("root",))
+            return cls(ValueShape.read({}), ("root",))
         if not is_pydantic_model(value):
             hints = value_field_hints(value)
-            leaves = {
-                n: _leaf(hints.get(n, Any)) for n in StoredFields.of(value).accepted
-            }
-            sampled = {n: leaf.sample for n, leaf in leaves.items()}
-            missing = tuple(sorted(n for n, v in sampled.items() if v is _NO_SAMPLE))
-            return cls(
-                ValueShape.read({n: leaf.tag for n, leaf in leaves.items()}),
-                (),
-                () if missing else (sampled,),
-                missing,
-            )
+            names = StoredFields.of(value).accepted
+            return cls(ValueShape.read({n: _tag(hints.get(n)) for n in names}), ())
         for depth in (64, *range(8, -1, -1)):
             build = _Build(depth)
             with contextlib.suppress(_TooLargeError):
                 template = build.fields(value)
-                sampling = _Build(depth, samples=True)
-                sampled = sampling.fields(value)
-                missing = tuple(dict.fromkeys(sampling.unsampled))
                 return cls(
-                    ValueShape.read(template),
-                    tuple(dict.fromkeys(build.unverified)),
-                    () if missing else tuple(_variants(sampled)),
-                    missing,
+                    ValueShape.read(template), tuple(dict.fromkeys(build.unverified))
                 )
         raise AssertionError("a build of depth zero has no size limit")
 
@@ -606,20 +495,6 @@ def unverified_places(shapes: Mapping[ValueIdentity, LiveShape]) -> tuple[str, .
         f"{identity.label} at {path}"
         for identity in sorted(shapes)
         for path in shapes[identity].unverified
-    )
-
-
-def unsampled_places(
-    shapes: Mapping[ValueIdentity, LiveShape], transformed: Collection[tuple[str, str]]
-) -> tuple[str, ...]:
-    """Each place that gives no sample in a shape of *shapes* whose class is
-    in *transformed*, as ``<module>:<name> at <path>``. A class with no
-    transform reads a live value unchanged, so its places do not count."""
-    return tuple(
-        f"{identity.label} at {path}"
-        for identity in sorted(shapes)
-        if identity in transformed
-        for path in shapes[identity].unsampled
     )
 
 

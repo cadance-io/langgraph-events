@@ -558,7 +558,7 @@ The transform runs on the stored fields of each record of the class, before Lang
 
 - It receives a copy of the stored fields, with each stored value revived, for example a `UUID` or an enum member.
 - The return value replaces the stored fields.
-- It must be idempotent, because it also reads the values that the current release writes.
+- It must return its input unchanged when the input already has the live shape, because it also reads the values that the current release writes. `check` does not verify this. See [What the gate does not verify](#what-the-gate-does-not-verify).
 - It needs a stable name, and a class has one transform.
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
 - A transform that raises, returns a non-dict, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
@@ -646,6 +646,10 @@ Test the transform on a stored value for each place that `check` prints. A recur
 
 A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class, or with a value that the constraint accepts. The rewrite plan judges each real stored value with the class, so it refuses such a thread. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 
+| What the transform does | What catches it |
+|---|---|
+| It changes a value that already has the live shape, for example `fields["unit"] = "percent"` | `check` passes and prints nothing. The rule does not compare the read of a live value with the value. A rewrite plan shows the change only on a value that an earlier release stored. It reports the thread as `needs a rewrite`, as for a needed migration. A value that the current release writes changes on each read, and nothing reports it |
+
 ### Reaching the class
 
 The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class of a third-party package counts as your own class, because LangGraph stores it by name. So the baseline records its shape, and an upgrade of the package that changes a field gives `baseline-stale` and can fail the `revive` rule. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
@@ -668,12 +672,10 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
     - A required field was added, and no transform adds it.
     - The transform of a record misses a place in its dump, for example `returns[]`.
     - A place changed its container, for example from `Shipping` to `list[Shipping]`.
-    - A transform changes a value that the current release writes. The rule reads each payload of the live shape, and the read must return it unchanged. A transform must return its input unchanged when the input already has the live shape.
     - A transform is not idempotent. The rule reads each payload that it sends a second time, and a change fails. A change that depends on a stored value, such as a counter, is not detected.
 
-    The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. When the fields at a place hold the tag of an option, the rule judges them against each option with that tag only. When they hold a tag that no option has, the rule fails with `<place>: no option accepts the tag '<tag>'`. A tag field that holds another value than the `Literal` of its class fails too. For a shape that an earlier release stored, the rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
+    The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. When the fields at a place hold the tag of an option, the rule judges them against each option with that tag only. When they hold a tag that no option has, the rule fails with `<place>: no option accepts the tag '<tag>'`. A tag field that holds another value than the `Literal` of its class fails too. The rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
 
-    For the live shape, the rule sends a value of the type at each plain place, as LangGraph stores it. It sends `""` for `str`, `0` for `int`, `0.0` for `float` and `False` for `bool`. It sends the first value of a `Literal`, the first member of an enum, and an empty container. A `datetime`, `date`, `time`, `timedelta`, `UUID` or `Decimal` gets a fixed value. An optional place gets the value of its type. So a transform that sets a field only when the field is absent or `None` passes. A failure names the first place that the read changed, with the value before and after the read. When a place of the live shape gives no such value, for example a field typed `Any`, the rule does not compare the read of the live shape. Then `check` prints `not verified <class> at <place>` for a class with a transform.
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
 

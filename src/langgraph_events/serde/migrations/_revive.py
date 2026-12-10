@@ -22,7 +22,6 @@ import ormsgpack
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.checkpoint.serde.jsonplus import (
     EXT_CONSTRUCTOR_KW_ARGS,
-    _msgpack_default,
     _option,
 )
 
@@ -160,14 +159,10 @@ def value_shape_verdict(
     the first payload that shows it.
 
     Each payload of each shape goes through the real read path, value moves
-    and value transforms included. A payload of the live shape holds a
-    value of its type at each plain place, stored as LangGraph stores it,
-    and its read must return it unchanged. When a place of the live shape
-    gives no such value, the payload holds ``None`` there and its read is
-    not compared. The gate lists the class as not verified. The result of
-    each read then goes through the read path again, and a change fails.
-    A change that depends on a stored value, such as a counter, is not
-    detected, because only the payloads of *shapes* are read. Pydantic
+    and value transforms included. The result of each read then goes
+    through the read path again, and a change fails. A read of a payload
+    of the live shape is not compared with the payload, so a transform that
+    changes a value of the live shape passes. Pydantic
     drops an unknown field with no error, so the field names are judged,
     at each place of a pydantic dump, not the construction. When the names
     do not fit, the shape fails, also for a class whose validator or alias
@@ -177,18 +172,12 @@ def value_shape_verdict(
     """
     if issubclass(live, enum.Enum) or is_root_model(live):
         return None
-    current = code.live_shape(live)
+    current = code.live_shape(live).shape
     found: dict[str, str] = {}
     for shape in sorted(shapes):
-        sampled = shape == current.shape and bool(current.samples)
-        payloads = (
-            [_stored_form(sample) for sample in current.samples]
-            if sampled
-            else shape.payloads()
-        )
-        for payload in payloads:
+        for payload in shape.payloads():
             failure = _payload_failure(
-                code, identity, live, payload, shape == current.shape, sampled
+                code, identity, live, payload, of_live=shape == current
             )
             if failure is not None:
                 found.setdefault(*failure)
@@ -200,14 +189,12 @@ def _payload_failure(
     identity: ValueIdentity,
     live: type,
     payload: Any,  # noqa: ANN401 - any stored fields
+    *,
     of_live: bool,
-    sampled: bool,
 ) -> tuple[str, str] | None:
     """Why the read of one stored *payload* of *identity* fails, as a key
     that is the same for the same cause, and the message. ``None`` when
-    the read passes. *of_live* says
-    that *payload* is of the live shape. *sampled* says that the read must
-    return the payload unchanged."""
+    the read passes. *of_live* says that *payload* is of the live shape."""
     label = (
         "a value that the current release writes"
         if of_live
@@ -215,23 +202,19 @@ def _payload_failure(
     )
     serde = code.serde
     own = ValueIdentity(live.__module__, live.__name__)
-    remedy = (
-        f"The transform of {live.__qualname__} must return its input unchanged "
-        f"when the input already has the live shape."
-    )
     try:
         fields = _received_fields(serde, StoredValue.written(identity, live, payload))
         again = _received_fields(serde, StoredValue.written(own, live, fields))
     except Exception as exc:  # report every failure, do not abort the sweep
         cause = f"{type(exc).__name__}: {str(exc).rstrip('.')}"
-        hint = _none_hint(payload, live=of_live)
-        return cause, f"The read of {label} raised {cause}.{hint}"
-    if sampled and not _same_fields(payload, fields):
-        change = _first_change(payload, fields)
-        return change, f"A read of {label} changes it{change}. {remedy}"
+        return cause, f"The read of {label} raised {cause}.{_none_hint(payload)}"
     if not _same_fields(fields, again):
         change = _first_change(fields, again)
-        return change, f"A second read of {label} changes it again{change}. {remedy}"
+        return change, (
+            f"A second read of {label} changes it again{change}. The transform "
+            f"of {live.__qualname__} must return its input unchanged when the "
+            f"input already has the live shape."
+        )
     misfits = shape_problems(live, fields)
     if not misfits:
         return None
@@ -284,16 +267,6 @@ def _same_fields(left: object, right: object) -> bool:
     )
 
 
-def _stored_form(sample: object) -> Any:  # noqa: ANN401 - any stored fields
-    """*sample* as LangGraph stores it: an enum member or a ``datetime``
-    becomes an ext record."""
-    return ormsgpack.unpackb(
-        ormsgpack.packb(sample, default=_msgpack_default, option=_option),
-        ext_hook=ormsgpack.Ext,
-        option=ormsgpack.OPT_NON_STR_KEYS,
-    )
-
-
 class _Absent:
     def __repr__(self) -> str:
         return "no field"
@@ -337,22 +310,16 @@ def _first_change(before: object, after: object, path: str = "") -> str:
     )
 
 
-def _none_hint(payload: object, live: bool) -> str:
+def _none_hint(payload: object) -> str:
     """The cause when *payload* holds ``None``: the gate sent it, and a real
-    value can differ. *live* says that *payload* is of the live shape. Empty
-    when the payload holds no ``None``."""
+    value can differ. Empty when the payload holds no ``None``."""
     if not _holds_none(payload):
         return ""
-    sent = (
-        "The live shape has no typed sample at a place, so for the live shape"
-        if live
-        else "For a shape that an earlier release stored,"
-    )
     return (
-        f" {sent} the gate sends the value of a Literal field with one str, int "
-        f"or bool value. It sends None for each other plain value, an enum "
-        f"member included, and for each optional class, so a transform must "
-        f"accept None."
+        " The gate sends the value of a Literal field with one str, int or "
+        "bool value. It sends None for each other plain value, an enum member "
+        "included, and for each optional class, so a transform must accept "
+        "None."
     )
 
 
