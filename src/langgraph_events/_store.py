@@ -50,7 +50,7 @@ def _no_checkpoint(thread_id: str) -> ThreadRewrite:
     """A ``thread_ids`` entry the store does not hold. Reported, so a typo
     in an exported id list cannot vanish from the report."""
     return ThreadRewrite(
-        thread_id, "refused", reason="no checkpoint for this thread id"
+        thread_id, "refused", reason="no checkpoint for this thread id", values=None
     )
 
 
@@ -519,11 +519,14 @@ class EventStore:
         if not names:
             return
         thread_id = config.get("configurable", {}).get("thread_id")
+        causes = UnrevivedIdentity.causes([*stored, *nested])
         raise ValueError(
             f"{method}() refuses to settle thread {thread_id!r}: its settled "
             f"history names {', '.join(names)}, which the checkpointer's serde "
-            f"cannot revive. Settling would write a placeholder into the log. "
-            f"Map each identity onto a tombstone with @migrate_from instead. "
+            f"cannot revive. The read raised: {causes} "
+            f"Settling would write a placeholder into the log. "
+            f"Map each identity onto a tombstone with @migrate_from instead, "
+            f"or fix the transform or the split that raised for it. "
             f"See 'Recovering a delete-first deployment' in "
             f"docs/retiring-interrupted.md."
         )
@@ -787,6 +790,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Report what :meth:`rewrite_store` would do. Writes nothing.
 
@@ -808,6 +812,11 @@ class EventStore:
         checkpoint namespace is read, because an ``EventGraph`` runs only at
         the root of a thread.
 
+        A pydantic value whose class refuses its stored fields refuses its
+        thread, because LangGraph then builds it with no validation. With
+        ``accept_raw_revive=True``, such a value does not refuse its thread,
+        and the report names it.
+
         Raises ``ValueError`` without a
         :class:`~langgraph_events.serde.NamespaceAwareSerde`, under
         ``legacy_write=True``, or for a ``drop`` class the serde cannot
@@ -819,6 +828,7 @@ class EventStore:
             apply=False,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     def rewrite_store(
@@ -826,6 +836,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Rewrite the latest checkpoint of each thread in *thread_ids*
         under the live migration table, and drop the stored events
@@ -862,6 +873,7 @@ class EventStore:
             apply=True,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     def _write_plan(
@@ -887,7 +899,7 @@ class EventStore:
     ) -> tuple[CheckpointTuple | None, ThreadRewrite | RewritePlan]:
         """The latest checkpoint at *cfg*, and the plan of it."""
         decoded: list[DecodedValue] = []
-        with serde._record_reads(decoded):
+        with serde.record_reads(decoded):
             tup, unresolved = self._read_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
 
@@ -913,9 +925,10 @@ class EventStore:
         apply: bool,
         drop: Iterable[type[Event]],
         thread_ids: Iterable[str],
+        accept_raw_revive: bool,
     ) -> RewriteReport:
         ids = _explicit_thread_ids(method, thread_ids)
-        serde, plan = self._prepare_rewrite(method, drop)
+        serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
         for tid in ids:
             cfg = self._thread_config(tid)
@@ -929,14 +942,14 @@ class EventStore:
         return RewriteReport(applied=apply, threads=tuple(results))
 
     def _prepare_rewrite(
-        self, method: str, drop: Iterable[type[Event]]
+        self, method: str, drop: Iterable[type[Event]], accept_raw_revive: bool
     ) -> tuple[NamespaceAwareSerde, _PlanThread]:
         """Shared preconditions of the rewrite walk. Returns the serde
         and the planner bound to this graph's serde, drop classes and
         version function."""
         saver = self._checkpointer
         serde = self._require_namespace_aware_serde(method)
-        if serde._legacy_write:
+        if serde.legacy_write:
             raise ValueError(
                 f"{method}() cannot run under legacy_write=True: the rewrite "
                 f"would store every event under its historic identity again. "
@@ -947,6 +960,7 @@ class EventStore:
             serde=serde,
             drop=validate_drop(serde, drop, method),
             next_version=saver.get_next_version,
+            accept_raw_revive=accept_raw_revive,
         )
         return serde, plan
 
@@ -955,6 +969,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Async version of :meth:`plan_rewrite`. Writes nothing."""
         return await self._arewrite_walk(
@@ -962,6 +977,7 @@ class EventStore:
             apply=False,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     async def arewrite_store(
@@ -969,6 +985,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Async version of :meth:`rewrite_store`."""
         return await self._arewrite_walk(
@@ -976,6 +993,7 @@ class EventStore:
             apply=True,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     async def _arewrite_walk(
@@ -985,11 +1003,12 @@ class EventStore:
         apply: bool,
         drop: Iterable[type[Event]],
         thread_ids: Iterable[str],
+        accept_raw_revive: bool,
     ) -> RewriteReport:
         """Async sibling of :meth:`_rewrite_walk`, via ``aget_tuple``,
         ``aput`` and ``aput_writes``."""
         ids = _explicit_thread_ids(method, thread_ids)
-        serde, plan = self._prepare_rewrite(method, drop)
+        serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
         for tid in ids:
             cfg = self._thread_config(tid)
@@ -1025,6 +1044,6 @@ class EventStore:
     ) -> tuple[CheckpointTuple | None, ThreadRewrite | RewritePlan]:
         """Async sibling of :meth:`_read_and_plan`."""
         decoded: list[DecodedValue] = []
-        with serde._record_reads(decoded):
+        with serde.record_reads(decoded):
             tup, unresolved = await self._aread_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)

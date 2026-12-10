@@ -175,7 +175,7 @@ def describe_the_lifecycle_of_a_read_time_migration():
             )
             plan = n.lge("rewrite", target, "--expect", fp_n)
             assert plan.returncode == 1, plan.stdout
-            assert "  t1: needs a rewrite\n" in plan.stdout
+            assert "  t1: needs a rewrite, migrates app.graph:Ordered\n" in plan.stdout
             pre_deploy = n.lge(
                 "rewrite", target, "--expect", fp_n, "--accept", "rewrite"
             )

@@ -527,7 +527,7 @@ def _anonymous_via(via: str) -> bool:
     )
 
 
-def _callable_id(fn: Callable[..., Any], _seen: frozenset[int] = frozenset()) -> str:
+def callable_id(fn: Callable[..., Any], _seen: frozenset[int] = frozenset()) -> str:
     """``module:qualname`` of *fn*, with ``#`` and a digest of the values it binds.
 
     A local function, such as the one a factory returns, gets the digest of
@@ -540,7 +540,7 @@ def _callable_id(fn: Callable[..., Any], _seen: frozenset[int] = frozenset()) ->
     """
     seen = _seen | {id(fn)}
     if isinstance(fn, functools.partial):
-        inner = _callable_id(fn.func, seen)
+        inner = callable_id(fn.func, seen)
         bound = _stable_form((inner, fn.args, fn.keywords), seen)
         if bound is None or _anonymous_via(inner):
             return "functools:partial()"
@@ -568,7 +568,7 @@ def _stable_form(value: object, seen: frozenset[int]) -> str | None:
 
     Scalars give their ``repr``. A tuple, list, set or dict gives the form
     of each item, sorted for a set and a dict. A class or an enum member
-    gives its name. A callable gives :func:`_callable_id`, and is ``None``
+    gives its name. A callable gives :func:`callable_id`, and is ``None``
     when that id is anonymous. A callable in *seen* captures itself. Any
     other value has no stable form.
     """
@@ -579,7 +579,7 @@ def _stable_form(value: object, seen: frozenset[int]) -> str | None:
     if isinstance(value, type):
         return None if "<locals>" in value.__qualname__ else _type_name(value)
     if callable(value):
-        via = None if id(value) in seen else _callable_id(value, seen)
+        via = None if id(value) in seen else callable_id(value, seen)
         return None if via is None or _anonymous_via(via) else via
     scalar = value is None or isinstance(value, (bool, int, float, str, bytes))
     return repr(value) if scalar else None
@@ -636,7 +636,7 @@ class MigrationSet:
         onto the live class. A key whose identity is a rename source in
         *previous* never moves: it names a stored identity on purpose.
         """
-        sources = _rename_sources(previous)
+        sources = rename_sources(previous)
         return frozenset(
             match for key in previous for match in self._matches(key, sources)
         )
@@ -648,7 +648,7 @@ class MigrationSet:
 
         The match rule is the rule of :meth:`shipped_in`.
         """
-        sources = _rename_sources(previous)
+        sources = rename_sources(previous)
         return frozenset(key for key in previous if not self._matches(key, sources))
 
     def _matches(
@@ -669,7 +669,7 @@ def migration_fingerprint(keys: Iterable[MigrationKey]) -> str:
     return "lge-m1-" + hashlib.sha256(labels.encode()).hexdigest()[:16]
 
 
-def _rename_sources(keys: frozenset[MigrationKey]) -> frozenset[tuple[str, str]]:
+def rename_sources(keys: frozenset[MigrationKey]) -> frozenset[tuple[str, str]]:
     return frozenset(key.identity for key in keys if key.kind == "rename")
 
 
@@ -677,7 +677,7 @@ def _rename_sources(keys: frozenset[MigrationKey]) -> frozenset[tuple[str, str]]
 class MigrationTables:
     """The per-purpose lookup tables one serde reads through.
 
-    :func:`_flatten_and_validate` builds them from a migration list, so
+    :func:`flatten_and_validate` builds them from a migration list, so
     every table is already validated. Keys are ``(module, qualname)``.
     """
 
@@ -728,13 +728,13 @@ class MigrationTables:
                         "transform",
                         op.module,
                         op.qualname,
-                        via=_callable_id(op.transform),
+                        via=callable_id(op.transform),
                     )
                     for op in transforms
                 ),
                 *(
                     MigrationKey(
-                        "split", op.module, op.qualname, via=_callable_id(op.select)
+                        "split", op.module, op.qualname, via=callable_id(op.select)
                     )
                     for op in self.split_table.values()
                 ),
@@ -848,11 +848,11 @@ class MigrationTables:
         its own stage, so no op is ever applied twice.
         """
         key = (module, qualname)
-        kwargs = _transform_kwargs(self.origin_transform_table.get(key), kwargs)
+        kwargs = transform_kwargs(self.origin_transform_table.get(key), kwargs)
         _inject_addfields(self.origin_addfield_table.get(key, ()), kwargs)
-        module, qualname = _resolve_rename(module, qualname, self.rename_table)
+        module, qualname = resolve_rename(module, qualname, self.rename_table)
         key = (module, qualname)
-        kwargs = _transform_kwargs(self.transform_table.get(key), kwargs)
+        kwargs = transform_kwargs(self.transform_table.get(key), kwargs)
         module, qualname, kwargs = _split_kwargs(
             self.split_table.get(key), module, qualname, kwargs
         )
@@ -860,7 +860,7 @@ class MigrationTables:
         return module, qualname, kwargs
 
 
-def _flatten_and_validate(
+def flatten_and_validate(
     migrations: Sequence[Migration],
     scope: Mapping[tuple[str, str], type] | None = None,
     values: Mapping[ValueIdentity, type] = MappingProxyType({}),
@@ -881,7 +881,7 @@ def _flatten_and_validate(
     worst possible time to discover it. It asks the same "does this
     identity reach a live class?" question the read path asks, so it takes
     the same *scope* map and answers it the same way (see
-    :func:`_resolve_identity`); validating import-only would reject a
+    :func:`resolve_identity`); validating import-only would reject a
     chain that terminates on a class the reader resolves perfectly well.
 
     Raises:
@@ -1077,9 +1077,7 @@ def _validate_split_target(
             f"`targets` lists the event classes `select` can return."
         )
     try:
-        resolved = _resolve_identity(
-            target.__module__, target.__qualname__, scope=scope
-        )
+        resolved = resolve_identity(target.__module__, target.__qualname__, scope=scope)
     except ImportError, AttributeError:
         resolved = None
     if resolved is not target:
@@ -1126,8 +1124,7 @@ def _bucket_transforms(
             )
         if target in rename_table:
             bucket = origin_transform_table
-        elif (value := values.get(ValueIdentity(*target))) is not None:
-            _refuse_fieldless_value(value, op)
+        elif ValueIdentity(*target) in values:
             bucket = value_transform_table
         elif _resolves(*target, scope=scope):
             if not _is_event(target, scope):
@@ -1139,7 +1136,7 @@ def _bucket_transforms(
                     f"type, or pass it in values= of the serde. A class that "
                     f"only a pydantic dump holds has no record: put the "
                     f"transform on the class that holds the dump. "
-                    f"{_RESHAPING_A_VALUE}"
+                    f"{RESHAPING_A_VALUE}"
                 )
             bucket = transform_table
         else:
@@ -1164,41 +1161,16 @@ def _bucket_transforms(
     return transform_table, origin_transform_table, value_transform_table
 
 
-_RESHAPING_A_VALUE = (
+RESHAPING_A_VALUE = (
     "See 'Reshaping the fields of a value class' in docs/event-migrations.md."
 )
-
-
-def _is_root_model(tp: object) -> bool:
-    """*tp* is a pydantic ``RootModel``, which stores its root value with
-    no field names."""
-    return bool(getattr(tp, "__pydantic_root_model__", False))
-
-
-def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
-    """Raise when *value* stores no field names, so no transform can
-    reshape it: an enum stores its value only, and a pydantic root model
-    stores its root only."""
-    where = f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__}"
-    if issubclass(value, enum.Enum):
-        raise ValueError(
-            f"{where} is an enum. LangGraph stores a member by its value, with "
-            f"no field names, so a transform cannot reshape it. To replace a "
-            f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
-        )
-    if _is_root_model(value):
-        raise ValueError(
-            f"{where} is a pydantic root model. LangGraph stores its root "
-            f"value, with no field names, so a transform cannot reshape it. "
-            f"Put the transform on the class that holds it. {_RESHAPING_A_VALUE}"
-        )
 
 
 def _is_event(
     target: tuple[str, str], scope: Mapping[tuple[str, str], type] | None
 ) -> bool:
     """The resolvable identity *target* is an event class."""
-    found = _resolve_identity(*target, scope=scope)
+    found = resolve_identity(*target, scope=scope)
     return isinstance(found, type) and issubclass(found, Event)
 
 
@@ -1213,7 +1185,7 @@ def _refuse_value_target(
         raise ValueError(
             f"{label} names a class that is not an event, so it would never "
             f"run. For a value class, use @transform_fields to add or reshape "
-            f"its stored fields. {_RESHAPING_A_VALUE}"
+            f"its stored fields. {RESHAPING_A_VALUE}"
         )
 
 
@@ -1280,7 +1252,7 @@ def _bucket_addfields(
         # terminus ``_resolve_chain_terminus`` already validated. Only
         # ``init=True`` fields count: an ``init=False`` field is not a kwarg
         # the constructor accepts, so a fill on it breaks every read (#172).
-        live_cls = _resolve_identity(*live_identity, scope=scope)
+        live_cls = resolve_identity(*live_identity, scope=scope)
         if is_dataclass(live_cls) and op.field not in {
             f.name for f in fields(live_cls) if f.init
         }:
@@ -1425,7 +1397,7 @@ class ValueIdentity(NamedTuple):
         return f"{self.module}:{self.name}"
 
 
-def _resolve_identity(
+def resolve_identity(
     module: str,
     qualname: str,
     *,
@@ -1466,17 +1438,17 @@ def _resolves(
     scope: Mapping[tuple[str, str], type] | None = None,
 ) -> bool:
     """``True`` iff ``(module, qualname)`` reaches a live class — found in
-    *scope*, or importable and walkable. Mirrors :func:`_resolve_identity`
+    *scope*, or importable and walkable. Mirrors :func:`resolve_identity`
     exactly, so "resolvable" means the same thing to migration validation
     as it does to the read path."""
     try:
-        _resolve_identity(module, qualname, scope=scope)
+        resolve_identity(module, qualname, scope=scope)
     except ImportError, AttributeError:
         return False
     return True
 
 
-def _resolve_rename(
+def resolve_rename(
     module: str,
     qualname: str,
     rename_table: dict[tuple[str, str], tuple[str, str]],
@@ -1510,7 +1482,7 @@ def _inject_addfields(
             kwargs.setdefault(op.field, op.default)
 
 
-class _CallableError(Exception):
+class CallableError(Exception):
     """A migration callable raised, or returned a value of the wrong shape.
 
     Raised by the read path and caught by the serde's ext-hook, which
@@ -1528,21 +1500,22 @@ class _CallableError(Exception):
         self.cause = cause
 
 
-class TransformError(_CallableError):
+class TransformError(CallableError):
     """A :class:`TransformFields` raised, or returned a value that is not
     a ``dict``."""
 
     label = "TransformFields"
+    op: TransformFields
 
 
-class SplitError(_CallableError):
+class SplitError(CallableError):
     """A :class:`SplitEvent` raised, or returned a value that is not
     ``None`` or a ``(target, kwargs)`` tuple with a declared target."""
 
     label = "SplitEvent"
 
 
-def _transform_kwargs(
+def transform_kwargs(
     op: TransformFields | None,
     kwargs: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1624,7 +1597,7 @@ def _split_kwargs(
 _MIGRATE_FROM_ATTR = "__lge_migrate_from__"
 _ORIGIN_BACKFILL_ATTR = "__lge_origin_backfill__"
 _ORIGIN_TRANSFORM_ATTR = "__lge_origin_transform__"
-_VALUE_SOURCES_ATTR = "__lge_value_sources__"
+VALUE_SOURCES_ATTR = "__lge_value_sources__"
 
 
 def migrate_value_from(
@@ -1660,8 +1633,8 @@ def migrate_value_from(
         sources = tuple((module, name or cls.__name__) for module in old_modules)
         setattr(
             cls,
-            _VALUE_SOURCES_ATTR,
-            (*cls.__dict__.get(_VALUE_SOURCES_ATTR, ()), *sources),
+            VALUE_SOURCES_ATTR,
+            (*cls.__dict__.get(VALUE_SOURCES_ATTR, ()), *sources),
         )
         return cls
 
@@ -1793,7 +1766,7 @@ def migrate_from(
     return _wrap
 
 
-_BACKFILL_ATTR = "__lge_backfill__"
+BACKFILL_ATTR = "__lge_backfill__"
 
 
 def backfill(
@@ -1837,14 +1810,14 @@ def backfill(
         # ``cls.__dict__.get`` (not ``getattr``) so the marker doesn't leak
         # through MRO when a subclass inherits a decorated parent — same
         # contract as ``_MIGRATE_FROM_ATTR``.
-        existing = cls.__dict__.get(_BACKFILL_ATTR, ())
-        setattr(cls, _BACKFILL_ATTR, (*existing, entry))
+        existing = cls.__dict__.get(BACKFILL_ATTR, ())
+        setattr(cls, BACKFILL_ATTR, (*existing, entry))
         return cls
 
     return _wrap
 
 
-_TRANSFORM_ATTR = "__lge_transform__"
+TRANSFORM_ATTR = "__lge_transform__"
 
 
 def transform_fields(
@@ -1870,22 +1843,22 @@ def transform_fields(
     def _wrap(cls: type) -> type:
         # ``cls.__dict__`` (not ``getattr``) so the marker doesn't leak
         # through MRO when a subclass inherits a decorated parent — same
-        # contract as ``_BACKFILL_ATTR``. A second decorator would surface
+        # contract as ``BACKFILL_ATTR``. A second decorator would surface
         # at serde construction as a "Duplicate TransformFields" naming the
         # same auto-migration twice — say it here, where it happens.
-        if _TRANSFORM_ATTR in cls.__dict__:
+        if TRANSFORM_ATTR in cls.__dict__:
             raise ValueError(
                 f"@transform_fields: {cls.__qualname__} already carries a "
                 f"transform: one transform per class; compose in code, in "
                 f"one callable."
             )
-        setattr(cls, _TRANSFORM_ATTR, transform)
+        setattr(cls, TRANSFORM_ATTR, transform)
         return cls
 
     return _wrap
 
 
-_SPLIT_ATTR = "__lge_split__"
+SPLIT_ATTR = "__lge_split__"
 
 
 def split_event(
@@ -1914,19 +1887,19 @@ def split_event(
     def _wrap(cls: type) -> type:
         # ``cls.__dict__`` (not ``getattr``) so the marker doesn't leak
         # through MRO when a subclass inherits a decorated parent — same
-        # contract as ``_TRANSFORM_ATTR``.
-        if _SPLIT_ATTR in cls.__dict__:
+        # contract as ``TRANSFORM_ATTR``.
+        if SPLIT_ATTR in cls.__dict__:
             raise ValueError(
                 f"@split_event: {cls.__qualname__} already carries a split: "
                 f"one split per class; compose the cases in one select."
             )
-        setattr(cls, _SPLIT_ATTR, (select, targets))
+        setattr(cls, SPLIT_ATTR, (select, targets))
         return cls
 
     return _wrap
 
 
-def _serde_event_classes(
+def serde_event_classes(
     namespaces: Sequence[type], events: Sequence[type]
 ) -> list[type]:
     """Every event class a serde speaks for, in order, without repeats.
@@ -1937,7 +1910,7 @@ def _serde_event_classes(
 
     De-duplicated by class object: one class reached twice would have its
     ``@migrate_from`` migration collected twice, and a duplicated ``AddField``
-    is rejected by ``_flatten_and_validate`` as a double fill.
+    is rejected by ``flatten_and_validate`` as a double fill.
     """
     seen: set[int] = set()
     out: list[type] = []
@@ -1956,7 +1929,7 @@ def _serde_event_classes(
     return out
 
 
-def _init_fields(cls: type) -> frozenset[str]:
+def init_fields(cls: type) -> frozenset[str]:
     """The init fields of the event class *cls*: the fields a serde writes.
 
     The constructor rebuilds an ``init=False`` field.
@@ -1964,7 +1937,7 @@ def _init_fields(cls: type) -> frozenset[str]:
     return frozenset(f.name for f in fields(cls) if f.init)
 
 
-def _declares_migration(cls: type) -> bool:
+def declares_migration(cls: type) -> bool:
     """*cls* itself carries a read-time migration decorator.
 
     ``__dict__``, not ``getattr``: a subclass of a decorated class
@@ -1974,16 +1947,16 @@ def _declares_migration(cls: type) -> bool:
         cls.__dict__.get(attr)
         for attr in (
             _MIGRATE_FROM_ATTR,
-            _BACKFILL_ATTR,
+            BACKFILL_ATTR,
             _ORIGIN_BACKFILL_ATTR,
-            _TRANSFORM_ATTR,
+            TRANSFORM_ATTR,
             _ORIGIN_TRANSFORM_ATTR,
-            _SPLIT_ATTR,
+            SPLIT_ATTR,
         )
     )
 
 
-def _collect_decorated_migrations(
+def collect_decorated_migrations(
     namespaces: Sequence[type],
     events: Sequence[type] = (),
 ) -> tuple[
@@ -2002,7 +1975,7 @@ def _collect_decorated_migrations(
 
     For each decorated class with history ``[h0, h1, ..., hn]`` (oldest to
     newest), emit a :class:`Migration` whose operations form the chain
-    ``h0 → h1 → ... → hn → current``. ``_flatten_and_validate`` (called by
+    ``h0 → h1 → ... → hn → current``. ``flatten_and_validate`` (called by
     the serde) collapses each chain into a single dict lookup.
 
     The ``oldest_historic`` map keys current ``(module, qualname)`` to the
@@ -2015,14 +1988,14 @@ def _collect_decorated_migrations(
     qualname)`` the namespace walk reached, mapped to the class object
     itself. Events in it revive directly with no migration.
     ``NamespaceAwareSerde`` stores it as the read path's first port of call
-    (:func:`_resolve_identity`) and derives its ``revivable_identities`` /
+    (:func:`resolve_identity`) and derives its ``revivable_identities`` /
     the gate's coverage key set from it; the walk already
     happens here so the map is free.
     """
     out: list[Migration] = []
     oldest_historic: dict[tuple[str, str], tuple[str, str]] = {}
     scope: dict[tuple[str, str], type] = {}
-    for cls in _serde_event_classes(namespaces, events):
+    for cls in serde_event_classes(namespaces, events):
         current = (cls.__module__, cls.__qualname__)
         claimed = scope.setdefault(current, cls)
         if claimed is not cls:
@@ -2043,14 +2016,14 @@ def _collect_decorated_migrations(
             )
         # ``__dict__.get`` (not ``getattr``) — neither marker may leak
         # through MRO when a subclass inherits from a decorated parent.
-        if not _declares_migration(cls):
+        if not declares_migration(cls):
             continue
         history = cls.__dict__.get(_MIGRATE_FROM_ATTR, ())
-        backfills = cls.__dict__.get(_BACKFILL_ATTR, ())
+        backfills = cls.__dict__.get(BACKFILL_ATTR, ())
         origin_backfills = cls.__dict__.get(_ORIGIN_BACKFILL_ATTR, ())
-        transform = cls.__dict__.get(_TRANSFORM_ATTR)
+        transform = cls.__dict__.get(TRANSFORM_ATTR)
         origin_transforms = cls.__dict__.get(_ORIGIN_TRANSFORM_ATTR, ())
-        split = cls.__dict__.get(_SPLIT_ATTR)
+        split = cls.__dict__.get(SPLIT_ATTR)
         ops: list[Operation] = []
         if history:
             oldest_historic[current] = history[0]
@@ -2133,7 +2106,7 @@ def _collect_decorated_migrations(
     return tuple(out), oldest_historic, scope
 
 
-def _unreachable_migrate_from_siblings(
+def unreached_decorated_classes(
     scope: Collection[tuple[str, str]],
     *,
     marker: str = _MIGRATE_FROM_ATTR,

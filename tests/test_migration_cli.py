@@ -22,6 +22,7 @@ from _live_set_fixtures import (
 )
 from _migration_fixtures import (
     _CLI,
+    _MODULE,
     _TRIMMED,
     Shop,
     Trimmed,
@@ -31,6 +32,8 @@ from _migration_fixtures import (
     _target,
 )
 from conftest import Started
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import BaseModel, ConfigDict
 
 from langgraph_events import (
     DomainEvent,
@@ -56,6 +59,12 @@ if TYPE_CHECKING:
     import pytest
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from langgraph.checkpoint.memory import MemorySaver
+
+
+_PLACED_RENAME = (
+    "_live_set_fixtures:_releases.<locals>._OldPlaced to "
+    "_live_set_fixtures:_releases.<locals>._Placed"
+)
 
 
 CLI_TARGET: MigrationTarget | None = None
@@ -160,7 +169,7 @@ def _applied_clean(dropped: str) -> str:
     return (
         "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
         f"  t1: dropped {dropped}\n"
-        "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+        "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
         "1 unchanged, 0 refused)\n"
     )
 
@@ -315,6 +324,71 @@ def describe_gate_commands():
                 assert main(["baseline", "update", spec]) == 0
                 assert _read(target.baseline)["version"] == 6
 
+            def it_prints_each_change(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _target(tmp_path, Shop)
+                spec = _install(monkeypatch, target)
+
+                main(["baseline", "update", spec])
+
+                out = capsys.readouterr().out
+                assert out.startswith(f"lge baseline: updated {target.baseline}\n")
+                assert f"  + event {_MODULE}:Shop.Place.Placed\n" in out
+
+            def when_the_file_already_matches_the_code():
+                def it_says_so(
+                    tmp_path: Path,
+                    monkeypatch: pytest.MonkeyPatch,
+                    capsys: pytest.CaptureFixture[str],
+                ):
+                    target = _target(tmp_path, Shop)
+                    spec = _install(monkeypatch, target)
+                    main(["baseline", "update", spec])
+                    capsys.readouterr()
+
+                    main(["baseline", "update", spec])
+
+                    assert capsys.readouterr().out == (
+                        f"lge baseline: {target.baseline} matches the code\n"
+                    )
+
+        def when_the_committed_file_records_no_value_field():
+            def it_exits_two_and_names_the_flag(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _target(tmp_path, Shop)
+                target.baseline.write_text(
+                    json.dumps({"version": 5, "events": [], "values": []})
+                )
+                spec = _install(monkeypatch, target)
+
+                assert main(["baseline", "update", spec]) == 2
+                assert (
+                    f"Run: {_CLI} baseline update {spec} --no-value-change"
+                    in capsys.readouterr().err
+                )
+                assert _read(target.baseline)["version"] == 5
+
+            def with_the_flag():
+                def it_writes_version_6(
+                    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+                ):
+                    target = _target(tmp_path, Shop)
+                    target.baseline.write_text(
+                        json.dumps({"version": 5, "events": [], "values": []})
+                    )
+                    spec = _install(monkeypatch, target)
+
+                    code = main(["baseline", "update", spec, "--no-value-change"])
+
+                    assert code == 0
+                    assert _read(target.baseline)["version"] == 6
+
         def when_a_shipped_migration_left_the_code():
             def it_exits_two_and_prints_the_callers_command(
                 tmp_path: Path,
@@ -448,7 +522,7 @@ def describe_rewrite_command():
                 assert code == 0
                 assert out == (
                     "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
-                    "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+                    "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
                     "1 unchanged, 0 refused)\n"
                 )
                 assert err == ""
@@ -467,10 +541,34 @@ def describe_rewrite_command():
 
                 assert code == 1
                 assert capsys.readouterr().out == (
-                    "lge rewrite: not clean (last plan: plan: 1 thread, 1 rewrite, "
+                    "lge rewrite: not clean (last plan: 1 thread, 1 rewrite, "
                     "0 unchanged, 0 refused)\n"
-                    "  t1: needs a rewrite\n"
+                    f"  t1: needs a rewrite, migrates {_PLACED_RENAME}\n"
                     f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}\n"
+                )
+
+        def when_the_plan_also_refuses_a_thread():
+            def it_says_that_the_rewrite_skips_the_refused_thread(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                releases = _releases(tmp_path)
+                releases.seed("t1")
+                target = MigrationTarget(
+                    graph=releases.current.graph,
+                    baseline=releases.current.baseline,
+                    store=releases.current.store,
+                    threads=lambda saver: ["t1", "ghost"],
+                )
+                spec = _install(monkeypatch, target)
+
+                main(["rewrite", spec, "--expect", releases.expect])
+
+                assert capsys.readouterr().out.endswith(
+                    f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}\n"
+                    "  The rewrite skips each refused thread. Do the action that "
+                    "its reason names, then run the rewrite again.\n"
                 )
 
         def when_the_last_plan_refuses_a_thread():
@@ -576,7 +674,8 @@ def describe_rewrite_command():
                     report = out[start:]
                     assert code == 1
                     assert report[1].startswith(
-                        f"  t1: needs a rewrite, the last pass refused it: the "
+                        f"  t1: needs a rewrite, migrates {_PLACED_RENAME}, the "
+                        f"last pass refused it: the "
                         f"saver did not overwrite checkpoint {checkpoint_id}; "
                     )
 
@@ -597,7 +696,7 @@ def describe_rewrite_command():
                     out, err = capsys.readouterr()
                     assert code == 0
                     assert out == (
-                        "lge rewrite: clean (last plan: plan: 0 threads, "
+                        "lge rewrite: clean (last plan: 0 threads, "
                         "0 rewrite, 0 unchanged, 0 refused)\n"
                     )
                     assert err == ""
@@ -619,7 +718,7 @@ def describe_rewrite_command():
 
                     assert code == 0
                     assert capsys.readouterr().out == (
-                        "lge rewrite: clean (last plan: plan: 0 threads, "
+                        "lge rewrite: clean (last plan: 0 threads, "
                         "0 rewrite, 0 unchanged, 0 refused)\n"
                     )
                     with contextlib.closing(sqlite3.connect(path)) as conn:
@@ -753,6 +852,28 @@ def describe_rewrite_command():
                     f"{releases.expect}\n"
                 )
 
+            def with_accept_flags():
+                def it_keeps_each_accept_word_in_the_command(
+                    tmp_path: Path,
+                    monkeypatch: pytest.MonkeyPatch,
+                    capsys: pytest.CaptureFixture[str],
+                ):
+                    releases = _releases(tmp_path)
+                    spec = _install(monkeypatch, releases.previous)
+                    flags = ["--accept", "rewrite", "--accept", "raw-revive"]
+
+                    code = main(["rewrite", spec, "--expect", releases.expect, *flags])
+
+                    assert code == 3
+                    assert (
+                        capsys.readouterr()
+                        .err.splitlines()[-1]
+                        .endswith(
+                            f"{_CLI} rewrite {spec} --expect {releases.expect} "
+                            f"--accept rewrite --accept raw-revive"
+                        )
+                    )
+
 
 def describe_rewrite_drop():
     def when_the_target_drops_a_retired_event():
@@ -786,7 +907,7 @@ def describe_rewrite_drop():
 
                 assert code == 1
                 assert capsys.readouterr().out == (
-                    "lge rewrite: not clean (last plan: plan: 1 thread, 1 rewrite, "
+                    "lge rewrite: not clean (last plan: 1 thread, 1 rewrite, "
                     "0 unchanged, 0 refused)\n"
                     "  t1: needs a rewrite, drops 1 event of "
                     "test_migration_cli:_Gone\n"
@@ -951,7 +1072,7 @@ def describe_rewrite_drop():
 
             assert code == 1
             assert capsys.readouterr().out == (
-                "lge rewrite: not clean (last plan: plan: 1 thread, 0 rewrite, "
+                "lge rewrite: not clean (last plan: 1 thread, 0 rewrite, "
                 "0 unchanged, 1 refused)\n"
                 "  t1: refused, thread is paused on _Hold, a dropped class; "
                 "abandon it first\n"
@@ -969,7 +1090,7 @@ def describe_rewrite_drop():
 
             assert code == 0
             assert capsys.readouterr().out == (
-                "lge rewrite: clean (last plan: plan: 1 thread, 0 rewrite, "
+                "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
                 "1 unchanged, 0 refused)\n"
             )
             assert _stored_types(saver, "t1") == [Started, _Gone]
@@ -1001,8 +1122,8 @@ def describe_rewrite_accept():
                 assert code == 0
                 assert capsys.readouterr().out == (
                     "lge rewrite: accepted, rewrite (--accept rewrite; last plan: "
-                    "plan: 1 thread, 1 rewrite, 0 unchanged, 0 refused)\n"
-                    "  t1: needs a rewrite\n"
+                    "1 thread, 1 rewrite, 0 unchanged, 0 refused)\n"
+                    f"  t1: needs a rewrite, migrates {_PLACED_RENAME}\n"
                 )
 
     def when_the_last_plan_refuses_a_thread():
@@ -1078,8 +1199,60 @@ def describe_rewrite_accept():
                 assert code == 0
                 assert out[-2:] == [
                     "  The store did not settle after 3 passes.",
-                    f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}",
+                    f"  Run: {_CLI} rewrite {spec} --apply --expect "
+                    f"{releases.expect} --accept refused",
                 ]
+
+    def when_a_value_revives_raw():
+        def _raw_target(tmp_path: Path) -> MigrationTarget:
+            saver = InMemorySaver()
+            graph = _raw_graph(saver)
+            graph.invoke(HoldsPair(pair=_StrictPair(t=(1, 2))), config=_cfg("t1"))
+            return MigrationTarget(
+                graph=_raw_graph,
+                baseline=tmp_path / "b.json",
+                store=lambda: contextlib.nullcontext(saver),
+                threads=lambda saver: ["t1"],
+            )
+
+        def it_exits_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+            code = _rewrite(_raw_target(tmp_path), monkeypatch, "--accept", "rewrite")
+
+            assert code == 1
+
+        def when_accept_also_names_raw_revive():
+            def it_exits_zero_and_names_the_value(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _raw_target(tmp_path)
+                flags = ("--accept", "rewrite", "--accept", "raw-revive")
+
+                code = _rewrite(target, monkeypatch, *flags)
+
+                assert code == 0
+                assert capsys.readouterr().out == (
+                    "lge rewrite: accepted, clean (--accept rewrite --accept "
+                    "raw-revive; last plan: 1 thread, 0 rewrite, 1 unchanged, "
+                    "0 refused)\n"
+                    f"  t1: revives raw, accepted: {__name__}:_StrictPair: "
+                    f"t: tuple_type\n"
+                    "  Each later plan refuses these values again while the store "
+                    "holds them, unless it gets --accept raw-revive too.\n"
+                )
+
+    def when_accept_names_two_verdicts():
+        def it_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+            argv = ["--accept", "rewrite", "--accept", "refused"]
+
+            code = main(["rewrite", "m:t", "--expect", "x", *argv])
+
+            assert code == 2
+            assert capsys.readouterr().err == (
+                "error: --accept takes one verdict, and it got rewrite, refused. "
+                "Give the worst verdict of the last plan that still exits 0.\n"
+            )
 
     def when_accept_is_not_a_state():
         def it_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -1087,6 +1260,26 @@ def describe_rewrite_accept():
 
             assert code == 2
             assert "invalid choice: 'dirty'" in capsys.readouterr().err
+
+
+class _StrictPair(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    t: tuple[int, int]
+
+
+class HoldsPair(IntegrationEvent):
+    pair: _StrictPair | None = None
+
+
+@on(HoldsPair)
+def _on_pair(event: HoldsPair) -> None:
+    return None
+
+
+def _raw_graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+    saver.serde = NamespaceAwareSerde(events=[HoldsPair])
+    return EventGraph([_on_pair], checkpointer=saver)
 
 
 def describe_backup_command():

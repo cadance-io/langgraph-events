@@ -12,14 +12,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from langgraph_events._identity import Identity
-from langgraph_events.serde._value_shapes import ValueShape
 from langgraph_events.serde.migrations._core import (
     MigrationKey,
     MigrationSet,
     ValueIdentity,
-    _rename_sources,
     migration_fingerprint,
+    rename_sources,
 )
+from langgraph_events.serde.migrations._value_shapes import ValueShape
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -135,7 +135,7 @@ class CodeRecord:
         of a migration changed.
         """
         pruned = dict(history)
-        sources = _rename_sources(self.keys)
+        sources = rename_sources(self.keys)
         kept = {key.identity for key in current.keys if key.kind != "move"}
         for key in current.deleted_since(self.keys):
             if key.kind == "move" or key.identity in kept:
@@ -248,9 +248,14 @@ class Baseline:
             values=_read_values(values, version),
         )
 
+    @property
+    def text(self) -> str:
+        """The file text of this baseline in its own version."""
+        return json.dumps(self._payload(), indent=2, sort_keys=True) + "\n"
+
     def write(self, path: Path) -> None:
         """Write this baseline to *path* in its own version."""
-        path.write_text(json.dumps(self._payload(), indent=2, sort_keys=True) + "\n")
+        path.write_text(self.text)
 
     @property
     def digest(self) -> str:
@@ -338,7 +343,7 @@ class Baseline:
         """
         live = code.live_fields()
         history = self.history
-        value_live = code.serde.value_shapes()
+        value_live = {i: s.shape for i, s in code.live_shapes().items()}
         value_history = self.value_history
         if previous is not None and isinstance(previous.code, CodeRecord):
             history = previous.code.prune(history, code.migrations)
@@ -423,20 +428,34 @@ class Baseline:
                         f"~ event {identity.label} live "
                         f"{_listed(mine_live)} -> {_listed(their_live)}"
                     )
+            mine_values, their_values = self.code.value_live, other.code.value_live
+            new_live = {
+                (identity, their_values[identity])
+                for identity in mine_values.keys() & their_values.keys()
+                if mine_values[identity] != their_values[identity]
+            }
+            lines.extend(
+                f"~ value {identity.label} live {mine_values[identity].text} -> "
+                f"{shape.text}"
+                for identity, shape in sorted(new_live)
+            )
+        else:
+            new_live = set()
         for handler in sorted(self.handlers - other.handlers):
             lines.append(f"- handler {handler}")
         for handler in sorted(other.handlers - self.handlers):
             lines.append(f"+ handler {handler}")
         lines.extend(self._migration_changes(other))
-        lines.extend(self._value_changes(other))
+        lines.extend(self._value_changes(other, new_live))
         return tuple(lines)
 
     def _migration_changes(self, other: Baseline) -> list[str]:
         """The version line of an older file, then one line per migration
         that only one baseline records."""
         lines: list[str] = []
-        if isinstance(self.values, (ValuesUnrecorded, ValueFieldsUnrecorded)):
-            lines.append(f"~ version {self.values.version} -> {BASELINE_VERSION}")
+        unrecorded = self.value_fields_unrecorded
+        if unrecorded is not None:
+            lines.append(f"~ version {unrecorded.version} -> {BASELINE_VERSION}")
         mine_keys, their_keys = self.recorded_keys, other.recorded_keys
         if isinstance(mine_keys, MigrationsUnrecorded):
             mine_keys = frozenset()
@@ -449,9 +468,12 @@ class Baseline:
             )
         return lines
 
-    def _value_changes(self, other: Baseline) -> list[str]:
+    def _value_changes(
+        self, other: Baseline, new_live: set[tuple[ValueIdentity, ValueShape]]
+    ) -> list[str]:
         """One line per value identity that only one baseline records, and
-        per recorded shape that differs."""
+        per recorded shape that differs. A shape in *new_live* has its own
+        ``~ value ... live`` line already."""
         if not isinstance(other.values, Mapping):
             return []
         mine, theirs = self.value_history, other.value_history
@@ -469,8 +491,19 @@ class Baseline:
             lines.extend(
                 f"+ value {identity.label} shape {s.text}"
                 for s in sorted(after - before)
+                if (identity, s) not in new_live
             )
         return lines
+
+    @property
+    def value_fields_unrecorded(
+        self,
+    ) -> ValuesUnrecorded | ValueFieldsUnrecorded | None:
+        """Why this baseline records no value field, or ``None`` for a
+        version 6 file. A file of version 1 to 5 records none."""
+        if isinstance(self.values, (ValuesUnrecorded, ValueFieldsUnrecorded)):
+            return self.values
+        return None
 
     @property
     def value_history(self) -> dict[ValueIdentity, Shapes]:

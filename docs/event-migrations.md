@@ -177,9 +177,10 @@ The read path runs the origin stage (transform, then origin fills), the rename, 
 - **Replace, not merge.** The return value is the full kwargs the constructor receives. Return `kw` after an edit in place, or return a new dict. A transform that returns `{}` discards every stored field.
 - **A stable name.** Give the transform a function name at module level, or build it with a factory or `functools.partial`. See [Labels](migration-gate.md#labels) for the key of a local function or a partial. The [migration gate](migration-gate.md#the-rules) reports a lambda, a callable object, or a local function that captures a value with no stable form as `AnonymousCallable`.
 - **Idempotent.** A class-stage transform sees current payloads for ever, so it must accept a payload from every era. Use `kw.pop("x", None)`, not `del kw["x"]` or `kw["x"]`. Do not pop a field that the live class still has. The rewrite writes that field back, and the plan then refuses the thread with `does not settle`. Set the field to its new value instead.
+- **A change is a new value or a new type.** A rewrite stores the record again when a value or a type changed, for example `1` to `True`. A changed order of keys or of set members is not a change. A value class follows the same rule.
 - **One transform per identity and stage.** Compose the steps in one callable. A second decorator is rejected at decoration. A second hand-authored operation is rejected at serde construction.
 - **The target must resolve**, live or as a rename source, the same rule as `AddField`.
-- **A transform that raises, or returns a non-dict,** fails the read with `Cannot revive <stored identity>: TransformFields raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it.
+- **A transform that raises, or returns a non-dict,** fails the read with `Cannot revive <stored identity>: TransformFields raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. Its `cause` holds the error.
 - `migrate_from(transform=...)` takes exactly one historic qualname per decorator, the same rule as `backfill=`. The two can sit on one decorator. The transform runs first.
 - A transform cannot be written under `legacy_write`. See [Rolling deploys](#rolling-deploys).
 
@@ -230,7 +231,7 @@ assert failed == Job.Failed(reason="disk full")
 - **The source must resolve live.** A split keyed on a rename source is refused at serde construction. Declare the split on the live target instead. It runs after the rename, on every era.
 - **A target is not split again.** A split runs once, on the stored identity. A target that is itself a split source keeps the kwargs `select` returned.
 - **A split changes what the retirement tools see.** `threads_paused_on(Source)` does not return a thread whose pending interrupt splits to a target. Filter on the target class instead.
-- **A `select` failure fails the read** with `Cannot revive <stored identity>: SplitEvent raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the stored identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. A failure is: `select` raises, returns a value that is not `None` or a `(target, kwargs)` tuple, returns a target outside `targets`, or returns kwargs that are not a `dict`.
+- **A `select` failure fails the read** with `Cannot revive <stored identity>: SplitEvent raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the stored identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. Its `cause` holds the error. A failure is: `select` raises, returns a value that is not `None` or a `(target, kwargs)` tuple, returns a target outside `targets`, or returns kwargs that are not a `dict`.
 - **There is no dotted discriminator path.** A nested value normally arrives revived, so `result.status` means `getattr`. Under `LANGGRAPH_STRICT_MSGPACK=true`, or when the module of the value is not in `allowed_msgpack_modules`, the same stored bytes arrive as a plain `dict`. Your `select` owns the access, and a `KeyError` there is ordinary Python.
 - A split cannot be written under `legacy_write`. See [Rolling deploys](#rolling-deploys).
 
@@ -557,12 +558,12 @@ The transform runs on the stored fields of each record of the class, before Lang
 
 - It receives a copy of the stored fields, with each stored value revived, for example a `UUID` or an enum member.
 - The return value replaces the stored fields.
-- It must be idempotent, because it also reads the values that the current release writes.
+- It must return its input unchanged when the input already has the live shape, because it also reads the values that the current release writes. When a transform changes a value of the live shape, `check` passes. A rewrite plan reads each thread that holds such a value as `needs a rewrite`, also a value that the current release wrote. Nothing tells it apart from a needed migration. See [What the gate does not verify](#what-the-gate-does-not-verify).
 - It needs a stable name, and a class has one transform.
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
 - A transform that raises, returns a non-dict, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
 
-LangGraph always receives the fields that the transform returns. A rewrite stores the record again only when a value or a type changed. `1` and `True` are different types. A changed order of keys or of set members is not a change, so a second rewrite plan is `unchanged`.
+LangGraph always receives the fields that the transform returns. A rewrite stores the record again only when a value or a type changed. `1` and `True` are different types. A changed order of keys or of set members is not a change, so a second rewrite plan is `unchanged`. An event follows the same rule.
 
 ### A value inside a pydantic dump
 
@@ -582,6 +583,8 @@ class Order(BaseModel):
     returns: list[Shipping] = []
 ```
 
+A class that sits only inside a dump needs no `@transform_fields` of its own. The transform of the record can call any plain function, such as `legacy_speed`.
+
 The same rule holds at any depth. When `Cart` holds `Order` in its dump, and `Order` holds `Shipping`, the record is `Cart`. Its transform reaches `fields["order"]["shipping"]`:
 
 ```python
@@ -594,7 +597,7 @@ def legacy_cart(fields: dict[str, Any]) -> dict[str, Any]:
 
 A model that holds itself, for example a tree node with `children: list[Node]`, is its own record. Its transform must call itself on each child.
 
-`NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add.
+`NamespaceAwareSerde` raises `ValueError` at construction when a dump holds a class with a transform and the record of the dump has none. The message names the record, the field path and the call to add. A dump holds a `NamedTuple` as a list of its items, not as a dict. Build its fields with `dict(zip(Pair._fields, items))` before you call its transform.
 
 The `revive` rule of `check` proves that the transform of the record handles each place. Serde construction only proves that the record has a transform.
 
@@ -609,6 +612,8 @@ The `revive` rule of `check` proves that the transform of the record handles eac
 | `@transform_fields` on an enum | LangGraph stores a member by its value, with no field names |
 | `@transform_fields` on a pydantic root model | LangGraph stores its root value, with no field names. Put the transform on the class that holds it |
 | `@transform_fields` on a `TypedDict` | LangGraph stores a `TypedDict` as a plain dict with no class name. Put the transform on the class that holds it |
+| `@transform_fields` on a `NamedTuple` of a module of the standard library or of a framework package | The serde does not read such a class by name. Pass it in `values=` |
+| A class with a transform inside a pydantic root model | A root model stores its root with no field names, so no transform can run there. Hold the class in a pydantic model or a dataclass |
 | A transform keyed on a class that is neither an event nor a value class stored by name | The transform would never run |
 | A transform keyed on the old identity of a [move](#moving-a-value-class) | A move relabels the old identity first, so key the transform on the live class |
 | `@backfill` or `@split_event`, or their operations, on a class that is not an event | They run on an event only. Use `@transform_fields` to add or reshape a field |
@@ -616,22 +621,40 @@ The `revive` rule of `check` proves that the transform of the record handles eac
 
 ### What the gate does not verify
 
-The shape of a place comes from its annotation. `check` places a dataclass, a `TypedDict` or a pydantic model under `T`, `T | Other`, `list`, `tuple`, `Sequence`, `dict` and `Mapping`. It passes, and prints `not verified <class> at <place>`, in these cases:
+The shape of a place comes from its annotation. `check` places a dataclass, a `TypedDict` or a pydantic model under `T`, `T | Other`, `list`, `tuple`, `Sequence`, `dict`, `Mapping`, a type alias and a `NewType`. It passes, and prints `not verified <class> at <place>`, in these cases:
 
 - The dump holds a value class in another form, for example a `NamedTuple`, a pydantic root model, or a generic container.
 - The value class is a pydantic root model. The gate prints its place as `root`.
 - A template would hold more than 2000 fields. The gate then cuts the deepest places.
 
+A pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, can convert old field names itself. The gate cannot run a validator on a stored value, so the field names decide for such a class too:
+
+| The stored names | `check` |
+|---|---|
+| fit the live class | passes and prints nothing |
+| do not fit, and the class has no transform | fails with `unrevivable-value`. The finding says `<class> has a validator or an alias that can convert these fields: <problems>. The gate cannot run a validator.`, and asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data |
+| fit after the transform of the class | passes |
+
+The `<problems>` name only the stored fields or tags that the class does not accept. A finding whose only problem is a required field that is not stored gets no such sentence.
+
+Pydantic ignores an unknown field by default. So a stored field that the validator does not convert, and that the class does not accept, also fails `check`. The rewrite plan judges each real stored value of the class with its constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
+
 Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`. For the same reason, `check` passes and prints nothing in these cases:
 
 - A plain value became a class, for example `x: int` became `x: Inner`.
 - An optional class became required, for example `x: Inner | None = None` became `x: Inner`.
+- An optional plain value became required, for example `note: str | None = None` became `note: str`.
+- A field got a new constraint, for example `Field(pattern=...)` or `Field(gt=0)`.
 
-A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class.
+A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class, or with a value that the constraint accepts. The rewrite plan judges each real stored value with the class, so it refuses such a thread. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
+
+| What the transform does | What catches it |
+|---|---|
+| It changes a value that already has the live shape, for example `fields["unit"] = "percent"` | `check` passes. A rewrite plan reads each thread that holds such a value as `needs a rewrite`, also a value that the current release wrote. Nothing tells it apart from a needed migration. |
 
 ### Reaching the class
 
-The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
+The serde reaches a value class from the annotations of the event fields and the stored type of each reducer. A class of a third-party package counts as your own class, because LangGraph stores it by name. So the baseline records its shape, and an upgrade of the package that changes a field gives `baseline-stale` and can fail the `revive` rule. A class behind a field typed `Any` or `object` is not reached, so its transform does nothing. The serde then warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope`. Pass the class in `values=`. `EventGraph.from_namespaces` takes no `values=`. Build the serde from the topology instead:
 
 ```python
 from langgraph_events import EventGraph, EventTopology
@@ -641,7 +664,7 @@ saver.serde = topology.serde(values=[Shipping])
 graph = EventGraph.of(topology, checkpointer=saver)
 ```
 
-LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value class that `allowed_msgpack_modules` does not name. The read still revives the class. To allow the classes and stop the log, see step 2 of [Moving a value class](#moving-a-value-class).
+LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value class that `allowed_msgpack_modules` does not name. The read still revives the class. To allow the classes, see step 2 of [Moving a value class](#moving-a-value-class). In the default mode, an allowlist does not stop the log. Only `LANGGRAPH_STRICT_MSGPACK=true` changes it, and that mode blocks each class that the allowlist does not name.
 
 ### The lifecycle
 
@@ -651,11 +674,14 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
     - A required field was added, and no transform adds it.
     - The transform of a record misses a place in its dump, for example `returns[]`.
     - A place changed its container, for example from `Shipping` to `list[Shipping]`.
-    - A transform is not idempotent. The rule reads each payload that it sends a second time, and a change fails. A change that depends on a stored value, such as a counter, is not detected. A transform must return its input unchanged when the input already has the live shape.
+    - A transform is not idempotent. The rule reads each payload that it sends a second time, and a change fails. A change that depends on a stored value, such as a counter, is not detected.
 
-    The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. The rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
+    The rule sends the value of a field whose annotation is a `Literal` with one `str`, `int` or `bool` value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. When the fields at a place hold the tag of an option, the rule judges them against each option with that tag only. When they hold a tag that no option has, the rule fails with `<place>: no option accepts the tag '<tag>'`. A tag field that holds another value than the `Literal` of its class fails too. The rule sends `None` for each other plain value, an enum member included. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
+
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
+
+A pydantic model whose class refuses its stored fields still reads. LangGraph builds it with `model_construct`, with no validation, so its fields hold raw data. Pydantic can then warn `PydanticSerializationUnexpectedValue` when the value is written. A `rewrite` plan refuses such a thread with `<module>:<name>: <place>: <error type> revives raw`. So the plan is not clean, and `--apply` does not write the thread. Add or fix the transform, then plan again. The plan judges every pydantic value of the store with the call of LangGraph's reader, on the real stored fields. A class that refuses its own valid data, for example through a strict tuple field, also refuses its thread. Fix the class, or pass `--accept raw-revive`. To judge a value, the plan builds it once more with its constructor, so its validators run again.
 
 A read of a record whose bytes hold the module and the name of a class with a transform revives the fields and runs the transform. This applies to the values that the current release writes too. The read of any other value record pays one byte search.
 

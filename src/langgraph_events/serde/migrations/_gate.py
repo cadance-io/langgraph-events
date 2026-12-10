@@ -7,7 +7,6 @@ command, rendered with the caller's own arguments.
 
 import shlex
 import typing
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -27,14 +26,16 @@ from langgraph_events.serde.migrations._core import (
 from langgraph_events.serde.migrations._revive import (
     revival_failure,
     value_revival_failure,
-    value_shape_failure,
+    value_shape_verdict,
 )
+from langgraph_events.serde.migrations._value_shapes import unverified_places
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from langgraph_events._identity import Identity
     from langgraph_events.serde.migrations._core import ValueIdentity
+    from langgraph_events.serde.migrations._live_set import Accept
     from langgraph_events.serde.migrations._target import MigrationTarget, Snapshot
 
 Rule = Literal["baseline", "names", "coverage", "revive", "handlers", "release"]
@@ -57,14 +58,17 @@ class Invocation:
     target: str
     previous: str | None = None
 
-    def baseline_update(self, *, prune: bool = False) -> str:
-        """The ``baseline update`` command. *prune* asks for ``--previous``."""
+    def baseline_update(
+        self, *, prune: bool = False, no_value_change: bool = False
+    ) -> str:
+        """The ``baseline update`` command. *prune* asks for ``--previous``.
+        *no_value_change* adds ``--no-value-change``."""
         command = f"{PROGRAM} baseline update {self.target}"
         if self.previous is not None:
-            return f"{command} --previous {shlex.quote(self.previous)}"
-        if prune:
-            return f"{command} --previous {_PREVIOUS_PLACEHOLDER}"
-        return command
+            command += f" --previous {shlex.quote(self.previous)}"
+        elif prune:
+            command += f" --previous {_PREVIOUS_PLACEHOLDER}"
+        return f"{command} --no-value-change" if no_value_change else command
 
     def baseline_hold(self, label: str) -> str:
         """The ``baseline hold`` command for the migration *label*."""
@@ -78,10 +82,21 @@ class Invocation:
             f"--reason <why> --previous {previous}"
         )
 
-    def rewrite(self, expect: str, *, apply: bool = False) -> str:
-        """The ``rewrite`` command. *apply* asks for ``--apply``."""
+    def check(self) -> str:
+        """The ``check`` command."""
+        command = f"{PROGRAM} check {self.target}"
+        if self.previous is not None:
+            return f"{command} --previous {shlex.quote(self.previous)}"
+        return command
+
+    def rewrite(
+        self, expect: str, *, apply: bool = False, accept: Accept | None = None
+    ) -> str:
+        """The ``rewrite`` command. *apply* asks for ``--apply``. *accept*
+        adds its ``--accept`` flags."""
         flag = " --apply" if apply else ""
-        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}"
+        flags = accept.flags if accept is not None else ""
+        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}{flags}"
 
 
 class PreviousRequiredError(ValueError):
@@ -101,6 +116,50 @@ class PreviousRequiredError(ValueError):
             f"These migrations left the code: {labels}. Only the baseline of "
             f"the previous release says whether a release shipped them. "
             f"Run: {invocation.baseline_update(prune=True)}"
+        )
+
+
+class ValueFieldsUnrecordedError(ValueError):
+    """The committed baseline records no value field, and the update does
+    not state that the code changes no value.
+
+    A file of version 1 to 5 records no value field. The first version 6
+    file records the value shapes of the code as the shapes that a release
+    stored. So a value field that the same code changed is never judged.
+    """
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(self.render(Invocation(TARGET_PLACEHOLDER)))
+
+    def render(self, invocation: Invocation) -> str:
+        return (
+            f"The committed baseline is version {self.version} and records no "
+            f"value field. This update records the value fields of the code as "
+            f"the fields that a release stored. So the gate never judges a value "
+            f"class that this code moves, or a value field that it changes. Run "
+            f"this update on code that changes no value, for example on the "
+            f"commit before the value change, and state it. Run: "
+            f"{invocation.baseline_update(no_value_change=True)}. In Python, "
+            f"call update_baseline(target, no_value_change=True)."
+        )
+
+
+class NoValueChangeRefusedError(ValueError):
+    """``no_value_change`` states that the code changes no value, and the
+    update cannot accept the statement for the *cause*."""
+
+    def __init__(self, cause: str) -> None:
+        self.cause = cause
+        super().__init__(self.render(Invocation(TARGET_PLACEHOLDER)))
+
+    def render(self, invocation: Invocation) -> str:
+        return (
+            f"--no-value-change states that the code changes no value, but "
+            f"{self.cause}. Run: "
+            f"{invocation.baseline_update(no_value_change=True)} on the commit "
+            f"before the value change, then {invocation.baseline_update()} on "
+            f"this commit."
         )
 
 
@@ -138,7 +197,9 @@ class BaselineStale:
             (
                 "The committed baseline records no value field, so run this "
                 "update on code that moves no value class and changes no value "
-                "field.",
+                "field, for example on the commit before the value change. "
+                "--no-value-change states that fact. In Python, call "
+                "update_baseline(target, no_value_change=True).",
             )
             if self.values_unrecorded
             else ()
@@ -148,7 +209,8 @@ class BaselineStale:
                 *explanation,
                 *changes,
                 *values,
-                f"Run: {invocation.baseline_update()}",
+                "Run: "
+                + invocation.baseline_update(no_value_change=self.values_unrecorded),
             )
         changed = tuple(
             f"{old.label} and {new.label} are of the same kind on the same "
@@ -163,7 +225,10 @@ class BaselineStale:
             "A migration left the code. When the previous release shipped it, "
             "the update with --previous drops the history it covered.",
             *values,
-            f"Run: {invocation.baseline_update(prune=True)}",
+            "Run: "
+            + invocation.baseline_update(
+                prune=True, no_value_change=self.values_unrecorded
+            ),
         )
 
 
@@ -352,11 +417,18 @@ class ValueTransformOutOfScope:
 @dataclass(frozen=True)
 class UnrevivableValue:
     """A recorded value identity that LangGraph cannot rebuild as its live
-    class: the allowlist blocks it, or a field is ``init=False``."""
+    class: the allowlist blocks it, or the constructor refuses the stored
+    fields. Or a recorded shape does not fit the live class after every
+    value migration.
+
+    ``reshape`` is the qualname of the live class for a shape that does not
+    fit, and ``None`` for a class that LangGraph cannot rebuild.
+    """
 
     code: ClassVar[str] = "unrevivable-value"
     identity: ValueIdentity
     error: str
+    reshape: str | None = None
 
     @property
     def subject(self) -> str:
@@ -364,9 +436,21 @@ class UnrevivableValue:
 
     def lines(self, invocation: Invocation) -> tuple[str, ...]:
         """The read error, then the next command."""
+        if self.reshape is not None:
+            remedy = (
+                f"Add or fix @transform_fields on {self.reshape}, then run: "
+                f"{invocation.check()}"
+            )
+        else:
+            remedy = (
+                f"Fix the class or the allowlist, then run: "
+                f"{invocation.baseline_update()}"
+            )
+        first, *rest = self.error.splitlines()
         return (
-            f"A stored value of this identity does not revive: {self.error}.",
-            f"Fix the class or the allowlist, then run: {invocation.baseline_update()}",
+            f"A stored value of this identity does not revive. {first}",
+            *rest,
+            remedy,
         )
 
 
@@ -519,7 +603,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
                 committed.changes_to(want),
                 deleted,
                 _changed(deleted, committed, code),
-                values_unrecorded=not isinstance(committed.values, Mapping),
+                values_unrecorded=committed.value_fields_unrecorded is not None,
             )
         )
     findings.extend(
@@ -555,20 +639,39 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         held=tuple(
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
-        unverified=code.serde.unverified_value_places(),
+        unverified=unverified_places(code.live_shapes()),
     )
 
 
-def update_baseline(target: MigrationTarget, *, previous: Path | None = None) -> None:
-    """Write the baseline the code of *target* needs.
+_LAYOUT_CHANGE = (
+    "~ the layout of the file: the same content, in the layout that the update writes"
+)
+
+
+def update_baseline(
+    target: MigrationTarget,
+    *,
+    previous: Path | None = None,
+    no_value_change: bool = False,
+) -> tuple[str, ...]:
+    """Write the baseline the code of *target* needs, and return one line
+    per difference from the committed baseline. A file that already holds
+    that text is not written. A file with the same content in another
+    layout gives one line that says so.
 
     With *previous*, the baseline of the previous release, the update drops
     the history of each migration that release shipped and the code no
-    longer holds.
+    longer holds. *no_value_change* states that the code changes no value
+    class and no value field. A committed file of version 1 to 5 needs it.
 
     Raises:
         PreviousRequiredError: when *previous* is not given and a migration
             that the committed baseline records left the code.
+        ValueFieldsUnrecordedError: when the committed baseline records no
+            value field and *no_value_change* is false.
+        NoValueChangeRefusedError: when *no_value_change* is true, and the
+            update adds a value transform or a value move, or the committed
+            baseline records no migration and the code holds one.
     """
     code = target.snapshot()
     committed = Baseline.read(target.baseline)
@@ -576,7 +679,51 @@ def update_baseline(target: MigrationTarget, *, previous: Path | None = None) ->
         deleted = _deleted(committed, code)
         if deleted:
             raise PreviousRequiredError(deleted)
-    committed.updated(code, _read_previous(previous)).write(target.baseline)
+    unrecorded = committed.value_fields_unrecorded
+    if unrecorded is not None and not no_value_change:
+        raise ValueFieldsUnrecordedError(unrecorded.version)
+    if no_value_change:
+        _refuse_value_migrations(committed, code)
+    updated = committed.updated(code, _read_previous(previous))
+    changes = committed.changes_to(updated)
+    path = target.baseline
+    if path.exists() and path.read_text() == updated.text:
+        return changes
+    layout_only = committed == updated and path.exists()
+    path.write_text(updated.text)
+    return (_LAYOUT_CHANGE,) if layout_only else changes
+
+
+def _refuse_value_migrations(committed: Baseline, code: Snapshot) -> None:
+    """Raise when the code holds a value transform or a value move that
+    *committed* does not record. Such a migration proves that the code
+    changes a value, so ``no_value_change`` would state a false fact.
+
+    Raises:
+        NoValueChangeRefusedError: when the update adds a value migration,
+            or when *committed* records no migration and the code holds one.
+    """
+    values = code.serde.client_tables.value_transform_table
+    migrations = sorted(
+        key
+        for key in code.migrations.keys
+        if key.kind == "move"
+        or (key.kind == "transform" and (key.module, key.qualname) in values)
+    )
+    recorded = committed.recorded_keys
+    if isinstance(recorded, MigrationsUnrecorded):
+        if migrations:
+            raise NoValueChangeRefusedError(
+                f"the committed baseline of version {recorded.version} records "
+                f"no migration, so the update cannot tell whether the value "
+                f"migrations {', '.join(k.label for k in migrations)} are new"
+            )
+        return
+    added = [k.label for k in migrations if k not in recorded]
+    if added:
+        raise NoValueChangeRefusedError(
+            f"the update adds the value migrations {', '.join(added)}"
+        )
 
 
 def hold_migration(
@@ -689,7 +836,7 @@ def _value_findings(
     """The ``coverage`` and ``revive`` rules for each recorded value."""
     if isinstance(judged.values, ValuesUnrecorded):
         return []
-    moves = code.serde._client_tables.value_move_table
+    moves = code.serde.client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
     for identity, shapes in sorted(
@@ -707,10 +854,14 @@ def _value_findings(
             )
             continue
         failure = value_revival_failure(code.serde, live)
-        if failure is None and shapes is not None:
-            failure = value_shape_failure(code.serde, identity, live, shapes)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
+            continue
+        if shapes is None:
+            continue
+        misfit = value_shape_verdict(code, identity, live, shapes)
+        if misfit is not None:
+            findings.append(UnrevivableValue(identity, misfit, live.__qualname__))
     return findings
 
 

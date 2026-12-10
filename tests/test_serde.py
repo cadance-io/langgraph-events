@@ -46,7 +46,7 @@ from langgraph_events.serde._jsonplus import (
     EXT_NAMESPACE_AWARE_EVENT,
     UnrevivedIdentity,
     _option,
-    _scan_identities,
+    scan_identities,
 )
 from langgraph_events.serde.migrations import (
     RenameEvent,
@@ -921,7 +921,7 @@ def describe_NamespaceAwareSerde():
         def when_a_placeholder_is_in_the_payload():
             def it_raises_naming_the_identity_and_the_remedy():
                 serde = NamespaceAwareSerde()
-                placeholder = UnrevivedIdentity(module="app.events", qualname="Gone")
+                placeholder = UnrevivedIdentity("app.events", "Gone", "ImportError: x")
 
                 with pytest.raises(
                     ValueError,
@@ -1356,7 +1356,7 @@ def describe_NamespaceAwareSerde():
                 # marker and produced a second entry, triggering
                 # "Duplicate rename source" at serde construction.
                 serde = NamespaceAwareSerde(namespaces=[SubLeak])
-                sources = [old_qn for (_, old_qn) in serde._client_tables.rename_table]
+                sources = [old_qn for (_, old_qn) in serde.client_tables.rename_table]
                 assert sources == ["SubLeak.OldParent"]
 
             def it_encodes_subclass_instances_under_their_own_qualname():
@@ -2109,7 +2109,7 @@ def describe_NamespaceAwareSerde():
 
                 a_sources = [
                     old_qn
-                    for (_, old_qn) in serde._tables.rename_table
+                    for (_, old_qn) in serde.tables.rename_table
                     if old_qn.startswith("ScopeFixtureA.")
                 ]
                 assert a_sources == []
@@ -2121,7 +2121,7 @@ def describe_NamespaceAwareSerde():
 
                 a_sources = [
                     old_qn
-                    for (_, old_qn) in serde._tables.rename_table
+                    for (_, old_qn) in serde.tables.rename_table
                     if old_qn.startswith("ScopeFixtureA.")
                 ]
                 assert a_sources == ["ScopeFixtureA.Persisted"]
@@ -2132,8 +2132,8 @@ def describe_NamespaceAwareSerde():
                 # authored ``migrations=`` entries (none here) would apply.
                 serde = NamespaceAwareSerde()
 
-                assert serde._client_tables.rename_table == {}
-                assert serde._client_tables.addfield_table == {}
+                assert serde.client_tables.rename_table == {}
+                assert serde.client_tables.addfield_table == {}
 
         def when_class_is_decorated_but_out_of_scope():
             def with_legacy_write_enabled():
@@ -2655,7 +2655,7 @@ def describe_backfill():
             # addfield table.
             serde = NamespaceAwareSerde(namespaces=[BackfillSubLeak])
 
-            targets = [qn for (_, qn) in serde._tables.addfield_table]
+            targets = [qn for (_, qn) in serde.tables.addfield_table]
             assert targets == ["BackfillSubLeak.Parent"]
 
     def when_backfill_decorators_are_stacked():
@@ -2740,7 +2740,7 @@ def describe_origin_scoped_backfill():
             # duplicate-fill guard at construction.
             serde = NamespaceAwareSerde(namespaces=[OriginBackfillSubLeak])
 
-            assert list(serde._tables.origin_addfield_table) == [
+            assert list(serde.tables.origin_addfield_table) == [
                 (OriginBackfillSubLeak.__module__, "OriginBackfillSubLeak.OldParent")
             ]
 
@@ -3342,15 +3342,13 @@ def describe_TransformFields():
 
         def with_tolerate_unresolved():
             def it_degrades_and_collects_the_identity():
-                from langgraph_events.serde._jsonplus import UnrevivedIdentity
-
                 serde = _serde()
                 with serde.tolerate_unresolved() as unresolved:
                     revived = serde.loads_typed(_payload)
 
-                placeholder = UnrevivedIdentity(Reshaped.__module__, "Reshaped.Trimmed")
-                assert revived == placeholder
-                assert unresolved == [placeholder]
+                assert revived[:2] == (Reshaped.__module__, "Reshaped.Trimmed")
+                assert revived.cause.startswith("TransformFields raised ")
+                assert unresolved == [revived]
 
     def when_the_transform_returns_a_non_dict():
         def it_raises_naming_the_stored_identity_and_the_type():
@@ -3726,9 +3724,12 @@ def describe_SplitEvent():
                 with serde.tolerate_unresolved() as unresolved:
                     revived = serde.loads_typed(_stored)
 
-                placeholder = UnrevivedIdentity(Work.__module__, "Work.Completed")
-                assert revived == placeholder
-                assert unresolved == [placeholder]
+                assert revived == UnrevivedIdentity(
+                    Work.__module__,
+                    "Work.Completed",
+                    "SplitEvent raised KeyError: 'missing'",
+                )
+                assert unresolved == [revived]
 
     def when_select_returns_the_wrong_shape():
         # ``targets`` was validated at construction. A target outside it
@@ -3986,7 +3987,7 @@ def describe_scan_identities():
             [_ScanOuter(inner=_ScanInner()), Interrupt(value=_ScanInner(), id="i1")]
         )
 
-        assert _scan_identities(data) == [
+        assert scan_identities(data) == [
             (_ScanOuter.__module__, "_ScanOuter"),
             (_ScanInner.__module__, "_ScanInner"),
             (_ScanInner.__module__, "_ScanInner"),
@@ -3996,7 +3997,7 @@ def describe_scan_identities():
         serde = NamespaceAwareSerde(events=())
         _, data = serde.dumps_typed({"_cursor": 3, "items": [1, "a"]})
 
-        assert _scan_identities(data) == []
+        assert scan_identities(data) == []
 
 
 def describe_record_reads():
@@ -4007,7 +4008,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(namespaces=[_Rec])
         mod = _Rec.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
             serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
 
@@ -4020,7 +4021,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecSameIdentity,))
         mod = _RecSameIdentity.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed(_RecSameIdentity()))
 
         assert [read[:4] for read in reads] == [
@@ -4039,7 +4040,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecIdentityTransform,))
         mod = _RecIdentityTransform.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed(_RecIdentityTransform()))
 
         assert [read[:4] for read in reads] == [
@@ -4050,7 +4051,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecFilled,))
         mod = _RecFilled.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_RecFilled", {}))
             serde.loads_typed(serde.dumps_typed(_RecFilled(flag=False)))
 
@@ -4063,7 +4064,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecUntouched,))
         mod = _RecUntouched.__module__
 
-        with serde.tolerate_unresolved() as unresolved, serde._record_reads() as reads:
+        with serde.tolerate_unresolved() as unresolved, serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_RecGone", {}))
 
         assert [u.qualname for u in unresolved] == ["_RecGone"]
@@ -4073,7 +4074,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecUntouched,))
         mod = _RecUntouched.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed([_RecUntouched()]))
 
         assert [read[:4] for read in reads] == [
@@ -4084,7 +4085,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(namespaces=[_Rec])
         mod = _Rec.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             pass
         serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
 
@@ -4280,9 +4281,10 @@ def describe_pending_reducer_write():
             with serde.tolerate_unresolved() as unresolved:
                 revived = serde.loads_typed(stored)
 
-            placeholder = UnrevivedIdentity(Tally.__module__, "Tally.Gone")
+            (placeholder,) = unresolved
+            assert placeholder[:2] == (Tally.__module__, "Tally.Gone")
+            assert placeholder.cause.startswith(("ImportError", "AttributeError"))
             assert revived == _Contributions([placeholder])
-            assert unresolved == [placeholder]
 
     def when_LangGraph_reads_the_FoldReducer_write():
         # A release up to 0.51.0 reads an unknown ext code through LangGraph,
@@ -4294,3 +4296,17 @@ def describe_pending_reducer_write():
             )
 
             assert JsonPlusSerializer().loads_typed(stored) is None
+
+
+def describe_UnrevivedIdentity():
+    def describe_causes():
+        def when_a_cause_spans_lines_or_is_long():
+            def it_gives_the_first_line_cut_to_200_characters():
+                placeholders = [
+                    UnrevivedIdentity("m", "A", "KeyError: 'k'\nthe stored fields"),
+                    UnrevivedIdentity("m", "B", "x" * 300),
+                ]
+
+                causes = UnrevivedIdentity.causes(placeholders)
+
+                assert causes == f"KeyError: 'k'. {'x' * 197}..."

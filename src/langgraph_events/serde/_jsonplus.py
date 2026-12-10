@@ -28,7 +28,7 @@ from langgraph_events.serde._ext_codes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from langgraph_events.serde.migrations._core import Migration, MigrationTables
 from langgraph.checkpoint.serde.jsonplus import (
@@ -67,38 +67,42 @@ if not hasattr(JsonPlusSerializer(), "_unpack_ext_hook"):  # pragma: no cover
 # The dataclass ``TypeError`` for a kwarg the class does not declare.
 # ``_revival_remedy`` and the revive gate's failure hint both read the
 # field name out of it.
-_UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
+UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 
-# Imported AFTER ``_UNEXPECTED_KWARG_RE`` and ``_option`` are bound: ``_core``
+# Imported AFTER ``UNEXPECTED_KWARG_RE`` and ``_option`` are bound: ``_core``
 # pulls in the ``serde.migrations`` package whose ``__init__`` re-exports
 # ``testing``, which imports those names back from this module. Defining them
 # first lets that re-entry resolve against a partially-initialized
 # ``_jsonplus`` without a circular import.
 from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
-from langgraph_events.serde._value_shapes import ValueShape  # noqa: E402
+from langgraph_events.serde._stored import (  # noqa: E402
+    StoredValue,
+    same_stored_value,
+)
 from langgraph_events.serde._values import (  # noqa: E402
-    FieldCodec,
+    ExtRead,
+    FieldsNotStoredError,
     ValueRead,
     ValueReader,
+    ValueReadError,
     ValueScope,
 )
 from langgraph_events.serde.migrations._core import (  # noqa: E402
-    _TRANSFORM_ATTR,
-    _VALUE_SOURCES_ATTR,
     PROGRAM,
     TARGET_PLACEHOLDER,
+    CallableError,
     MigrationSet,
     SplitEvent,
+    TransformError,
     TransformFields,
     ValueIdentity,
-    _callable_id,
-    _CallableError,
-    _collect_decorated_migrations,
-    _flatten_and_validate,
-    _init_fields,
-    _resolve_identity,
-    _unreachable_migrate_from_siblings,
+    callable_id,
+    collect_decorated_migrations,
+    flatten_and_validate,
+    init_fields,
+    resolve_identity,
+    unreached_decorated_classes,
 )
 
 
@@ -107,9 +111,10 @@ class UnrevivedIdentity(NamedTuple):
     produced only inside :meth:`NamespaceAwareSerde.tolerate_unresolved`.
 
     Carries the identity exactly as stored: ``module`` and ``qualname``.
-    None of the original fields carry over. There is no live class to
-    hold them. Not an ``Event`` subclass: a caller must never mistake
-    this for a real, dispatchable event.
+    ``cause`` is the error of the read, such as a missing class or a
+    transform that raised. None of the original fields carry over. There
+    is no live class to hold them. Not an ``Event`` subclass: a caller
+    must never mistake this for a real, dispatchable event.
 
     Exists for ``EventStore.threads_paused_on()``/``abandon()``. These
     are the retirement tools that must keep working on a thread whose
@@ -120,6 +125,19 @@ class UnrevivedIdentity(NamedTuple):
 
     module: str
     qualname: str
+    cause: str
+
+    @staticmethod
+    def causes(placeholders: Iterable[UnrevivedIdentity]) -> str:
+        """Each distinct ``cause`` of *placeholders* as one sentence, in
+        read order. A sentence holds the first line of the cause, cut to 200
+        characters, because a cause can hold stored data and the text goes
+        to a deploy log."""
+        lines = (p.cause.partition("\n")[0] for p in placeholders)
+        cut = (line if len(line) <= 200 else f"{line[:197]}..." for line in lines)
+        return " ".join(
+            line if line.endswith(".") else f"{line}." for line in dict.fromkeys(cut)
+        )
 
 
 class EventRead(NamedTuple):
@@ -139,17 +157,16 @@ class EventRead(NamedTuple):
     nested: int
 
 
-StoredRead = EventRead | ValueRead
-
-
-"""One stored record that a read met: an event or a recorded value."""
+StoredRead = EventRead | ValueRead | ExtRead
+"""One stored record that a read met: an event, a recorded value, or the
+ext record that holds recorded values."""
 
 DecodedValue = tuple[object, tuple[StoredRead, ...]]
 """One value that ``loads_typed`` returned, and the :data:`StoredRead` of
 each stored record that its decode read, in read order."""
 
 
-def _scan_identities(data: bytes) -> list[tuple[str, str]]:
+def scan_identities(data: bytes) -> list[tuple[str, str]]:
     """Every ``(module, qualname)`` event identity stored in *data*, in
     read order, outer record before the records nested inside it.
 
@@ -200,11 +217,11 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
     **be** the tombstone: redecorating it with the decorator it already
     carries fixes nothing.
     """
-    op = exc.op if isinstance(exc, _CallableError) else None
+    op = exc.op if isinstance(exc, CallableError) else None
     if isinstance(op, SplitEvent):
         return (
             f"The migration split {op.module}:{op.qualname} via "
-            f"{_callable_id(op.select)} must accept a "
+            f"{callable_id(op.select)} must accept a "
             f"payload of every era. It must return None when the "
             f"discriminating value is absent or None, or a (target, kwargs) "
             f"tuple whose target is in targets=. See 'Splitting one stored "
@@ -213,7 +230,7 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
     if isinstance(op, TransformFields):
         return (
             f"The migration transform {op.module}:{op.qualname} via "
-            f"{_callable_id(op.transform)} must accept a "
+            f"{callable_id(op.transform)} must accept a "
             f"payload from every era and return a dict. Guard a key that can "
             f"be absent or None: kw.pop('x', None) and a None check. See "
             f"'Dropping, merging or retyping a field' in "
@@ -227,7 +244,7 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
             f"dead identity onto a tombstone class with "
             f"@migrate_from({qualname!r})."
         )
-    match = _UNEXPECTED_KWARG_RE.search(str(exc))
+    match = UNEXPECTED_KWARG_RE.search(str(exc))
     if match is None:
         return (
             f"{qualname}'s fields no longer match the stored payload — "
@@ -353,35 +370,29 @@ def _make_default(
     return _default
 
 
-def _same_bytes(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    """Whether two kwargs encode to the same bytes. A tuple and a list
-    differ in Python, but both encode as one msgpack array.
+def _same_kwargs(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Whether two kwargs store the same values with the same types, by the
+    rule of :func:`same_stored_value`. A tuple and a list both encode as
+    one msgpack array.
 
     A value that does not encode makes the kwargs differ. The rewrite
     then refuses the record when it encodes the value.
     """
     default = _make_default(False, {}, [])
     try:
-        return ormsgpack.packb(
-            left, default=default, option=_option
-        ) == ormsgpack.packb(right, default=default, option=_option)
+        return same_stored_value(
+            ormsgpack.packb(left, default=default, option=_option),
+            ormsgpack.packb(right, default=default, option=_option),
+        )
     except TypeError:
         return False
 
 
-def _encode_fields(fields: object) -> bytes:
-    """*fields* packed as LangGraph packs the fields of a value. LangGraph
-    writes an event inside a value as a plain dataclass record."""
-    return ormsgpack.packb(fields, default=_msgpack_default, option=_option)
-
-
-def _value_transform_remedy(exc: _CallableError) -> str:
-    """The second sentence of a failed value transform. A value has no
-    split, so the operation is a transform."""
+def _value_transform_remedy(exc: TransformError) -> str:
+    """The second sentence of a failed value transform."""
     op = exc.op
-    via = _callable_id(op.transform if isinstance(op, TransformFields) else op.select)
     return (
-        f"The transform {op.module}:{op.qualname} via {via} "
+        f"The transform {op.module}:{op.qualname} via {callable_id(op.transform)} "
         f"must accept the fields of every era, including the fields that the "
         f"current release writes, and return a dict that LangGraph can encode. "
         f"Guard a key that can be absent or None. See 'Reshaping the fields of "
@@ -398,7 +409,6 @@ def _make_ext_hook(
     values: ValueReader,
     unresolved: list[UnrevivedIdentity] | None = None,
     reads: list[StoredRead] | None = None,
-    encode: Callable[[object], tuple[str, bytes]] | None = None,
 ) -> Callable[[int, bytes], Any]:
     """Build an ext-hook that records revival errors into *errors*.
 
@@ -429,39 +439,35 @@ def _make_ext_hook(
     *reads*, when not ``None``, is a second collector. Every stored
     ``EXT_NAMESPACE_AWARE_EVENT`` record is appended to it as a
     :class:`EventRead`, touched or not, and each named value as a
-    :class:`ValueRead`. Only ``NamespaceAwareSerde._record_reads``
+    :class:`ValueRead`. Only ``NamespaceAwareSerde.record_reads``
     passes one.
 
     *values* reads every record that LangGraph owns. With no move and
     no *reads*, its hook is *fallback* itself.
     """
 
-    def revive_fields(payload: bytes) -> Any:  # noqa: ANN401 - any stored record
-        # LangGraph wrote the value, events inside it included, so its own
-        # hook reads the fields. Nested values were already reshaped.
-        return ormsgpack.unpackb(
-            payload, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
-        )
+    read_value = values.hook(fallback, reads)
 
-    read_value = values.hook(
-        fallback, reads, FieldCodec(revive_fields, _encode_fields), encode
-    )
+    def _failed(exc: ValueReadError, remedy: str) -> object:
+        if unresolved is not None:
+            # As for an event: a retirement or rewrite read degrades, so the
+            # plan refuses the thread with a reason.
+            placeholder = UnrevivedIdentity(exc.op.module, exc.op.qualname, str(exc))
+            unresolved.append(placeholder)
+            return placeholder
+        errors.append(
+            f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
+            f"{exc}. {remedy}"
+        )
+        raise exc
 
     def _read_value(code: int, data: bytes) -> object:
         try:
             return read_value(code, data)
-        except _CallableError as exc:
-            if unresolved is not None:
-                # As for an event: a retirement or rewrite read degrades, so
-                # the plan refuses the thread with a reason.
-                placeholder = UnrevivedIdentity(exc.op.module, exc.op.qualname)
-                unresolved.append(placeholder)
-                return placeholder
-            errors.append(
-                f"Cannot revive the value {exc.op.module}:{exc.op.qualname}: "
-                f"{exc}. {_value_transform_remedy(exc)}"
-            )
-            raise
+        except FieldsNotStoredError as exc:
+            return _failed(exc, exc.remedy)
+        except TransformError as exc:
+            return _failed(exc, _value_transform_remedy(exc))
 
     def _ext_hook(code: int, data: bytes) -> object:
         start = 0 if reads is None else len(reads)
@@ -553,7 +559,7 @@ def _make_ext_hook(
             module_name, qualname, kwargs = tables.migrate(
                 module_name, qualname, kwargs
             )
-            instance = _resolve_identity(module_name, qualname, scope=scope)(**kwargs)
+            instance = resolve_identity(module_name, qualname, scope=scope)(**kwargs)
             if reads is not None:
                 # Recorded after the record revived, so a degraded record
                 # lands in *unresolved* only. Touched means the table
@@ -565,7 +571,7 @@ def _make_ext_hook(
                 touched = (
                     reformat
                     or stored != (module_name, qualname)
-                    or (kwargs != before and not _same_bytes(kwargs, before))
+                    or not _same_kwargs(kwargs, before)
                 )
                 built = tuple(
                     value
@@ -582,12 +588,17 @@ def _make_ext_hook(
                     )
                 )
             return instance
-        except (ImportError, AttributeError, TypeError, _CallableError) as exc:
+        except (ImportError, AttributeError, TypeError, CallableError) as exc:
             # ``TypeError`` is the field-shape mismatch: the identity
             # resolves, but the stored kwargs carry a key the live class
             # has dropped, or omit a field it has gained with no AddField.
-            # ``_CallableError`` wraps whatever a transform or a select
+            # ``CallableError`` wraps whatever a transform or a select
             # raised.
+            failure = (
+                str(exc)
+                if isinstance(exc, CallableError)
+                else f"{type(exc).__name__}: {exc}"
+            )
             if unresolved is not None:
                 # Retirement cleanup only (see the *unresolved* parameter
                 # docstring above). The caller is a tool that exists to
@@ -595,14 +606,9 @@ def _make_ext_hook(
                 # instead of raising. Keep no partial kwargs: there is
                 # no live class to hold them. The collector sees every
                 # degrade, however deep the identity sat in the blob.
-                placeholder = UnrevivedIdentity(module=module_name, qualname=qualname)
+                placeholder = UnrevivedIdentity(module_name, qualname, failure)
                 unresolved.append(placeholder)
                 return placeholder
-            failure = (
-                str(exc)
-                if isinstance(exc, _CallableError)
-                else f"{type(exc).__name__}: {exc}"
-            )
             errors.append(
                 f"Cannot revive {module_name}:{qualname}: {failure}. "
                 f"{_revival_remedy(qualname, exc)}"
@@ -612,17 +618,25 @@ def _make_ext_hook(
     return _ext_hook
 
 
+def _constructor_identity(data: bytes) -> tuple[str, str] | None:
+    """The ``(module, name)`` of *data*, a LangGraph constructor record that
+    holds exactly ``(module, name, kwargs)``, or ``None`` for another
+    record."""
+    stored = StoredValue.parse(
+        EXT_CONSTRUCTOR_KW_ARGS,
+        ormsgpack.unpackb(
+            data, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+        ),
+    )
+    return None if stored is None or stored.tail else stored.identity
+
+
 def _legacy_contributions(data: bytes) -> bool:
     """*data*, a LangGraph constructor record, holds a ``FoldReducer`` write
     that 0.51.0 or older stored."""
-    record = ormsgpack.unpackb(
-        data, ext_hook=lambda _code, _payload: None, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    return (
-        isinstance(record, list)
-        and len(record) == 3
-        and record[0] == _Contributions.__module__
-        and record[1] == _Contributions.__qualname__
+    return _constructor_identity(data) == (
+        _Contributions.__module__,
+        _Contributions.__qualname__,
     )
 
 
@@ -636,20 +650,16 @@ def _library_event_record(
     other record, a client class or an lge value that is not an event,
     stays with LangGraph's own reader.
     """
-    record = ormsgpack.unpackb(
-        data, ext_hook=lambda _code, _payload: None, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    if not (isinstance(record, list) and len(record) == 3):
+    identity = _constructor_identity(data)
+    if identity is None:
         return False
-    module, name = record[0], record[1]
-    if not (isinstance(module, str) and isinstance(name, str)):
-        return False
+    module, name = identity
     if not Identity(module, name).owned_by_library:
         return False
     if (module, name) in tables.rename_table:
         return True
     try:
-        cls = _resolve_identity(module, name, scope=scope)
+        cls = resolve_identity(module, name, scope=scope)
     except ImportError, AttributeError:
         return False
     return isinstance(cls, type) and issubclass(cls, Event)
@@ -710,14 +720,14 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # diagnostic, when a user-passed hand-authored entry conflicts,
         # names the user's migration as the second (more actionable than
         # naming the auto-collected one).
-        decorated, oldest_historic, scope = _collect_decorated_migrations(
+        decorated, oldest_historic, scope = collect_decorated_migrations(
             namespaces, events
         )
         # The legacy_write guards judge the client's tables only. lge's
         # framework migrations are never relabelled on write, so a framework
         # event is always written under its own live identity.
         value_scope = ValueScope.reach(scope.values(), channel_types, values)
-        client = _flatten_and_validate(
+        client = flatten_and_validate(
             (
                 *decorated,
                 *value_scope.decorated_moves(),
@@ -727,30 +737,30 @@ class NamespaceAwareSerde(JsonPlusSerializer):
             scope,
             values=value_scope.classes,
         )
+        value_scope.refuse_transforms(client.value_transform_table)
         if legacy_write:
             client.refuse_legacy_write()
-        self._client_tables = client
-        self._tables = client.with_framework(
-            _flatten_and_validate(FRAMEWORK_MIGRATIONS, scope)
+        self.client_tables = client
+        self.tables = client.with_framework(
+            flatten_and_validate(FRAMEWORK_MIGRATIONS, scope)
         )
-        # The read path resolves through ``_scope`` before it falls back to
-        # importing — see ``_resolve_identity``. ``_live_identities`` is its
+        # The read path resolves through ``scope`` before it falls back to
+        # importing — see ``resolve_identity``. ``_live_identities`` is its
         # key set: the identities revivable with no migration at all.
-        self._scope = scope
-        self._value_scope = value_scope
-        value_scope.refuse_unplaced(client.value_transform_table)
+        self.scope = scope
+        self.value_scope = value_scope
         self._value_reader = ValueReader.build(
             client.value_move_table, client.value_transform_table
         )
         self._live_identities = frozenset(scope)
-        self._legacy_write = legacy_write
+        self.legacy_write = legacy_write
         self._oldest_historic = oldest_historic
         self._tolerant_depth = 0
         self._unresolved: list[UnrevivedIdentity] | None = None
         self._record_depth = 0
         self._reads: list[StoredRead] | None = None
         self._decoded: list[DecodedValue] | None = None
-        for cls in _unreachable_migrate_from_siblings(scope):
+        for cls in unreached_decorated_classes(scope):
             warn_user(
                 f"{cls.__qualname__} is decorated with @migrate_from, but "
                 f"this serde's namespaces=/events= never reaches it — its "
@@ -815,14 +825,15 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 self._unresolved = None
 
     @contextlib.contextmanager
-    def _record_reads(
+    def record_reads(
         self, decoded: list[DecodedValue] | None = None
     ) -> Iterator[list[StoredRead]]:
         """Collect every stored record this serde reads, for the duration
         of the ``with`` block.
 
         Yields a collector of :data:`StoredRead` entries. There is one
-        :class:`ValueRead` per named record of any class, and one
+        :class:`ValueRead` per named record of any class, one
+        :class:`ExtRead` after the value records of each ext record, and one
         :class:`EventRead` per stored ``EXT_NAMESPACE_AWARE_EVENT`` record
         that revived, wherever the record sat in the blob. A record that degraded to an
         :class:`UnrevivedIdentity` is not collected. The ``touched`` flag
@@ -869,82 +880,25 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """
         return frozenset(
             Identity(*identity)
-            for identity in self._live_identities | self._tables.rename_table.keys()
+            for identity in self._live_identities | self.tables.rename_table.keys()
         )
 
     def value_identities(self) -> frozenset[ValueIdentity]:
         """Each value class this serde reaches."""
-        return frozenset(self._value_scope.classes)
-
-    def value_shapes(self) -> dict[ValueIdentity, ValueShape]:
-        """The stored shape of each value class this serde reaches. The
-        shape of an enum holds no field."""
-        return {
-            identity: ValueShape.of(cls)[0]
-            for identity, cls in self._value_scope.classes.items()
-        }
-
-    def unverified_value_places(self) -> tuple[str, ...]:
-        """Each place in a pydantic dump whose stored fields a shape does
-        not hold, as ``<module>:<name> at <path>``."""
-        return tuple(
-            f"{identity.label} at {path}"
-            for identity, cls in sorted(self._value_scope.classes.items())
-            for path in ValueShape.of(cls)[1]
-        )
-
-    def _read_value_record(self, record: ormsgpack.Ext) -> Any:  # noqa: ANN401 - any stored fields
-        """The packed fields that LangGraph receives for the stored *record*
-        after every value migration.
-
-        Raises:
-            ValueError: when the read fails, with the message of the read.
-        """
-        received: list[bytes] = []
-
-        def spy(code: int, data: bytes) -> Any:  # noqa: ANN401 - any stored value
-            received.append(data)
-            return self._unpack_ext_hook(code, data)
-
-        errors: list[str] = []
-        hook = _make_ext_hook(
-            errors, spy, self._tables, self._scope, values=self._value_reader
-        )
-        try:
-            ormsgpack.unpackb(
-                ormsgpack.packb(record, option=_option),
-                ext_hook=hook,
-                option=ormsgpack.OPT_NON_STR_KEYS,
-            )
-        except ValueError as exc:
-            if errors:
-                raise ValueError(errors[-1]) from exc
-            raise
-        stored = ormsgpack.unpackb(
-            received[-1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
-        )
-        return stored[2]
-
-    def _unreached_values(self, marker: str) -> tuple[ValueIdentity, ...]:
-        """Each value class with the decorator *marker* that this serde does
-        not reach, so that the decorator does nothing."""
-        modules = {module for module, _qualname in self._scope}
-        return tuple(
-            sorted(
-                ValueIdentity(cls.__module__, cls.__name__)
-                for cls in self._value_scope.unreached(marker, modules)
-            )
-        )
+        return frozenset(self.value_scope.classes)
 
     def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
         """Each ``@transform_fields`` value class that this serde does not
         reach, so that its transform does nothing."""
-        return self._unreached_values(_TRANSFORM_ATTR)
+        return self.value_scope.unreached_transforms(self._modules())
 
     def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
         """Each ``@migrate_value_from`` class that this serde does not
         reach, so that its move does nothing."""
-        return self._unreached_values(_VALUE_SOURCES_ATTR)
+        return self.value_scope.unreached_moves(self._modules())
+
+    def _modules(self) -> set[str]:
+        return {module for module, _qualname in self.scope}
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:
         """The init fields of every live event class this serde speaks for.
@@ -954,8 +908,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         those, and the constructor rebuilds an ``init=False`` field.
         """
         return {
-            Identity(*identity): _init_fields(cls)
-            for identity, cls in self._scope.items()
+            Identity(*identity): init_fields(cls)
+            for identity, cls in self.scope.items()
         }
 
     def client_migrations(self) -> MigrationSet:
@@ -966,8 +920,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         its own release schedule.
         """
         return MigrationSet(
-            self._client_tables.keys(),
-            MappingProxyType(self._client_tables.rename_table),
+            self.client_tables.keys(),
+            MappingProxyType(self.client_tables.rename_table),
         )
 
     def dumps_typed(self, obj: object) -> tuple[str, bytes]:
@@ -988,7 +942,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # The hook is built per call so *refusals* is local to this
         # write. A per-instance list would leak across concurrent writes.
         refusals: list[str] = []
-        default = _make_default(self._legacy_write, self._oldest_historic, refusals)
+        default = _make_default(self.legacy_write, self._oldest_historic, refusals)
         try:
             return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
         except ormsgpack.MsgpackEncodeError as exc:
@@ -1017,12 +971,11 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 ext_hook=_make_ext_hook(
                     errors,
                     self._unpack_ext_hook,
-                    self._tables,
-                    self._scope,
+                    self.tables,
+                    self.scope,
                     values=self._value_reader,
                     unresolved=self._unresolved,
                     reads=self._reads,
-                    encode=self.dumps_typed if self._decoded is not None else None,
                 ),
                 option=ormsgpack.OPT_NON_STR_KEYS,
             )

@@ -6099,6 +6099,7 @@ def describe_delete_first_retirement():
                 match=(
                     r"abandon\(\).*'delete-first-refuse'.*"
                     r"_settled_unrevivable_pair\.<locals>\._Retired.*"
+                    r"or fix the transform or the split that raised for it.*"
                     r"Recovering a delete-first deployment"
                 ),
             ):

@@ -13,58 +13,36 @@ import dataclasses
 import enum
 import sys
 import typing
-from collections import Counter
 from dataclasses import dataclass, fields, is_dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import ormsgpack
-from langgraph.checkpoint.serde.jsonplus import (
-    EXT_CONSTRUCTOR_KW_ARGS,
-    EXT_CONSTRUCTOR_POS_ARGS,
-    EXT_CONSTRUCTOR_SINGLE_ARG,
-    EXT_PYDANTIC_V1,
-    EXT_PYDANTIC_V2,
-    _option,
-)
+from langgraph.checkpoint.serde.jsonplus import _msgpack_default, _option
 
 from langgraph_events._event import Event, Namespace
-from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
+from langgraph_events.serde._stored import (
+    StoredValue,
+    is_pydantic_model,
+    same_stored_value,
+)
 from langgraph_events.serde.migrations._core import (
-    _BACKFILL_ATTR,
-    _RESHAPING_A_VALUE,
-    _SPLIT_ATTR,
-    _TRANSFORM_ATTR,
-    _VALUE_SOURCES_ATTR,
+    BACKFILL_ATTR,
+    RESHAPING_A_VALUE,
+    SPLIT_ATTR,
+    TRANSFORM_ATTR,
+    VALUE_SOURCES_ATTR,
     Migration,
     MoveValue,
     TransformError,
     TransformFields,
     ValueIdentity,
-    _CallableError,
-    _transform_kwargs,
-    _unreachable_migrate_from_siblings,
     live_value_class,
+    transform_kwargs,
+    unreached_decorated_classes,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-
-_NAMED_RECORD_CODES = frozenset(
-    {
-        EXT_CONSTRUCTOR_SINGLE_ARG,
-        EXT_CONSTRUCTOR_POS_ARGS,
-        EXT_CONSTRUCTOR_KW_ARGS,
-        EXT_PYDANTIC_V1,
-        EXT_PYDANTIC_V2,
-        EXT_NAMESPACE_AWARE_EVENT,
-    }
-)
-"""The ext codes whose payload starts ``[module, name, ...]`` and whose name
-can revive a class. A method record is absent: LangGraph allows only
-``datetime.datetime.fromisoformat``, so a subclass name holds no fact."""
-
-_RAW_DATA_TYPES = (dict, list, str, int, float, bool, bytes, type(None))
-"""The types that LangGraph returns for a record that it cannot revive."""
 
 _FRAMEWORK_ROOTS = frozenset(
     {"langchain_core", "langgraph", "langgraph_events", "pydantic"}
@@ -78,17 +56,21 @@ def _client_module(module: str) -> bool:
     return root not in sys.stdlib_module_names and root not in _FRAMEWORK_ROOTS
 
 
-def _annotation_types(
+def annotation_types(
     tp: object, followed: set[object] | None = None
 ) -> Iterator[object]:
     """*tp* and every type under it, depth first: each type argument, the
-    class of a generic alias, the value of a type alias, and the enum of a
-    ``Literal`` member. *followed* holds each alias of this walk, so each
-    alias is evaluated once. A name that only ``TYPE_CHECKING`` imports stays
-    an unresolved reference. An alias that cannot be evaluated is opaque.
+    class of a generic alias, the value of a type alias, the type of a
+    ``NewType``, and the enum of a ``Literal`` member. *followed* holds each
+    alias of this walk, so each alias is evaluated once. A name that only
+    ``TYPE_CHECKING`` imports stays an unresolved reference. An alias that
+    cannot be evaluated is opaque.
     """
     followed = set() if followed is None else followed
     yield tp
+    if isinstance(tp, typing.NewType):
+        yield from annotation_types(tp.__supertype__, followed)
+        return
     origin = typing.get_origin(tp)
     if origin is typing.Literal:
         members = typing.get_args(tp)
@@ -102,21 +84,17 @@ def _annotation_types(
                 value = annotationlib.call_evaluate_function(
                     alias.evaluate_value, annotationlib.Format.FORWARDREF
                 )
-                yield from _annotation_types(value, followed)
+                yield from annotation_types(value, followed)
     elif isinstance(origin, type):
         yield origin
     for arg in typing.get_args(tp):
-        yield from _annotation_types(arg, followed)
+        yield from annotation_types(arg, followed)
 
 
-def _is_pydantic_model(tp: object) -> TypeGuard[type]:
-    """Duck-typed the same way the LangGraph serializer decides to write
-    a pydantic ext record: a class with a callable ``model_dump`` (v2)
-    or a callable ``dict`` (v1). Both decode branches upstream revive by
-    ``__name__`` and return the dump dict on a miss."""
-    return isinstance(tp, type) and (
-        callable(getattr(tp, "model_dump", None)) or callable(getattr(tp, "dict", None))
-    )
+def is_root_model(tp: object) -> bool:
+    """*tp* is a pydantic ``RootModel``, which stores its root value with
+    no field names."""
+    return bool(getattr(tp, "__pydantic_root_model__", False))
 
 
 def _enclosing_names(cls: type) -> dict[str, Any]:
@@ -160,7 +138,7 @@ def _is_named_tuple(tp: object) -> bool:
     return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(tp, "_fields")
 
 
-def _is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
+def is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
     """*tp* is a class that LangGraph stores by name, for this client.
 
     An event, a namespace, a standard-library class and a framework class
@@ -173,7 +151,7 @@ def _is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
         return False
     return (
         issubclass(tp, enum.Enum)
-        or _is_pydantic_model(tp)
+        or is_pydantic_model(tp)
         or dataclasses.is_dataclass(tp)
         or _is_named_tuple(tp)
     )
@@ -185,7 +163,7 @@ def _is_field_container(tp: object) -> bool:
     return typing.is_typeddict(tp) or _is_named_tuple(tp)
 
 
-def _value_field_hints(cls: type) -> dict[str, object]:
+def value_field_hints(cls: type) -> dict[str, object]:
     """The annotation of each stored field of *cls*, by field name."""
     if _is_field_container(cls):
         return typing.get_type_hints(
@@ -238,8 +216,8 @@ class ValueScope:
         seen: set[tuple[object, type | None]] = set()
 
         def visit(tp: object, where: str, *, inside: _Dump | None) -> None:
-            for inner in _annotation_types(tp):
-                stored_by_name = _is_value_class(inner, first_party)
+            for inner in annotation_types(tp):
+                stored_by_name = is_value_class(inner, first_party)
                 if not stored_by_name and not _is_field_container(inner):
                     continue
                 holder = None if inside is None else inside[0]
@@ -247,14 +225,8 @@ class ValueScope:
                     continue
                 seen.add((inner, holder))
                 value = cast("type", inner)
-                if not stored_by_name and _TRANSFORM_ATTR in value.__dict__:
-                    raise ValueError(
-                        f"{where}: {value.__qualname__} has @transform_fields, "
-                        f"but LangGraph stores a TypedDict as a plain dict with "
-                        f"no class name, so no read can find it. Put the "
-                        f"transform on the dataclass, pydantic model or event "
-                        f"that holds it. {_RESHAPING_A_VALUE}"
-                    )
+                if not stored_by_name and TRANSFORM_ATTR in value.__dict__:
+                    _refuse_unread_transform(value, where)
                 _refuse_event_decorators(value, where)
                 is_enum = issubclass(value, enum.Enum)
                 # An enum in a model dump with no identity is not an error:
@@ -271,10 +243,10 @@ class ValueScope:
                     continue
                 if inside is not None and stored_by_name:
                     dumped_in.setdefault(value, []).append(inside)
-                for name, hint in _value_field_hints(value).items():
+                for name, hint in value_field_hints(value).items():
                     if inside is not None:
                         child: _Dump | None = (inside[0], (*inside[1], name))
-                    elif _is_pydantic_model(value):
+                    elif is_pydantic_model(value):
                         child = (value, (name,))
                     else:
                         child = None
@@ -299,13 +271,13 @@ class ValueScope:
                     TransformFields(
                         identity.module,
                         identity.name,
-                        value.__dict__[_TRANSFORM_ATTR],
+                        value.__dict__[TRANSFORM_ATTR],
                     ),
                 ),
                 name=f"transform {identity.label}",
             )
             for identity, value in self.classes.items()
-            if _TRANSFORM_ATTR in value.__dict__
+            if TRANSFORM_ATTR in value.__dict__
         )
 
     def decorated_moves(self) -> tuple[Migration, ...]:
@@ -314,69 +286,149 @@ class ValueScope:
             Migration(
                 tuple(
                     MoveValue(module, name, value)
-                    for module, name in value.__dict__[_VALUE_SOURCES_ATTR]
+                    for module, name in value.__dict__[VALUE_SOURCES_ATTR]
                 ),
                 name=identity.label,
             )
             for identity, value in self.classes.items()
-            if _VALUE_SOURCES_ATTR in value.__dict__
+            if VALUE_SOURCES_ATTR in value.__dict__
         )
 
-    def unreached(self, marker: str, modules: Iterable[str]) -> list[type]:
-        """Each value class with the decorator *marker* in *modules* or in a
-        module of this scope that the walk did not reach, so that the
-        decorator does nothing. An event class is not a value class.
+    def unreached_transforms(
+        self, modules: Collection[str]
+    ) -> tuple[ValueIdentity, ...]:
+        """Each ``@transform_fields`` value class in *modules* or in a module
+        of this scope that the walk did not reach, so that its transform
+        does nothing. A class inside a dump counts as reached, because the
+        transform of the named record that holds the dump calls it."""
+        known = {
+            *self.classes,
+            *(ValueIdentity(c.__module__, c.__name__) for c in self.dumped_in),
+        }
+        return _unreached(TRANSFORM_ATTR, known, modules)
 
-        A transform also counts as reached inside a dump, because the
-        transform of the named record that holds the dump calls it. A move
-        does not: a dump stores no name to move.
+    def unreached_moves(self, modules: Collection[str]) -> tuple[ValueIdentity, ...]:
+        """Each ``@migrate_value_from`` class in *modules* or in a module of
+        this scope that the walk did not reach, so that its move does
+        nothing. A class inside a dump does not count: a dump stores no
+        name to move."""
+        return _unreached(VALUE_SOURCES_ATTR, set(self.classes), modules)
+
+    def refuse_transforms(
+        self, value_transforms: Mapping[tuple[str, str], TransformFields]
+    ) -> None:
+        """Raise ``ValueError`` for each value transform that no read can run.
+
+        An enum and a pydantic root model store no field names. A pydantic
+        dump stores a class as plain data with no name, so only the
+        transform of the named record that holds the dump can reshape it.
         """
-        known: set[tuple[str, str]] = set(self.classes)
-        if marker == _TRANSFORM_ATTR:
-            known.update((c.__module__, c.__name__) for c in self.dumped_in)
-        return [
-            cls
-            for cls in _unreachable_migrate_from_siblings(
-                known, marker=marker, modules=modules
-            )
-            if not issubclass(cls, (Event, Namespace))
-        ]
+        for key, op in value_transforms.items():
+            _refuse_fieldless_value(self.classes[ValueIdentity(*key)], op)
+        self._refuse_unplaced(value_transforms)
 
-    def refuse_unplaced(self, value_transforms: Collection[tuple[str, str]]) -> None:
+    def _refuse_unplaced(self, value_transforms: Collection[tuple[str, str]]) -> None:
         """Raise when a pydantic dump holds a class with a transform, and the
-        named record whose dump holds it has no transform of its own.
-
-        The dump stores the class as plain data with no name, so the read
-        cannot find it. Only the transform of the record can reshape it.
-        """
+        named record whose dump holds it has no transform of its own."""
         transformed = {self.classes[ValueIdentity(*key)] for key in value_transforms}
-        transformed.update(c for c in self.dumped_in if _TRANSFORM_ATTR in c.__dict__)
+        transformed.update(c for c in self.dumped_in if TRANSFORM_ATTR in c.__dict__)
         for value in sorted(transformed, key=lambda c: c.__qualname__):
             for record, path in self.dumped_in.get(value, ()):
+                if is_root_model(record):
+                    raise ValueError(
+                        f"{record.__qualname__} holds {value.__qualname__}, a "
+                        f"class with a transform, but a class with a transform "
+                        f"cannot sit inside a pydantic root model. A root model "
+                        f"stores its root with no field names, so no transform "
+                        f"can run there. Hold the class in a pydantic model or "
+                        f"a dataclass instead. {RESHAPING_A_VALUE}"
+                    )
                 if (record.__module__, record.__name__) in value_transforms:
                     continue
                 at = "".join(f"[{name!r}]" for name in path)
+                form = (
+                    f"fields{at}. The dump holds {value.__qualname__} as a list "
+                    f"of its items, so build its fields with dict(zip("
+                    f"{value.__qualname__}._fields, fields{at}))"
+                    if _is_named_tuple(value)
+                    else f"fields{at}, a plain dict, or on each dict of it for "
+                    f"a collection"
+                )
                 raise ValueError(
                     f"{record.__qualname__}.{path[0]} holds {value.__qualname__} "
                     f"in a pydantic dump, which stores it as plain data with "
                     f"no class name, so its transform cannot run there. "
                     f"Decorate {record.__qualname__} with @transform_fields, "
                     f"and in that transform call the transform of "
-                    f"{value.__qualname__} on fields{at}, a plain dict, or on "
-                    f"each dict of it for a collection. {_RESHAPING_A_VALUE}"
+                    f"{value.__qualname__} on {form}. "
+                    f"{RESHAPING_A_VALUE}"
                 )
+
+
+def _unreached(
+    marker: str, known: Collection[tuple[str, str]], modules: Collection[str]
+) -> tuple[ValueIdentity, ...]:
+    """Each value class with the decorator *marker* that is not in *known*.
+    An event class is not a value class."""
+    return tuple(
+        sorted(
+            ValueIdentity(cls.__module__, cls.__name__)
+            for cls in unreached_decorated_classes(
+                known, marker=marker, modules=modules
+            )
+            if not issubclass(cls, (Event, Namespace))
+        )
+    )
+
+
+def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
+    """Raise when *value* stores no field names, so no transform can
+    reshape it: an enum stores its value only, and a pydantic root model
+    stores its root only."""
+    where = f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__}"
+    if issubclass(value, enum.Enum):
+        raise ValueError(
+            f"{where} is an enum. LangGraph stores a member by its value, with "
+            f"no field names, so a transform cannot reshape it. To replace a "
+            f"member, move or tombstone the enum. {RESHAPING_A_VALUE}"
+        )
+    if is_root_model(value):
+        raise ValueError(
+            f"{where} is a pydantic root model. LangGraph stores its root "
+            f"value, with no field names, so a transform cannot reshape it. "
+            f"Put the transform on the class that holds it. {RESHAPING_A_VALUE}"
+        )
+
+
+def _refuse_unread_transform(value: type, where: str) -> None:
+    """Raise for ``@transform_fields`` on a ``TypedDict``, or on a
+    ``NamedTuple`` outside the client modules. The serde reads neither by
+    name."""
+    if typing.is_typeddict(value):
+        raise ValueError(
+            f"{where}: {value.__qualname__} has @transform_fields, but LangGraph "
+            f"stores a TypedDict as a plain dict with no class name, so no read "
+            f"can find it. Put the transform on the dataclass, pydantic model or "
+            f"event that holds it. {RESHAPING_A_VALUE}"
+        )
+    raise ValueError(
+        f"{where}: {value.__qualname__} has @transform_fields, but it is a "
+        f"NamedTuple of the module {value.__module__}, outside the client "
+        f"modules, so the serde does not read it by name. Pass the class in "
+        f"values=. {RESHAPING_A_VALUE}"
+    )
 
 
 def _refuse_event_decorators(value: type, where: str) -> None:
     """Raise when *value* has a decorator that only an event can use. The
     serde never collects it from a value class."""
-    for marker, name in ((_BACKFILL_ATTR, "backfill"), (_SPLIT_ATTR, "split_event")):
+    for marker, name in ((BACKFILL_ATTR, "backfill"), (SPLIT_ATTR, "split_event")):
         if marker in value.__dict__:
             raise ValueError(
                 f"{where}: {value.__qualname__} has @{name}, but it is a value "
                 f"class, not an event, so the decorator does nothing. Use "
                 f"@transform_fields to add or reshape its stored fields. "
-                f"{_RESHAPING_A_VALUE}"
+                f"{RESHAPING_A_VALUE}"
             )
 
 
@@ -394,7 +446,7 @@ class StoredFields(NamedTuple):
         pydantic model."""
         if typing.is_typeddict(value):
             return cls(
-                frozenset(_value_field_hints(value)),
+                frozenset(value_field_hints(value)),
                 frozenset(getattr(value, "__required_keys__", ())),
             )
         if issubclass(value, enum.Enum):
@@ -403,7 +455,7 @@ class StoredFields(NamedTuple):
             names = frozenset(getattr(value, "_fields", ()))
             defaults = frozenset(getattr(value, "_field_defaults", {}))
             return cls(names, names - defaults)
-        if _is_pydantic_model(value):
+        if is_pydantic_model(value):
             model_fields: Mapping[str, Any] = getattr(value, "model_fields", {})
             return cls(
                 frozenset(model_fields),
@@ -435,16 +487,42 @@ def _bound(cls: type, where: str) -> ValueIdentity:
         ) from error
 
 
+class FieldsNotStoredError(ValueError):
+    """The stored record of a value class with a transform holds no dict of
+    fields, so the transform *op* does not run. LangGraph writes a dict for
+    each class that can have a transform, so another writer stored the
+    record."""
+
+    remedy = (
+        "To remove the value, see 'Removing a damaged value on purpose' in "
+        "docs/event-migrations.md."
+    )
+
+    def __init__(self, op: TransformFields, fields: object) -> None:
+        self.op = op
+        super().__init__(
+            f"the stored record holds a {type(fields).__name__}, not a dict of "
+            f"fields, so the transform cannot run"
+        )
+
+
+type ValueReadError = TransformError | FieldsNotStoredError
+"""Why a read of a value record with a transform fails."""
+
+
 class ValueRead(NamedTuple):
-    """One named record that a read met in the stored bytes. *source* is its
-    ext code and its bytes after the relabel."""
+    """One named record that a read met in the stored bytes. *record* is the
+    record after every value migration."""
 
     stored: tuple[str, str]
-    resolved: tuple[str, str]
-    source: tuple[int, bytes]
-    lost: tuple[tuple[str, str], ...] = ()
+    record: StoredValue
     reshaped: tuple[bytes, bytes] | None = None
     """The packed fields before and after a transform that changed bytes."""
+
+    @property
+    def resolved(self) -> tuple[str, str]:
+        """The live name of the record."""
+        return self.record.identity
 
     @property
     def touched(self) -> bool:
@@ -456,17 +534,27 @@ class ValueRead(NamedTuple):
         if self.reshaped is None:
             return False
         before, after = self.reshaped
-        return _canonical(before) != _canonical(after)
+        return not same_stored_value(before, after)
+
+    @property
+    def body(self) -> bytes:
+        """The stored record without its ``module`` and ``name``."""
+        return ormsgpack.packb([self.record.fields, *self.record.tail], option=_option)
 
 
-class FieldCodec(NamedTuple):
-    """How a value transform reads and writes the fields of one record:
-    as LangGraph does, because LangGraph wrote the value."""
+class ExtRead(NamedTuple):
+    """One ext record that a read met at the top level of the hook: what
+    LangGraph returned for it, and the read of each value record that it
+    holds, itself included. Those reads come just before it."""
 
-    revive: Callable[[bytes], Any]
-    """The packed record, revived at every depth below the record."""
-    encode: Callable[[object], bytes]
-    """Packed fields, in the form the serde writes."""
+    value: object
+    records: tuple[ValueRead, ...]
+
+
+type _Step = Callable[[StoredValue], tuple[StoredValue, tuple[bytes, bytes] | None]]
+"""What a walk of the stored bytes does to one named record: the record
+to store, and the packed fields before and after a transform that changed
+bytes."""
 
 
 @dataclass(frozen=True)
@@ -505,31 +593,30 @@ class ValueReader:
         )
 
     def hook(
-        self,
-        fallback: Callable[[int, bytes], Any],
-        reads: list[Any] | None,
-        codec: FieldCodec,
-        encode: Callable[[object], tuple[str, bytes]] | None = None,
+        self, fallback: Callable[[int, bytes], Any], reads: list[Any] | None
     ) -> Callable[[int, bytes], Any]:
         """The read of one value record. With no move and no read to
         record, this is *fallback* itself, so a read pays nothing.
 
-        With *encode*, each outermost record is judged here, before any event
-        migration can see its value."""
+        A transform receives the fields as LangGraph revives them, through
+        *fallback*, because LangGraph wrote the value. With *reads*, each
+        named record is appended to it, then one :class:`ExtRead`. Nothing
+        is judged here."""
         if not self.needles and reads is None:
             return fallback
+
+        def migrate(
+            stored: StoredValue,
+        ) -> tuple[StoredValue, tuple[bytes, bytes] | None]:
+            return self._reshaped(self._renamed(stored), fallback)
 
         def read(code: int, data: bytes) -> object:
             if reads is None and not self._may_hold(data):
                 return fallback(code, data)
             met: list[ValueRead] = []
-            relabelled = self._relabel(code, data, met, reshape=codec)
-            value = fallback(code, relabelled)
-            if reads is not None:
-                if encode is not None and met:
-                    lost = self._lost(value, met, fallback, encode)
-                    met[-1] = met[-1]._replace(lost=lost)
-                reads.extend(met)
+            value = fallback(code, self._walk(code, data, met, migrate))
+            if reads is not None and met:
+                reads.extend((*met, ExtRead(value, tuple(met))))
             return value
 
         return read
@@ -545,82 +632,24 @@ class ValueReader:
                 return True
         return False
 
-    def names(self, data: bytes) -> Counter[tuple[str, str]]:
-        """The live name of each value record in *data*, counted per name."""
+    def scan(self, data: bytes) -> list[ValueRead]:
+        """Each value record in *data*, relabelled. No transform runs."""
         met: list[ValueRead] = []
-        self._relabel(-1, data, met, reshape=None)
-        return Counter(read.resolved for read in met)
+        self._walk(-1, data, met, lambda stored: (self._renamed(stored), None))
+        return met
 
-    def _lost(
-        self,
-        value: object,
-        met: list[ValueRead],
-        fallback: Callable[[int, bytes], Any],
-        encode: Callable[[object], tuple[str, bytes]],
-    ) -> tuple[tuple[str, str], ...]:
-        """Each name of *met* that is lost. A loss needs two facts: a write
-        of *value* removes the name or changes its stored payload, and the
-        stored record does not revive alone. So a healthy enum that a model
-        coerces to ``str`` is no loss, and neither is a raw enum that its
-        model rebuilds.
-
-        A second read proves that the allowlist admits a name the write
-        changed, for example the defining module of a re-export.
-        """
-        defined = [(_defining_name(read.resolved, value), read) for read in met]
-        names = {name: read.resolved for name, read in defined}
-        stored = Counter(name for name, _read in defined)
-        try:
-            kind, written = encode(value)
-            if kind != "msgpack":
-                return tuple(names.values())
-            rewritten: list[ValueRead] = []
-            self._relabel(-1, written, rewritten, reshape=None)
-            after = Counter(read.resolved for read in rewritten)
-            kept = {(read.resolved, _stored_body(read)) for read in rewritten}
-            gone = stored - after
-            changed = [
-                (name, read)
-                for name, read in defined
-                if name in gone or (name, _stored_body(read)) not in kept
-            ]
-            if not changed and after == Counter(read.resolved for read in met):
-                return ()
-            again = ormsgpack.unpackb(
-                written, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
-            )
-            second = self.names(encode(again)[1])
-        except ValueError, TypeError:
-            return tuple(names.values())
-        return (
-            *(
-                read.resolved
-                for name, read in changed
-                if not _revives_alone(read, name, fallback)
-            ),
-            *(after - second).elements(),
-        )
-
-    def _relabel(
-        self,
-        code: int,
-        data: bytes,
-        met: list[ValueRead],
-        *,
-        reshape: FieldCodec | None,
-    ) -> bytes:
-        """*data* with each moved name replaced, and each transformed record
-        reshaped through *reshape*. ``None`` relabels only, for a scan of
-        names. It is the same object when nothing inside it changed, so an
+    def _walk(self, code: int, data: bytes, met: list[ValueRead], step: _Step) -> bytes:
+        """*data* with *step* applied to each named record, at every depth.
+        It is the same object when nothing inside it changed, so an
         unchanged record is never repacked."""
         changed = False
-        failed: list[_CallableError] = []
+        failed: list[ValueReadError] = []
 
         def nested(inner_code: int, payload: bytes) -> ormsgpack.Ext:
             nonlocal changed
             try:
-                relabelled = self._relabel(inner_code, payload, met, reshape=reshape)
-            except _CallableError as error:
+                relabelled = self._walk(inner_code, payload, met, step)
+            except (TransformError, FieldsNotStoredError) as error:
                 # ormsgpack replaces the error of a hook with its own.
                 failed.append(error)
                 raise
@@ -635,151 +664,53 @@ class ValueReader:
             if failed:
                 raise failed[0] from None
             return data
-        identity = _named_record(code, record)
-        resolved = None if identity is None else self.moves.get(identity, identity)
-        if identity is not None and resolved != identity:
-            record[0:2] = resolved
-            changed = True
-        payload = ormsgpack.packb(record, option=_option) if changed else data
-        reshaped = None
-        if reshape is not None and resolved is not None and resolved in self.transforms:
-            reshaped = self._reshape(
-                self.transforms[resolved], payload, record[2], reshape
-            )
-            if reshaped is not None:
-                record[2] = ormsgpack.unpackb(
-                    reshaped[1],
-                    ext_hook=ormsgpack.Ext,
-                    option=ormsgpack.OPT_NON_STR_KEYS,
-                )
-                payload = ormsgpack.packb(record, option=_option)
-        if identity is not None and resolved is not None:
-            met.append(ValueRead(identity, resolved, (code, payload), (), reshaped))
+        stored = StoredValue.parse(code, record)
+        if stored is None:
+            return ormsgpack.packb(record, option=_option) if changed else data
+        after, reshaped = step(stored)
+        if changed or after.identity != stored.identity or reshaped is not None:
+            payload = after.pack()
+        else:
+            payload = data
+        met.append(ValueRead(stored.identity, after, reshaped))
         return payload
 
-    @staticmethod
-    def _reshape(
-        op: TransformFields, payload: bytes, stored: object, codec: FieldCodec
-    ) -> tuple[bytes, bytes] | None:
-        """The packed fields of the record *payload* before and after *op*,
-        or ``None`` when the bytes are the same. *stored* is the packed form
-        of the fields that *payload* holds. LangGraph always receives the
-        fields that *op* returned.
+    def _renamed(self, stored: StoredValue) -> StoredValue:
+        """*stored* under the live name of its move."""
+        return stored.renamed(self.moves.get(stored.identity, stored.identity))
+
+    def _reshaped(
+        self, stored: StoredValue, fallback: Callable[[int, bytes], Any]
+    ) -> tuple[StoredValue, tuple[bytes, bytes] | None]:
+        """*stored* with the fields that its transform returns, and the
+        packed fields before and after the transform. The pair is ``None``
+        when there is no transform, or when the bytes are the same.
+        LangGraph always receives the fields that the transform returned.
 
         Raises:
-            TransformError: when *op* raises, returns a non-dict, or returns
-                a value that does not encode.
+            TransformError: when the transform raises, returns a non-dict, or
+                returns a value that does not encode.
+            FieldsNotStoredError: when the record holds no dict of fields.
         """
-        fields = codec.revive(payload)[2]
+        op = self.transforms.get(stored.identity)
+        if op is None:
+            return stored, None
+        before = ormsgpack.packb(stored.fields, option=_option)
+        fields = ormsgpack.unpackb(
+            before, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
+        )
         if not isinstance(fields, dict):
-            return None
-        result = _transform_kwargs(op, fields)
+            raise FieldsNotStoredError(op, fields)
+        result = transform_kwargs(op, fields)
         try:
-            after = codec.encode(result)
+            after = ormsgpack.packb(result, default=_msgpack_default, option=_option)
         except (TypeError, ValueError) as error:
             raise TransformError(op, error) from error
-        before = ormsgpack.packb(stored, option=_option)
-        return None if after == before else (before, after)
-
-
-_SET_NAMES = (["builtins", "set"], ["builtins", "frozenset"])
-
-
-class _ExtForm(str):
-    """The canonical form of one ext record."""
-
-    __slots__ = ()
-
-
-def _canonical(packed: bytes) -> str:
-    """A form of *packed* that compares by stored value and stored type.
-
-    The order of dict keys and of set members does not count. ``1``,
-    ``True`` and ``1.0`` differ.
-    """
-    return _form(
-        ormsgpack.unpackb(packed, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS)
-    )
-
-
-def _ext_form(code: int, data: bytes) -> _ExtForm:
-    try:
-        record = ormsgpack.unpackb(
-            data, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS
+        if after == before:
+            return stored, None
+        reshaped = stored._replace(
+            fields=ormsgpack.unpackb(
+                after, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+            )
         )
-    except ormsgpack.MsgpackDecodeError:
-        return _ExtForm(f"ext {code} {data!r}")
-    if (
-        code == EXT_CONSTRUCTOR_SINGLE_ARG
-        and isinstance(record, list)
-        and record[:2] in _SET_NAMES
-        and isinstance(record[2], list)
-    ):
-        return _ExtForm(f"{record[1]} {sorted(_form(item) for item in record[2])}")
-    return _ExtForm(f"ext {code} {_form(record)}")
-
-
-def _form(node: object) -> str:
-    if isinstance(node, _ExtForm):
-        return node
-    if isinstance(node, dict):
-        return f"map {sorted((_form(k), _form(v)) for k, v in node.items())}"
-    if isinstance(node, list):
-        return f"array {[_form(item) for item in node]}"
-    return f"{type(node).__name__} {node!r}"
-
-
-def _stored_body(read: ValueRead) -> bytes:
-    """The stored record of *read* without its ``module`` and ``name``."""
-    record = ormsgpack.unpackb(
-        read.source[1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    return ormsgpack.packb(record[2:], option=_option)
-
-
-def _revives_alone(
-    read: ValueRead, name: tuple[str, str], fallback: Callable[[int, bytes], Any]
-) -> bool:
-    """The stored record of *read* alone revives as the class *name*.
-
-    A raw data type never counts, even when the stored name is bound to it,
-    because LangGraph returns that same type for a record it cannot revive.
-    """
-    revived = type(fallback(*read.source))
-    return (
-        revived not in _RAW_DATA_TYPES
-        and (
-            revived.__module__,
-            revived.__name__,
-        )
-        == name
-    )
-
-
-def _defining_name(identity: tuple[str, str], value: object) -> tuple[str, str]:
-    """The name that a write of the class bound at *identity* stores.
-
-    Only a module that is already imported counts, so a stored name never
-    triggers an import. An unbound name stays as it is. When a module
-    ``__getattr__`` raises, *value*, the revived record, names the class.
-    """
-    try:
-        found = getattr(sys.modules.get(identity[0]), identity[1], None)
-    except Exception:  # a module __getattr__ can raise any type
-        found = type(value) if type(value).__name__ == identity[1] else None
-        if found is None:
-            return identity
-    return (found.__module__, found.__name__) if isinstance(found, type) else identity
-
-
-def _named_record(code: int, record: object) -> tuple[str, str] | None:
-    """The ``(module, name)`` that the LangGraph record *record* stores."""
-    if (
-        code in _NAMED_RECORD_CODES
-        and isinstance(record, list)
-        and len(record) >= 3
-        and isinstance(record[0], str)
-        and isinstance(record[1], str)
-    ):
-        return record[0], record[1]
-    return None
+        return reshaped, (before, after)

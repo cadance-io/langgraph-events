@@ -11,11 +11,12 @@ import enum
 import functools
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from langgraph_events.serde.migrations._target import TargetError
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import TextIO
 
     from langgraph_events import EventStore
@@ -37,10 +38,13 @@ class WrongRelease:
     running: str
     running_labels: tuple[str, ...]
 
-    def render(self, invocation: Invocation, *, apply: bool) -> str:
+    def render(
+        self, invocation: Invocation, *, apply: bool, accept: Accept | None = None
+    ) -> str:
         """The two fingerprints, the running migrations, then the next command.
 
-        *apply* keeps the caller's ``--apply`` in the command.
+        *apply* keeps the caller's ``--apply`` in the command, and *accept*
+        keeps each of its ``--accept`` words.
         """
         labels = ", ".join(self.running_labels) or "none"
         return "\n".join(
@@ -49,7 +53,8 @@ class WrongRelease:
                 f"migrations {self.running}, not {self.expected}.",
                 f"  running migrations: {labels}",
                 f"  Run the command in the release whose baseline gives "
-                f"{self.expected}: {invocation.rewrite(self.expected, apply=apply)}",
+                f"{self.expected}: "
+                f"{invocation.rewrite(self.expected, apply=apply, accept=accept)}",
             )
         )
 
@@ -80,6 +85,57 @@ class Verdict(enum.Enum):
         return self.value
 
 
+RAW_REVIVE = "raw-revive"
+"""The ``--accept`` word that accepts a pydantic value that LangGraph builds
+with no validation."""
+
+_RAW_REVIVE_REMEDY = (
+    "A value revives raw when LangGraph's constructor refuses its stored "
+    "fields. LangGraph then builds the value with model_construct and no "
+    "validation. If the stored shape is old, add or fix @transform_fields on "
+    "the class. If a stored value breaks a constraint of the class, make the "
+    "transform convert the value, or relax the constraint. If the class "
+    "revives raw by its own design, fix the class. Then rerun, or pass "
+    "--accept raw-revive to keep the raw value. Each later plan refuses the "
+    "value again while the store holds it, unless it gets --accept raw-revive "
+    "too. See 'Reshaping the "
+    "fields of a value class' in docs/event-migrations.md."
+)
+"""The remedy of each thread that a raw value refuses, printed once."""
+
+
+class Accept(NamedTuple):
+    """What a ``rewrite`` run accepts: the worst verdict of the last plan
+    that still exits 0, and a pydantic value that LangGraph builds with no
+    validation."""
+
+    verdict: Verdict = Verdict.CLEAN
+    raw_revive: bool = False
+
+    @classmethod
+    def parse(cls, words: Sequence[str]) -> Accept:
+        """The words of each ``--accept``.
+
+        Raises:
+            ValueError: when *words* name more than one verdict.
+        """
+        verdicts = [Verdict(word) for word in words if word != RAW_REVIVE]
+        if len(verdicts) > 1:
+            raise ValueError(
+                f"--accept takes one verdict, and it got "
+                f"{', '.join(map(str, verdicts))}. Give the worst verdict of the "
+                f"last plan that still exits 0."
+            )
+        return cls(verdicts[0] if verdicts else Verdict.CLEAN, RAW_REVIVE in words)
+
+    @property
+    def flags(self) -> str:
+        """The ``--accept`` flags, each with a leading space."""
+        words = [str(self.verdict)] if self.verdict is not Verdict.CLEAN else []
+        words += [RAW_REVIVE] if self.raw_revive else []
+        return "".join(f" --accept {word}" for word in words)
+
+
 def _verdict_of(status: RewriteStatus) -> Verdict:
     if status == "unchanged":
         return Verdict.CLEAN
@@ -91,10 +147,12 @@ class LiveSetOutcome:
     """Every apply pass and the last plan.
 
     Each report holds one ``ThreadRewrite`` per thread.
+    *accept_raw_revive* is the flag that each plan ran with.
     """
 
     passes: tuple[RewriteReport, ...]
     final: RewriteReport
+    accept_raw_revive: bool = False
 
     @property
     def verdict(self) -> Verdict:
@@ -127,22 +185,27 @@ class LiveSetOutcome:
         that the rewrite drops, with its count of events. The next command is
         printed when the last plan reads a checkpoint as a rewrite, and the
         verdict is not accepted or the passes ran out. A refused
-        checkpoint needs the action that its reason names first.
+        checkpoint needs the action that its reason names first. When the
+        last plan holds a raw value that the run accepted, the head names
+        each ``--accept`` word, also for a clean plan, and a last note says
+        that each later plan needs ``--accept raw-revive`` too.
         """
-        head = str(self.final).splitlines()[0]
-        lost = {
-            t.thread_id: line
+        head = self.final.summary
+        damaged = dict.fromkeys(
+            line
             for report in (*self.passes, self.final)
             for t in report.threads
-            if (line := t.lost_values_line)
-        }
-        if self.clean:
-            return "\n".join(
-                (f"lge rewrite: clean (last plan: {head})", *lost.values())
-            )
+            for line in t.value_lines
+        )
+        raw_accepted = self.accept_raw_revive and any(
+            t.values is not None and t.values.raw for t in self.final.threads
+        )
+        if self.clean and not raw_accepted:
+            return "\n".join((f"lge rewrite: clean (last plan: {head})", *damaged))
         accepted = self.accepted(accept)
         if accepted:
-            verdict = f"accepted, {self.verdict} (--accept {accept}; last plan: {head})"
+            flags = Accept(accept, self.accept_raw_revive).flags.strip()
+            verdict = f"accepted, {self.verdict} ({flags}; last plan: {head})"
         else:
             verdict = f"not clean (last plan: {head})"
         lines = [f"lge rewrite: {verdict}"]
@@ -153,19 +216,41 @@ class LiveSetOutcome:
         for thread in self.final.threads:
             if thread.status == "rewrite":
                 refusal = pass_refusals.get(thread.thread_id)
+                migrates = (
+                    f", migrates {thread.migrated_label}" if thread.migrated else ""
+                )
                 drops = f", drops {thread.dropped_label}" if thread.dropped else ""
                 suffix = f", the last pass refused it: {refusal}" if refusal else ""
-                lines.append(f"  {thread.thread_id}: needs a rewrite{drops}{suffix}")
+                lines.append(
+                    f"  {thread.thread_id}: needs a rewrite{migrates}{drops}{suffix}"
+                )
             elif thread.status == "refused":
                 lines.append(f"  {thread.thread_id}: refused, {thread.reason}")
-        lines.extend(lost.values())
+        lines.extend(damaged)
+        if not self.accept_raw_revive and any(
+            t.values is not None and t.values.raw for t in self.final.refused
+        ):
+            lines.append(f"  {_RAW_REVIVE_REMEDY}")
+        if raw_accepted:
+            lines.append(
+                f"  Each later plan refuses these values again while the store "
+                f"holds them, unless it gets --accept {RAW_REVIVE} too."
+            )
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
                 noun = "pass" if len(self.passes) == 1 else "passes"
                 lines.append(
                     f"  The store did not settle after {len(self.passes)} {noun}."
                 )
-            lines.append(f"  Run: {invocation.rewrite(expect, apply=True)}")
+            command = invocation.rewrite(
+                expect, apply=True, accept=Accept(accept, self.accept_raw_revive)
+            )
+            lines.append(f"  Run: {command}")
+            if self.final.refused:
+                lines.append(
+                    "  The rewrite skips each refused thread. Do the action that "
+                    "its reason names, then run the rewrite again."
+                )
         return "\n".join(lines)
 
 
@@ -176,6 +261,7 @@ def rewrite_live_set(
     apply: bool,
     passes: int = 3,
     log: TextIO | None = None,
+    accept_raw_revive: bool = False,
 ) -> LiveSetOutcome | WrongRelease:
     """Rewrite the latest root checkpoint of every thread in the store of
     *target*, then plan again.
@@ -193,6 +279,8 @@ def rewrite_live_set(
 
     Each plan reports a stored instance of a class in ``drop`` of *target*
     as a rewrite, and each apply pass drops it. See :class:`MigrationTarget`.
+    *accept_raw_revive* goes to each plan and each pass. See
+    :meth:`EventStore.plan_rewrite`.
 
     Raises:
         ValueError: when *passes* is below 1, or when the graph cannot be
@@ -216,8 +304,12 @@ def rewrite_live_set(
     out = sys.stderr if log is None else log
     with target.open_store() as saver:
         store = _same_serde(target.build(saver), running)
-        plan_rewrite = functools.partial(store.plan_rewrite, drop=target.drop)
-        rewrite_store = functools.partial(store.rewrite_store, drop=target.drop)
+        plan_rewrite = functools.partial(
+            store.plan_rewrite, drop=target.drop, accept_raw_revive=accept_raw_revive
+        )
+        rewrite_store = functools.partial(
+            store.rewrite_store, drop=target.drop, accept_raw_revive=accept_raw_revive
+        )
 
         def plan() -> RewriteReport:
             return plan_rewrite(thread_ids=target.thread_ids(saver))
@@ -227,9 +319,12 @@ def rewrite_live_set(
         while apply and _to_rewrite(final) and len(reports) < passes:
             report = rewrite_store(thread_ids=_to_rewrite(final))
             reports.append(report)
-            out.write(f"pass {len(reports)}: {report}\n")
+            skipped = len(final.refused)
+            noun = "thread" if skipped == 1 else "threads"
+            skips = f" (skips {skipped} refused {noun})" if skipped else ""
+            out.write(f"pass {len(reports)}{skips}: {report}\n")
             final = plan()
-    return LiveSetOutcome(tuple(reports), final)
+    return LiveSetOutcome(tuple(reports), final, accept_raw_revive)
 
 
 def _same_serde(live: Snapshot, code: MigrationSet) -> EventStore:

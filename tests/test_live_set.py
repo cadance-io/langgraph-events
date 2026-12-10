@@ -27,11 +27,19 @@ from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from test_rewrite_store import _settled_drop_pair
 
-from langgraph_events import EventGraph
+from langgraph_events import (
+    ConstructorRaised,
+    EventGraph,
+    RevivedRaw,
+    RewriteReport,
+    ThreadRewrite,
+    ValueJudgment,
+)
 from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.serde.migrations import (
     BackupOutcome,
     BackupRows,
+    Invocation,
     LiveSetOutcome,
     Migration,
     MigrationTarget,
@@ -327,7 +335,8 @@ def describe_rewrite_live_set():
 
             assert isinstance(outcome, LiveSetOutcome)
             assert log.getvalue() == (
-                "pass 1: applied: 1 thread, 1 rewrite, 0 unchanged, 0 refused\n"
+                "pass 1 (skips 1 refused thread): applied: 1 thread, 1 rewrite, "
+                "0 unchanged, 0 refused\n"
             )
             assert [t.status for t in outcome.final.threads] == [
                 "unchanged",
@@ -535,6 +544,133 @@ def describe_LiveSetOutcome():
                 assert isinstance(outcome, LiveSetOutcome)
                 assert outcome.verdict is Verdict.CLEAN
                 assert outcome.clean
+
+    def describe_render():
+        def when_a_pass_and_the_last_plan_name_damaged_values():
+            def it_prints_each_distinct_line_once():
+                first = (
+                    ThreadRewrite(
+                        "t1", "rewrite", values=ValueJudgment(lost=("m:A", "m:B"))
+                    ),
+                    ThreadRewrite("t2", "rewrite", values=ValueJudgment(lost=("m:C",))),
+                )
+                last = (
+                    ThreadRewrite(
+                        "t1", "unchanged", values=ValueJudgment(lost=("m:A",))
+                    ),
+                    ThreadRewrite(
+                        "t2", "unchanged", values=ValueJudgment(lost=("m:C",))
+                    ),
+                )
+                outcome = LiveSetOutcome(
+                    (RewriteReport(True, first),), RewriteReport(False, last)
+                )
+
+                lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                remedy = "To remove it, follow 'Removing a damaged value on purpose'."
+                assert lines[1:] == [
+                    f"  t1: reads as raw data: m:A, m:B. {remedy}",
+                    f"  t2: reads as raw data: m:C. {remedy}",
+                    f"  t1: reads as raw data: m:A. {remedy}",
+                ]
+
+        def when_two_threads_hold_a_raw_value():
+            def it_prints_the_remedy_once_after_the_threads():
+                raw = ValueJudgment(raw=(RevivedRaw("m:A", ConstructorRaised("E")),))
+                last = tuple(
+                    ThreadRewrite(t, "refused", reason="m:A revives raw", values=raw)
+                    for t in ("t1", "t2")
+                )
+                outcome = LiveSetOutcome((), RewriteReport(False, last))
+
+                text = outcome.render(Invocation("app:target"), "fp")
+
+                assert text.count("A value revives raw when") == 1
+                assert text.splitlines()[3].startswith("  A value revives raw when")
+                assert (
+                    "If a stored value breaks a constraint of the class, make the "
+                    "transform convert the value, or relax the constraint."
+                ) in text
+                assert "pass --accept raw-revive" in text
+                assert (
+                    "Each later plan refuses the value again while the store "
+                    "holds it, unless it gets --accept raw-revive too."
+                ) in text
+
+            def with_an_accepted_raw_revive():
+                def it_prints_no_remedy():
+                    raw = ValueJudgment(
+                        raw=(RevivedRaw("m:A", ConstructorRaised("E")),)
+                    )
+                    last = (ThreadRewrite("t1", "refused", reason="r", values=raw),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    text = outcome.render(Invocation("app:target"), "fp")
+
+                    assert "A value revives raw when" not in text
+
+            def with_an_accepted_raw_revive_and_a_clean_last_plan():
+                def it_names_the_accept_and_that_later_plans_need_it():
+                    raw = ValueJudgment(
+                        raw=(RevivedRaw("m:A", ConstructorRaised("E")),)
+                    )
+                    last = (ThreadRewrite("t1", "unchanged", values=raw),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                    assert lines[0].startswith(
+                        "lge rewrite: accepted, clean (--accept raw-revive; last plan:"
+                    )
+                    assert lines[-1] == (
+                        "  Each later plan refuses these values again while the "
+                        "store holds them, unless it gets --accept raw-revive too."
+                    )
+
+            def with_the_flag_and_no_raw_value():
+                def it_reads_clean():
+                    last = (ThreadRewrite("t1", "unchanged", values=ValueJudgment()),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    text = outcome.render(Invocation("app:target"), "fp")
+
+                    assert text.startswith("lge rewrite: clean (last plan:")
+                    assert "later plan" not in text
+
+        def when_the_plans_accept_a_raw_revive():
+            def it_keeps_the_accept_in_the_next_command():
+                last = (ThreadRewrite("t1", "rewrite", values=ValueJudgment()),)
+                outcome = LiveSetOutcome(
+                    (), RewriteReport(False, last), accept_raw_revive=True
+                )
+
+                lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                assert lines[-1].endswith("--apply --expect fp --accept raw-revive")
+
+            def with_an_accepted_verdict():
+                def it_names_both_words_in_the_head_and_the_next_command():
+                    report = RewriteReport(
+                        False, (ThreadRewrite("t1", "rewrite", values=ValueJudgment()),)
+                    )
+                    outcome = LiveSetOutcome((report,), report, accept_raw_revive=True)
+
+                    lines = outcome.render(
+                        Invocation("app:target"), "fp", Verdict.REWRITE
+                    ).splitlines()
+
+                    both = "--accept rewrite --accept raw-revive"
+                    assert lines[0].startswith(
+                        f"lge rewrite: accepted, rewrite ({both};"
+                    )
+                    assert lines[-1].endswith(f"--apply --expect fp {both}")
 
     def describe_accepted():
         def when_the_verdict_is_rewrite():

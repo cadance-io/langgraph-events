@@ -9,6 +9,7 @@ import annotationlib
 import dataclasses
 import enum
 import inspect
+import json
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -21,29 +22,40 @@ import ormsgpack
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.checkpoint.serde.jsonplus import (
     EXT_CONSTRUCTOR_KW_ARGS,
-    EXT_PYDANTIC_V2,
     _option,
 )
 
 from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
-from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
-from langgraph_events.serde._value_shapes import ValueShape, shape_problems
-from langgraph_events.serde._values import _canonical, _is_pydantic_model
+from langgraph_events.serde._jsonplus import UNEXPECTED_KWARG_RE
+from langgraph_events.serde._stored import (
+    StoredValue,
+    is_pydantic_model,
+    same_stored_value,
+)
+from langgraph_events.serde._values import (
+    ValueRead,
+    is_root_model,
+)
 from langgraph_events.serde.migrations._core import (
     ValueIdentity,
-    _is_root_model,
-    _resolve_identity,
-    _resolve_rename,
+    resolve_identity,
+    resolve_rename,
+)
+from langgraph_events.serde.migrations._value_shapes import (
+    ValueShape,
+    converts_its_fields,
+    shape_problems,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
+    from langgraph_events.serde.migrations._target import Snapshot
 
 
 def synthesize_legacy_payload(
@@ -95,7 +107,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
     process-global. The probe record holds no payload, so LangGraph checks
     the allowlist and then stops before the constructor.
     """
-    if dataclasses.is_dataclass(live) and not _is_pydantic_model(live):
+    if dataclasses.is_dataclass(live) and not is_pydantic_model(live):
         stored = dict.fromkeys(f.name for f in dataclasses.fields(live))
         try:
             signature = inspect.signature(
@@ -106,7 +118,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
             return (
                 f"LangGraph stores every field of {live.__qualname__} and passes "
                 f"each one to the constructor, which refuses them: {error}. Make "
-                f"the constructor accept exactly the stored fields"
+                f"the constructor accept exactly the stored fields."
             )
     identity = (live.__module__, live.__name__)
     probe = ormsgpack.Ext(
@@ -131,85 +143,204 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
         return None
     return (
         f"LangGraph blocks {live.__qualname__}. "
-        f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules"
+        f"Add ({live.__module__!r}, {live.__name__!r}) to allowed_msgpack_modules."
     )
 
 
-def value_shape_failure(
-    serde: NamespaceAwareSerde,
+def value_shape_verdict(
+    code: Snapshot,
     identity: ValueIdentity,
     live: type,
     shapes: frozenset[ValueShape],
 ) -> str | None:
     """Why a stored value of *identity* loses a field, or lacks a required
     one, when it revives as the live class *live*. ``None`` when each of
-    *shapes* passes.
+    *shapes* passes. Each cause gives one line, which names
+    the first payload that shows it.
 
     Each payload of each shape goes through the real read path, value moves
-    and value transforms included. Its result then goes through the read
-    path again, and a change fails. A change that depends on a stored
-    value, such as a counter, is not detected, because only the payloads
-    of *shapes* are read. Pydantic drops an unknown field with no error,
-    so the field names are judged, at each place of a pydantic dump, not
-    the construction. An enum and a pydantic root model store no field
-    names, so no shape of theirs is judged.
+    and value transforms included. The result of each read then goes
+    through the read path again, and a change fails. A read of a payload
+    of the live shape is not compared with the payload, so a transform that
+    changes a value of the live shape passes. Pydantic
+    drops an unknown field with no error, so the field names are judged,
+    at each place of a pydantic dump, not the construction. When the names
+    do not fit, the shape fails, also for a class whose validator or alias
+    can convert them, because the gate cannot run a validator on a stored
+    value. An enum and a pydantic root model store no field names, so no
+    shape of theirs is judged.
     """
-    if issubclass(live, enum.Enum) or _is_root_model(live):
+    if issubclass(live, enum.Enum) or is_root_model(live):
         return None
-    current = ValueShape.of(live)[0]
-    own = ValueIdentity(live.__module__, live.__name__)
+    found: dict[str, str] = {}
     for shape in sorted(shapes):
-        label = (
-            "a value that the current release writes"
-            if shape == current
-            else f"a stored value of the recorded shape {shape.text}"
-        )
         for payload in shape.payloads():
-            try:
-                fields = serde._read_value_record(
-                    _value_record(identity, live, payload)
-                )
-                again = serde._read_value_record(_value_record(own, live, fields))
-            except Exception as exc:  # report every failure, do not abort the sweep
-                return (
-                    f"The read of {label} raised {type(exc).__name__}: {exc}. The "
-                    f"gate sends the value of a Literal field with one str, int or "
-                    f"bool value. It sends None for each other plain value, an "
-                    f"enum member included, and for each optional class, so a "
-                    f"transform must accept None"
-                )
-            if _canonical(ormsgpack.packb(fields, option=_option)) != _canonical(
-                ormsgpack.packb(again, option=_option)
-            ):
-                return (
-                    f"A second read of {label} changes it again. The transform of "
-                    f"{live.__qualname__} must return its input unchanged when the "
-                    f"input already has the live shape"
-                )
-            problems = shape_problems(live, fields)
-            if problems:
-                return (
-                    f"After every migration, {label} does not fit: "
-                    f"{'. '.join(problems)}. LangGraph drops an unknown field "
-                    f"with no error. Add @transform_fields to {live.__qualname__}, "
-                    f"or make its transform return the live fields at each place. "
-                    f"See 'Reshaping the fields of a value class' in "
-                    f"docs/event-migrations.md"
-                )
-    return None
+            failure = _payload_failure(code, identity, live, payload)
+            if failure is not None:
+                found.setdefault(*failure)
+    return "\n".join(found.values()) or None
 
 
-def _value_record(
-    identity: ValueIdentity, live: type, fields: dict[str, Any]
-) -> ormsgpack.Ext:
-    """The record that LangGraph stores for a value of *identity*."""
-    payload: list[object] = [*identity, fields]
-    if not _is_pydantic_model(live):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS, ormsgpack.packb(payload, option=_option)
+def _payload_failure(
+    code: Snapshot,
+    identity: ValueIdentity,
+    live: type,
+    payload: Any,  # noqa: ANN401 - any stored fields
+) -> tuple[str, str] | None:
+    """Why the read of one stored *payload* of *identity* fails, as a key
+    that is the same for the same cause, and the message. ``None`` when
+    the read passes."""
+    label = f"a stored value {json.dumps(payload, sort_keys=True)}"
+    serde = code.serde
+    own = ValueIdentity(live.__module__, live.__name__)
+    try:
+        fields = _received_fields(serde, StoredValue.written(identity, live, payload))
+        again = _received_fields(serde, StoredValue.written(own, live, fields))
+    except Exception as exc:  # report every failure, do not abort the sweep
+        cause = f"{type(exc).__name__}: {str(exc).rstrip('.')}"
+        return cause, f"The read of {label} raised {cause}.{_none_hint(payload)}"
+    if not _same_fields(fields, again):
+        change = _first_change(fields, again)
+        return change, (
+            f"A second read of {label} changes it again{change}. The transform "
+            f"of {live.__qualname__} must return its input unchanged when the "
+            f"input already has the live shape."
         )
-    payload.append("model_validate_json")
-    return ormsgpack.Ext(EXT_PYDANTIC_V2, ormsgpack.packb(payload, option=_option))
+    misfits = shape_problems(live, fields)
+    if not misfits:
+        return None
+    problems = ". ".join(p.text for p in misfits)
+    converting = next(
+        (
+            p.owner
+            for p in misfits
+            if p.kind == "fields" and p.owner and converts_its_fields(p.owner)
+        ),
+        None,
+    )
+    if converting is not None:
+        converts = ". ".join(
+            p.text for p in misfits if p.kind == "fields" and p.owner is converting
+        )
+        effect = (
+            f"{converting.__qualname__} has a validator or an alias that can "
+            f"convert these fields: {converts}. The gate cannot run a validator."
+        )
+    elif is_pydantic_model(live):
+        effect = (
+            "Pydantic ignores an unknown field by default, and LangGraph builds "
+            "a model that its class refuses with no validation."
+        )
+    else:
+        effect = (
+            f"LangGraph cannot build {live.__qualname__} from these fields. It "
+            f"logs 'Could not reconstruct {live.__module__}.{live.__name__} from "
+            f"checkpoint' and returns the stored fields, or an older "
+            f"langgraph-checkpoint returns None."
+        )
+    if (live.__module__, live.__name__) in serde.client_tables.value_transform_table:
+        fix = (
+            f"Make the transform of {live.__qualname__} return the live fields at "
+            f"each place."
+        )
+    elif converting is not None:
+        fix = (
+            f"Add @transform_fields to {live.__qualname__} that converts them, so "
+            f"the rewrite migrates the stored data."
+        )
+    else:
+        fix = (
+            f"Add @transform_fields to {live.__qualname__}, and return the live "
+            f"fields at each place."
+        )
+    return problems, (
+        f"After every migration, {label} does not fit: {problems}. {effect} "
+        f"{fix} See 'Reshaping the fields of a value class' in "
+        f"docs/event-migrations.md."
+    )
+
+
+def _same_fields(left: object, right: object) -> bool:
+    return same_stored_value(
+        ormsgpack.packb(left, option=_option), ormsgpack.packb(right, option=_option)
+    )
+
+
+class _Absent:
+    def __repr__(self) -> str:
+        return "no field"
+
+
+_ABSENT = _Absent()
+
+
+def _first_change(before: object, after: object, path: str = "") -> str:
+    """`` at <path>: <before> -> <after>`` for the first place where the
+    stored fields *before* and *after* differ, or empty when none does."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        pairs: Iterable[tuple[str, object, object]] = (
+            (
+                f"{path}.{key}" if path else str(key),
+                before.get(key, _ABSENT),
+                after.get(key, _ABSENT),
+            )
+            for key in dict.fromkeys([*before, *after])
+        )
+    elif (
+        isinstance(before, list)
+        and isinstance(after, list)
+        and len(before) == len(after)
+    ):
+        pairs = (
+            (f"{path}[{i}]", left, right)
+            for i, (left, right) in enumerate(zip(before, after, strict=True))
+        )
+    elif _ABSENT not in (before, after) and _same_fields(before, after):
+        return ""
+    else:
+        return f" at {path or 'the root'}: {before!r} -> {after!r}"
+    return next(
+        (
+            found
+            for where, left, right in pairs
+            if (found := _first_change(left, right, where))
+        ),
+        "",
+    )
+
+
+def _none_hint(payload: object) -> str:
+    """The cause when *payload* holds ``None``: the gate sent it, and a real
+    value can differ. Empty when the payload holds no ``None``."""
+    if not _holds_none(payload):
+        return ""
+    return (
+        " The gate sends the value of a Literal field with one str, int or "
+        "bool value. It sends None for each other plain value, an enum member "
+        "included, and for each optional class, so a transform must accept "
+        "None."
+    )
+
+
+def _holds_none(node: object) -> bool:
+    if isinstance(node, dict):
+        return any(_holds_none(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_holds_none(item) for item in node)
+    return node is None
+
+
+def _received_fields(serde: NamespaceAwareSerde, record: StoredValue) -> Any:  # noqa: ANN401 - any stored fields
+    """The fields that LangGraph receives for the stored *record*, after
+    every value migration. The record goes through the real read path.
+
+    Raises:
+        ValueError: when the read fails, with the message of the read.
+    """
+    with serde.record_reads() as reads:
+        serde.loads_typed(("msgpack", ormsgpack.packb(record.ext(), option=_option)))
+    received = [read for read in reads if isinstance(read, ValueRead)][-1]
+    return received.record.fields
 
 
 def _resolve_failure(
@@ -217,11 +348,11 @@ def _resolve_failure(
 ) -> str | None:
     """Resolves through *serde*'s own scope first, exactly as its read path
     does, so the answer matches the reader in both directions."""
-    target_module, target_qualname = _resolve_rename(
-        *identity, serde._tables.rename_table
+    target_module, target_qualname = resolve_rename(
+        *identity, serde.tables.rename_table
     )
     try:
-        obj = _resolve_identity(target_module, target_qualname, scope=serde._scope)
+        obj = resolve_identity(target_module, target_qualname, scope=serde.scope)
     except (ImportError, AttributeError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if not (isinstance(obj, type) and issubclass(obj, Event)):
@@ -243,14 +374,14 @@ def _revive_failure(
     placeholder-masked. A real payload from such an era raises at read.
     """
     module, qualname = identity
-    target_module, target_qualname = _resolve_rename(
-        module, qualname, serde._tables.rename_table
+    target_module, target_qualname = resolve_rename(
+        module, qualname, serde.tables.rename_table
     )
     backfilled = frozenset(
         op.field
         for op in (
-            *serde._tables.origin_addfield_table.get(identity, ()),
-            *serde._tables.addfield_table.get((target_module, target_qualname), ()),
+            *serde.tables.origin_addfield_table.get(identity, ()),
+            *serde.tables.addfield_table.get((target_module, target_qualname), ()),
         )
     )
     kwargs = _placeholder_kwargs(
@@ -258,7 +389,7 @@ def _revive_failure(
         target_qualname,
         recorded,
         skip=backfilled,
-        scope=serde._scope,
+        scope=serde.scope,
     )
     try:
         revived = serde.loads_typed(synthesize_legacy_payload(module, qualname, kwargs))
@@ -288,7 +419,7 @@ def _placeholder_kwargs(
     yields ``{}``, so ``loads_typed`` reports the real failure.
     """
     try:
-        obj = _resolve_identity(module, qualname, scope=scope)
+        obj = resolve_identity(module, qualname, scope=scope)
     except ImportError, AttributeError:
         return {}
     if not dataclasses.is_dataclass(obj):
@@ -323,7 +454,7 @@ def _failure_hint(exc: Exception) -> str:
             "values with synthesize_legacy_payload if the transform or the "
             "select reads them."
         )
-    match = _UNEXPECTED_KWARG_RE.search(text)
+    match = UNEXPECTED_KWARG_RE.search(text)
     if match is None:
         return ""
     return f" The baseline recorded {match.group(1)!r}."

@@ -20,6 +20,7 @@ from langgraph_events import (
     Cancelled,
     DomainEvent,
     Event,
+    Halted,
     HandlerAbandonedOnDeadline,
     HandlerAbandonedOnSignal,
     HandlerRaised,
@@ -35,7 +36,8 @@ from langgraph_events._event import SeededAnswer, is_abstract_event
 from langgraph_events.agui import FrontendToolCallRequested
 from langgraph_events.serde import Migration, NamespaceAwareSerde
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS
-from langgraph_events.serde._jsonplus import EXT_INTERRUPT, _scan_identities
+from langgraph_events.serde._jsonplus import EXT_INTERRUPT, scan_identities
+from langgraph_events.serde._values import ExtRead
 from langgraph_events.serde.migrations import RenameEvent
 
 if TYPE_CHECKING:
@@ -329,9 +331,9 @@ def describe_framework_migrations():
             assert new.isdisjoint(old)
 
         def it_counts_the_old_event_as_touched_until_rewritten(client_serde):
-            with client_serde._record_reads() as first:
+            with client_serde.record_reads() as first:
                 event = client_serde.loads_typed(_stored("v0_40_0")["RunPaused"])
-            with client_serde._record_reads() as second:
+            with client_serde.record_reads() as second:
                 client_serde.loads_typed(client_serde.dumps_typed(event))
             assert [read.touched for read in first] == [True]
             assert [read.touched for read in second] == [False]
@@ -343,15 +345,36 @@ def describe_framework_migrations():
                 assert type(revived) is FrontendToolCallRequested
 
             def it_counts_the_record_as_touched_until_rewritten(client_serde):
-                with client_serde._record_reads() as first:
+                with client_serde.record_reads() as first:
                     event = client_serde.loads_typed(_stored("v0_1_1")["Halted"])
                 written = client_serde.dumps_typed(event)
-                with client_serde._record_reads() as second:
+                with client_serde.record_reads() as second:
                     client_serde.loads_typed(written)
                 assert [read.touched for read in first] == [True]
                 assert [read.touched for read in second] == [False]
-                assert _scan_identities(written[1]) == [
+                assert scan_identities(written[1]) == [
                     ("langgraph_events._event", "Halted")
+                ]
+
+        def when_the_record_holds_more_than_three_items():
+            def it_revives_through_langgraph(client_serde):
+                def stored(*tail: object) -> tuple[str, bytes]:
+                    record = ("langgraph_events._event", "Halted", {}, *tail)
+                    return "msgpack", ormsgpack.packb(
+                        ormsgpack.Ext(2, ormsgpack.packb(record))
+                    )
+
+                with client_serde.record_reads() as three:
+                    client_serde.loads_typed(stored())
+                with client_serde.record_reads() as four:
+                    revived = client_serde.loads_typed(stored("extra"))
+
+                assert [r.touched for r in three if not isinstance(r, ExtRead)] == [
+                    True
+                ]
+                assert type(revived) is Halted
+                assert [r.touched for r in four if not isinstance(r, ExtRead)] == [
+                    False
                 ]
 
         def when_its_class_is_not_an_event():
@@ -364,10 +387,12 @@ def describe_framework_migrations():
                         ),
                     )
                 )
-                with client_serde._record_reads() as reads:
+                with client_serde.record_reads() as reads:
                     revived = client_serde.loads_typed(("msgpack", stored))
                 assert revived == SourceDropped(**_DROPPED)
-                assert not any(read.touched for read in reads)
+                assert not any(
+                    read.touched for read in reads if not isinstance(read, ExtRead)
+                )
 
     def describe_inside_an_interrupt():
         def it_revives_an_old_HandlerRaised_in_the_value(client_serde):

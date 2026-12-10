@@ -42,10 +42,11 @@ from langgraph_events import (
     RewriteReport,
     SourceDropped,
     ThreadRewrite,
+    ValueJudgment,
     on,
 )
 from langgraph_events.serde import NamespaceAwareSerde, backfill, migrate_from
-from langgraph_events.serde._jsonplus import _scan_identities
+from langgraph_events.serde._jsonplus import scan_identities
 from langgraph_events.serde.migrations import Migration, TransformFields
 
 if typing.TYPE_CHECKING:
@@ -275,7 +276,7 @@ def _stored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, str]]:
         blob = saver.blobs.get((tid, "", channel, version))
         if blob is None or blob[0] != "msgpack":
             continue
-        found.update(_scan_identities(blob[1]))
+        found.update(scan_identities(blob[1]))
     return found
 
 
@@ -288,7 +289,7 @@ async def _astored_identities(saver: MemorySaver, tid: str) -> set[tuple[str, st
         blob = saver.blobs.get((tid, "", channel, version))
         if blob is None or blob[0] != "msgpack":
             continue
-        found.update(_scan_identities(blob[1]))
+        found.update(scan_identities(blob[1]))
     return found
 
 
@@ -547,7 +548,7 @@ def _dict_identities(saver: DictSaver, cfg: dict[str, typing.Any]) -> set:
     thread = cfg["configurable"]["thread_id"]
     rows = saver.rows[(thread, "")]
     checkpoint, _metadata, _parent = rows[max(rows)]
-    return set(_scan_identities(checkpoint[1]))
+    return set(scan_identities(checkpoint[1]))
 
 
 async def _arenamed_history_pair(saver: MemorySaver, tid: str):
@@ -1166,7 +1167,8 @@ def describe_rewrite_store_refusals():
 
     def when_a_stored_model_does_not_rebuild_from_its_dump():
         # LangGraph revives such a model with ``model_construct``. No
-        # migration built it, so the rewrite stores what the store holds.
+        # migration built it, so an accepted rewrite stores what the store
+        # holds.
         @pytest.mark.parametrize(
             "model",
             [
@@ -1177,7 +1179,8 @@ def describe_rewrite_store_refusals():
             ],
             ids=type,
         )
-        def it_rewrites_the_thread(model: BaseModel):
+        @pytest.mark.parametrize("path", ["sync", "async"])
+        async def it_rewrites_the_thread(model: BaseModel, path: str):
             saver = MemorySaver()
 
             class _Old(IntegrationEvent):
@@ -1199,8 +1202,17 @@ def describe_rewrite_store_refusals():
             saver.serde = NamespaceAwareSerde(events=(Started, _New))
             graph = EventGraph([_completes], checkpointer=saver)
 
-            report = graph.event_store.rewrite_store(thread_ids=["t1"])
+            async def rewrite(**accept: bool):
+                if path == "sync":
+                    return graph.event_store.rewrite_store(thread_ids=["t1"], **accept)
+                return await graph.event_store.arewrite_store(
+                    thread_ids=["t1"], **accept
+                )
 
+            refused = await rewrite()
+            report = await rewrite(accept_raw_revive=True)
+
+            assert "revives raw" in refused.threads[0].reason
             assert [(t.status, t.reason) for t in report.threads] == [("rewrite", "")]
 
     def when_a_class_stage_transform_does_not_settle():
@@ -1508,6 +1520,15 @@ def describe_rewrite_store_refusals():
             ]
             assert report.threads[1].reason == "no checkpoint for this thread id"
 
+        def it_does_not_judge_its_values():
+            saver = MemorySaver()
+            graph, _config, _old, _new = _renamed_history_pair(saver, "t1")
+
+            report = graph.event_store.plan_rewrite(thread_ids=["t1", "t-typo"])
+
+            assert report.threads[0].values == ValueJudgment()
+            assert report.threads[1].values is None
+
         async def it_reports_the_id_through_the_async_saver():
             saver = _AsyncOnlySaver()
             graph, _config, _old, _new = await _arenamed_history_pair(saver, "t1")
@@ -1684,6 +1705,17 @@ def describe_rewrite_store_refusals():
 
 
 def describe_rewrite_report():
+    def describe_a_thread():
+        def when_its_values_are_not_given():
+            def it_raises():
+                with pytest.raises(TypeError, match="values"):
+                    ThreadRewrite("t1", "rewrite")  # type: ignore[call-arg]
+
+        def when_values_is_passed_by_position():
+            def it_raises():
+                with pytest.raises(TypeError, match="positional"):
+                    ThreadRewrite("t1", "rewrite", (), {}, "", None)  # type: ignore[call-arg, misc]
+
     def it_is_exported_at_the_top_level():
         saver = MemorySaver()
         graph, _config, _old, _new = _renamed_history_pair(saver, "t1")

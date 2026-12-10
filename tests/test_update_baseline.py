@@ -1,6 +1,7 @@
 """Tests for ``update_baseline`` and ``hold_migration``."""
 
 import json
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -110,7 +111,7 @@ def describe_update_baseline():
                 )
             )
 
-            update_baseline(target)
+            update_baseline(target, no_value_change=True)
 
             assert _fields(target.baseline)["Shop.Place.Placed"] == ["note"]
 
@@ -122,7 +123,7 @@ def describe_update_baseline():
                     json.dumps({"version": 1, "events": [_ghost()]})
                 )
 
-                update_baseline(target)
+                update_baseline(target, no_value_change=True)
 
                 assert _read(target.baseline)["retired"] == [_ghost()]
 
@@ -133,7 +134,7 @@ def describe_update_baseline():
                     json.dumps({"version": 3, "events": [_ghost(["x"])]})
                 )
 
-                update_baseline(target)
+                update_baseline(target, no_value_change=True)
 
                 assert _read(target.baseline)["retired"] == [_ghost(["x"])]
 
@@ -155,7 +156,7 @@ def describe_update_baseline():
                 json.dumps({"version": 3, "events": [], "retired": [placed]})
             )
 
-            update_baseline(target)
+            update_baseline(target, no_value_change=True)
 
             assert _read(target.baseline)["retired"] == []
             assert {**placed, "live": ["note"]} in _read(target.baseline)["events"]
@@ -171,6 +172,29 @@ def describe_update_baseline():
             update_baseline(target)
 
             assert target.baseline.read_text() == first
+
+        def it_does_not_write_the_file(tmp_path: Path):
+            target = _target(tmp_path, Renamed)
+            update_baseline(target)
+            os.utime(target.baseline, ns=(0, 0))
+
+            assert update_baseline(target) == ()
+            assert target.baseline.stat().st_mtime_ns == 0
+
+        def when_only_the_layout_of_the_file_differs():
+            def it_writes_the_file_and_says_so(tmp_path: Path):
+                target = _target(tmp_path, Renamed)
+                update_baseline(target)
+                written = target.baseline.read_text()
+                target.baseline.write_text(json.dumps(json.loads(written)))
+
+                changes = update_baseline(target)
+
+                assert changes == (
+                    "~ the layout of the file: the same content, in the layout "
+                    "that the update writes",
+                )
+                assert target.baseline.read_text() == written
 
     def when_the_existing_baseline_has_an_unsupported_version():
         def it_raises_naming_the_version(tmp_path: Path):

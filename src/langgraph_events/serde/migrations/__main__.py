@@ -18,12 +18,16 @@ from langgraph_events.serde.migrations._baseline import (
 from langgraph_events.serde.migrations._core import PROGRAM, TARGET_PLACEHOLDER
 from langgraph_events.serde.migrations._gate import (
     Invocation,
+    NoValueChangeRefusedError,
     PreviousRequiredError,
+    ValueFieldsUnrecordedError,
     check,
     hold_migration,
     update_baseline,
 )
 from langgraph_events.serde.migrations._live_set import (
+    RAW_REVIVE,
+    Accept,
     Verdict,
     WrongRelease,
     rewrite_live_set,
@@ -46,6 +50,7 @@ _SUBCOMMANDS = (
 )
 _WRONG_RELEASE = 3
 _TARGET_HELP = "the module:attr of the MigrationTarget"
+_PREVIOUS_HELP = "the baseline file of the release that runs in production"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,20 +87,30 @@ def _parser() -> argparse.ArgumentParser:
 
     check_ = commands.add_parser("check", help="run the migration gate")
     check_.add_argument("target", help=_TARGET_HELP)
-    check_.add_argument("--previous", type=Path)
+    check_.add_argument(
+        "--previous",
+        type=Path,
+        help=f"{_PREVIOUS_HELP}. Without it, the release rule does not run",
+    )
     check_.set_defaults(run=_check)
 
     baseline = commands.add_parser("baseline", help="write the baseline")
     actions = baseline.add_subparsers(required=True, metavar="action")
     update = actions.add_parser("update", help="write the baseline the code needs")
     update.add_argument("target", help=_TARGET_HELP)
-    update.add_argument("--previous", type=Path)
+    update.add_argument("--previous", type=Path, help=_PREVIOUS_HELP)
+    update.add_argument(
+        "--no-value-change",
+        action="store_true",
+        help="state that the code changes no value class and no value field. "
+        "The first update of a version 1 to 5 baseline needs it",
+    )
     update.set_defaults(run=_update)
     hold = actions.add_parser("hold", help="keep a shipped migration one release")
     hold.add_argument("target", help=_TARGET_HELP)
     hold.add_argument("label")
     hold.add_argument("--reason", required=True)
-    hold.add_argument("--previous", type=Path, required=True)
+    hold.add_argument("--previous", type=Path, required=True, help=_PREVIOUS_HELP)
     hold.set_defaults(run=_hold)
 
     fingerprint = commands.add_parser(
@@ -130,9 +145,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     rewrite.add_argument(
         "--accept",
-        choices=[str(verdict) for verdict in Verdict],
-        default=str(Verdict.CLEAN),
-        help="the worst verdict of the last plan that still exits 0 (default: clean)",
+        action="append",
+        choices=[*(str(verdict) for verdict in Verdict), RAW_REVIVE],
+        default=[],
+        help="the worst verdict of the last plan that still exits 0 (default: "
+        "clean). Give it again with raw-revive to accept a pydantic value that "
+        "LangGraph builds with no validation",
     )
     rewrite.set_defaults(run=_rewrite)
 
@@ -158,11 +176,28 @@ def _check(options: argparse.Namespace) -> int:
 
 
 def _update(options: argparse.Namespace) -> int:
+    target = _load(options.target)
+    previous = str(options.previous) if options.previous is not None else None
     try:
-        update_baseline(_load(options.target), previous=options.previous)
-    except PreviousRequiredError as refusal:
-        print(f"error: {refusal.render(Invocation(options.target))}", file=sys.stderr)
+        changes = update_baseline(
+            target,
+            previous=options.previous,
+            no_value_change=options.no_value_change,
+        )
+    except (
+        PreviousRequiredError,
+        ValueFieldsUnrecordedError,
+        NoValueChangeRefusedError,
+    ) as refusal:
+        invocation = Invocation(options.target, previous)
+        print(f"error: {refusal.render(invocation)}", file=sys.stderr)
         return 2
+    if not changes:
+        print(f"lge baseline: {target.baseline} matches the code")
+        return 0
+    print(f"lge baseline: updated {target.baseline}")
+    for change in changes:
+        print(f"  {change}")
     return 0
 
 
@@ -199,20 +234,28 @@ def _backup(options: argparse.Namespace) -> int:
 
 
 def _rewrite(options: argparse.Namespace) -> int:
+    try:
+        accept = Accept.parse(options.accept)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     outcome = rewrite_live_set(
         _load(options.target),
         expect=options.expect,
         apply=options.apply,
         passes=options.passes,
         log=sys.stdout,
+        accept_raw_revive=accept.raw_revive,
     )
     invocation = Invocation(options.target)
     if isinstance(outcome, WrongRelease):
-        print(outcome.render(invocation, apply=options.apply), file=sys.stderr)
+        print(
+            outcome.render(invocation, apply=options.apply, accept=accept),
+            file=sys.stderr,
+        )
         return _WRONG_RELEASE
-    accept = Verdict(options.accept)
-    print(outcome.render(invocation, options.expect, accept))
-    return 0 if outcome.accepted(accept) else 1
+    print(outcome.render(invocation, options.expect, accept.verdict))
+    return 0 if outcome.accepted(accept.verdict) else 1
 
 
 def _restore(options: argparse.Namespace) -> int:
