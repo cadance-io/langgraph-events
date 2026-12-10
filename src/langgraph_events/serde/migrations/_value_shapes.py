@@ -15,7 +15,7 @@ import enum
 import json
 import typing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from langgraph_events.serde._values import (
     StoredFields,
@@ -77,14 +77,27 @@ def _below(path: str, name: str) -> str:
     return f"{path}.{name}" if path else name
 
 
-def _misfit(data: object, path: str) -> list[str]:
+class Problem(NamedTuple):
+    """Why stored data does not fit one place. A ``container`` problem
+    says that the place holds the wrong kind of container. A ``fields``
+    problem names the fields of a class."""
+
+    kind: Literal["container", "fields"]
+    text: str
+
+
+def _misfit(data: object, path: str) -> list[Problem]:
     """*data* is a container that the annotation at *path* does not accept.
     A value that is no container is never judged: a template holds ``None``
     for it."""
     if not isinstance(data, (dict, list)):
         return []
     kind = "a mapping" if isinstance(data, dict) else "a list"
-    return [f"{path} holds {kind}, which its annotation does not accept"]
+    return [
+        Problem(
+            "container", f"{path} holds {kind}, which its annotation does not accept"
+        )
+    ]
 
 
 class Place(abc.ABC):
@@ -95,7 +108,7 @@ class Place(abc.ABC):
         """The payload template of this place, or ``_CUT``."""
 
     @abc.abstractmethod
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         """Why the packed *data* does not fit this place."""
 
 
@@ -117,7 +130,7 @@ class Leaf(Place):
             build.unverified.append(path)
         return self.tag
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         return _misfit(data, path) if self.scalar else []
 
 
@@ -135,7 +148,7 @@ class Model(Place):
             return _CUT
         return build.fields(self.cls, path, stack)
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, dict):
             return _misfit(data, path)
         return _name_problems(self.cls, data, path) + _nested_problems(
@@ -153,7 +166,7 @@ class Items(Place):
         node = self.item.template(build, f"{path}[]", stack)
         return [] if node is _CUT else [node]
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, list):
             return _misfit(data, path)
         return [p for node in data for p in self.item.problems(node, f"{path}[]")]
@@ -169,7 +182,7 @@ class Entries(Place):
         node = self.value.template(build, f"{path}{{}}", stack)
         return {} if node is _CUT else {"": node}
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, dict):
             return _misfit(data, path)
         return [
@@ -192,7 +205,7 @@ class Positions(Place):
         ]
         return [None if node is _CUT else node for node in nodes]
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, list) or len(data) != len(self.items):
             return _misfit(data, path)
         return [
@@ -219,14 +232,14 @@ class OneOf(Place):
             return _CUT
         return kept[0] if len(kept) == 1 else {_OPTIONS: kept}
 
-    def problems(self, data: object, path: str) -> list[str]:
+    def problems(self, data: object, path: str) -> list[Problem]:
         # The fitting kind first, so a message names fields, not the kind.
         results = [option.problems(data, path) for option in self.options]
         return [] if [] in results else max(results, key=_names_fields)
 
 
-def _names_fields(problems: list[str]) -> bool:
-    return not any("which its annotation does not accept" in p for p in problems)
+def _names_fields(problems: list[Problem]) -> bool:
+    return all(problem.kind == "fields" for problem in problems)
 
 
 def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Place:
@@ -447,15 +460,15 @@ def shape_problems(value: type, stored: dict[str, Any]) -> list[str]:
     problems = _name_problems(value, stored, "")
     if _is_pydantic_model(value):
         problems += _nested_problems(value, stored, "")
-    return problems
+    return [problem.text for problem in problems]
 
 
-def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[str]:
+def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem]:
     fields = StoredFields.of(cls)
     where = f"{cls.__qualname__} at {path}" if path else cls.__qualname__
     extra = sorted(stored.keys() - fields.accepted)
     missing = sorted(fields.required - stored.keys())
-    return [
+    texts = [
         *([f"{where} does not accept the stored fields {extra}"] if extra else []),
         *(
             [f"{where} requires the fields {missing}, which are not stored"]
@@ -463,9 +476,10 @@ def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[str]:
             else []
         ),
     ]
+    return [Problem("fields", text) for text in texts]
 
 
-def _nested_problems(cls: type, stored: dict[str, Any], path: str) -> list[str]:
+def _nested_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem]:
     return [
         problem
         for name, place in sorted(_field_places(cls).items())
