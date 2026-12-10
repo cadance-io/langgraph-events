@@ -69,6 +69,23 @@ Run all tooling through `uv`. Do not call bare `python` or `pytest`.
   names a client application or its domain. State the need in general terms, for example "a
   client that wants to count how often a handler fired".
 
+## Design principles
+
+- **State only what the code does.** A name, a type, a docstring, a doc line or an error message
+  must not claim more than the code does. A review counts such a claim as a correctness bug.
+- **Refuse, do not skip.** Refuse an unsupported input at the earliest point, and add a test that
+  proves the refusal. Do not skip the input silently. Do not swallow an exception.
+- **A check reports what it cannot judge.** When a gate cannot decide a case, it prints the case.
+  A silent pass is a bug.
+- **An error message names the next step.** That step must fix the problem that the message reports.
+- **Parse once, into a typed value.** Decode a stored layout in one place only. Put a rule on the
+  type that holds its data. Do not branch on the text of a message or on the string of a name.
+- **One concern per module.** Code that only a gate or a CLI uses stays out of the runtime path.
+  A leading `_` means that no other module uses the name. Split a module before it passes 1000 lines.
+- **YAGNI.** Add no abstraction for a future need. An interface needs two implementations.
+- **Verify a review claim before you act.** Reproduce it with a probe or a test, then fix it.
+- **Discuss a breaking change first.** List each one in the `CHANGELOG.md` Breaking table.
+
 ## Release
 
 Before a release, each PR in `[Unreleased]` must have two reviews. Fix each finding, or record it in the PR:
