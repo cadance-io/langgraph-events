@@ -80,6 +80,7 @@ from langgraph_events.serde._values import (  # noqa: E402
     ValueRead,
     ValueReader,
     ValueScope,
+    same_stored_value,
 )
 from langgraph_events.serde.migrations._core import (  # noqa: E402
     PROGRAM,
@@ -366,18 +367,20 @@ def _make_default(
     return _default
 
 
-def _same_bytes(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    """Whether two kwargs encode to the same bytes. A tuple and a list
-    differ in Python, but both encode as one msgpack array.
+def _same_kwargs(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Whether two kwargs store the same values with the same types, by the
+    rule of :func:`same_stored_value`. A tuple and a list both encode as
+    one msgpack array.
 
     A value that does not encode makes the kwargs differ. The rewrite
     then refuses the record when it encodes the value.
     """
     default = _make_default(False, {}, [])
     try:
-        return ormsgpack.packb(
-            left, default=default, option=_option
-        ) == ormsgpack.packb(right, default=default, option=_option)
+        return same_stored_value(
+            ormsgpack.packb(left, default=default, option=_option),
+            ormsgpack.packb(right, default=default, option=_option),
+        )
     except TypeError:
         return False
 
@@ -563,7 +566,7 @@ def _make_ext_hook(
                 touched = (
                     reformat
                     or stored != (module_name, qualname)
-                    or (kwargs != before and not _same_bytes(kwargs, before))
+                    or not _same_kwargs(kwargs, before)
                 )
                 built = tuple(
                     value

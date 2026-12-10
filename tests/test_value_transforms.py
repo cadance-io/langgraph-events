@@ -599,6 +599,28 @@ def describe_a_transform_that_only_retypes_a_field():
         assert any(read.touched for read in reads)
 
 
+class Flagged(IntegrationEvent):
+    flag: Any = None
+
+
+def to_bool(fields: dict[str, Any]) -> dict[str, Any]:
+    return {"flag": bool(fields["flag"])}
+
+
+def describe_an_event_transform_that_only_retypes_a_field():
+    def it_is_applied_and_touched_as_for_a_value():
+        serde = NamespaceAwareSerde(
+            [Migration.transform_fields(target=Flagged, transform=to_bool)],
+            events=[Flagged],
+        )
+
+        with serde._record_reads() as reads:
+            flag = serde.loads_typed(_event("Flagged", flag=1)).flag
+
+        assert flag is True
+        assert any(read.touched for read in reads)
+
+
 def describe_an_event_migration_on_a_value_class():
     @pytest.mark.parametrize(
         ("decorator", "name"),

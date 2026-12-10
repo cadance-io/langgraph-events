@@ -587,7 +587,7 @@ class ValueRead(NamedTuple):
         if self.reshaped is None:
             return False
         before, after = self.reshaped
-        return _canonical(before) != _canonical(after)
+        return not same_stored_value(before, after)
 
     @property
     def body(self) -> bytes:
@@ -829,30 +829,29 @@ class ValueReader:
 _SET_NAMES = frozenset({("builtins", "set"), ("builtins", "frozenset")})
 
 
-class _ExtForm(str):
-    """The canonical form of one ext record."""
+def same_stored_value(left: bytes, right: bytes) -> bool:
+    """The packed *left* and *right* store the same values with the same
+    types. The order of dict keys and of set members does not count. ``1``,
+    ``True`` and ``1.0`` differ. An event and a value use this one rule."""
+    return _canonical(left) == _canonical(right)
 
-    __slots__ = ()
 
-
-def _canonical(packed: bytes) -> str:
-    """A form of *packed* that compares by stored value and stored type.
-
-    The order of dict keys and of set members does not count. ``1``,
-    ``True`` and ``1.0`` differ.
-    """
+def _canonical(packed: bytes) -> object:
+    """A form of *packed* that compares by stored value and stored type. Each
+    node is a tuple that starts with its kind. A decoded node is never a
+    tuple, so the form of an ext record cannot be mistaken for data."""
     return _form(
         ormsgpack.unpackb(packed, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS)
     )
 
 
-def _ext_form(code: int, data: bytes) -> _ExtForm:
+def _ext_form(code: int, data: bytes) -> tuple[object, ...]:
     try:
         record = ormsgpack.unpackb(
             data, ext_hook=_ext_form, option=ormsgpack.OPT_NON_STR_KEYS
         )
     except ormsgpack.MsgpackDecodeError:
-        return _ExtForm(f"ext {code} {data!r}")
+        return ("ext", code, data)
     stored = StoredValue.parse(code, record)
     if (
         stored is not None
@@ -860,18 +859,18 @@ def _ext_form(code: int, data: bytes) -> _ExtForm:
         and stored.identity in _SET_NAMES
         and isinstance(stored.fields, list)
     ):
-        return _ExtForm(f"{stored.name} {sorted(_form(i) for i in stored.fields)}")
-    return _ExtForm(f"ext {code} {_form(record)}")
+        return ("set", stored.name, tuple(sorted(_form(i) for i in stored.fields)))
+    return ("ext", code, _form(record))
 
 
-def _form(node: object) -> str:
-    if isinstance(node, _ExtForm):
+def _form(node: object) -> tuple[object, ...]:
+    if isinstance(node, tuple):
         return node
     if isinstance(node, dict):
-        return f"map {sorted((_form(k), _form(v)) for k, v in node.items())}"
+        return ("map", tuple(sorted((_form(k), _form(v)) for k, v in node.items())))
     if isinstance(node, list):
-        return f"array {[_form(item) for item in node]}"
-    return f"{type(node).__name__} {node!r}"
+        return ("array", tuple(_form(item) for item in node))
+    return (type(node).__name__, node)
 
 
 def _validates(read: ValueRead, fallback: Callable[[int, bytes], Any]) -> bool:

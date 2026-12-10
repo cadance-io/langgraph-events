@@ -31,9 +31,9 @@ from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
 from langgraph_events.serde._values import (
     StoredValue,
     ValueRead,
-    _canonical,
     _is_pydantic_model,
     _is_root_model,
+    same_stored_value,
 )
 from langgraph_events.serde.migrations._core import (
     ValueIdentity,
@@ -207,8 +207,8 @@ def value_shape_failure(
 
 
 def _same_fields(left: object, right: object) -> bool:
-    return _canonical(ormsgpack.packb(left, option=_option)) == _canonical(
-        ormsgpack.packb(right, option=_option)
+    return same_stored_value(
+        ormsgpack.packb(left, option=_option), ormsgpack.packb(right, option=_option)
     )
 
 

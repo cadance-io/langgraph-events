@@ -177,6 +177,7 @@ The read path runs the origin stage (transform, then origin fills), the rename, 
 - **Replace, not merge.** The return value is the full kwargs the constructor receives. Return `kw` after an edit in place, or return a new dict. A transform that returns `{}` discards every stored field.
 - **A stable name.** Give the transform a function name at module level, or build it with a factory or `functools.partial`. See [Labels](migration-gate.md#labels) for the key of a local function or a partial. The [migration gate](migration-gate.md#the-rules) reports a lambda, a callable object, or a local function that captures a value with no stable form as `AnonymousCallable`.
 - **Idempotent.** A class-stage transform sees current payloads for ever, so it must accept a payload from every era. Use `kw.pop("x", None)`, not `del kw["x"]` or `kw["x"]`. Do not pop a field that the live class still has. The rewrite writes that field back, and the plan then refuses the thread with `does not settle`. Set the field to its new value instead.
+- **A change is a new value or a new type.** A rewrite stores the record again when a value or a type changed, for example `1` to `True`. A changed order of keys or of set members is not a change. A value class follows the same rule.
 - **One transform per identity and stage.** Compose the steps in one callable. A second decorator is rejected at decoration. A second hand-authored operation is rejected at serde construction.
 - **The target must resolve**, live or as a rename source, the same rule as `AddField`.
 - **A transform that raises, or returns a non-dict,** fails the read with `Cannot revive <stored identity>: TransformFields raised <Type>: <message>` and a remedy. Under `serde.tolerate_unresolved()` the identity degrades to `UnrevivedIdentity` and is collected, so `unrevivable_threads()` reports it. Its `cause` holds the error.
@@ -562,7 +563,7 @@ The transform runs on the stored fields of each record of the class, before Lang
 - For a hand-built serde, `Migration.transform_fields(target=Shipping, transform=legacy_speed)` in `migrations=` is the same operation.
 - A transform that raises, returns a non-dict, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>: TransformFields raised <Type>: <message>`. Under a rewrite plan, the thread is refused, and the reason names the class.
 
-LangGraph always receives the fields that the transform returns. A rewrite stores the record again only when a value or a type changed. `1` and `True` are different types. A changed order of keys or of set members is not a change, so a second rewrite plan is `unchanged`.
+LangGraph always receives the fields that the transform returns. A rewrite stores the record again only when a value or a type changed. `1` and `True` are different types. A changed order of keys or of set members is not a change, so a second rewrite plan is `unchanged`. An event follows the same rule.
 
 ### A value inside a pydantic dump
 
