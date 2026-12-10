@@ -30,8 +30,10 @@ from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
 from langgraph_events.serde._value_shapes import ValueShape, shape_problems
-from langgraph_events.serde._values import _is_pydantic_model
+from langgraph_events.serde._values import _canonical, _is_pydantic_model
 from langgraph_events.serde.migrations._core import (
+    ValueIdentity,
+    _is_root_model,
     _resolve_identity,
     _resolve_rename,
 )
@@ -42,7 +44,6 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.event_hooks import SerdeEvent
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde
-    from langgraph_events.serde.migrations._core import ValueIdentity
 
 
 def synthesize_legacy_payload(
@@ -145,14 +146,17 @@ def value_shape_failure(
     *shapes* passes.
 
     Each payload of each shape goes through the real read path, value moves
-    and value transforms included. The shape of the current code is one of
-    them, so a transform that is not idempotent fails. Pydantic drops an
-    unknown field with no error, so the field names are judged, at each
-    place of a pydantic dump, not the construction.
+    and value transforms included. Its result then goes through the read
+    path again, and a change fails: a transform that is not idempotent
+    changes its own output. Pydantic drops an unknown field with no error,
+    so the field names are judged, at each place of a pydantic dump, not
+    the construction. An enum and a pydantic root model store no field
+    names, so no shape of theirs is judged.
     """
-    if issubclass(live, enum.Enum):
+    if issubclass(live, enum.Enum) or _is_root_model(live):
         return None
     current = ValueShape.of(live)[0]
+    own = ValueIdentity(live.__module__, live.__name__)
     for shape in sorted(shapes):
         label = (
             "a value that the current release writes"
@@ -164,11 +168,21 @@ def value_shape_failure(
                 fields = serde._read_value_record(
                     _value_record(identity, live, payload)
                 )
+                again = serde._read_value_record(_value_record(own, live, fields))
             except Exception as exc:  # report every failure, do not abort the sweep
                 return (
                     f"The read of {label} raised {type(exc).__name__}: {exc}. The "
-                    f"gate sends None for each plain value and for each optional "
+                    f"gate sends the value of a Literal field with one value. It "
+                    f"sends None for each other plain value and for each optional "
                     f"class, so a transform must accept None"
+                )
+            if _canonical(ormsgpack.packb(fields, option=_option)) != _canonical(
+                ormsgpack.packb(again, option=_option)
+            ):
+                return (
+                    f"A second read of {label} changes it again. The transform of "
+                    f"{live.__qualname__} must return its input unchanged when the "
+                    f"input already has the live shape"
                 )
             problems = shape_problems(live, fields)
             if problems:

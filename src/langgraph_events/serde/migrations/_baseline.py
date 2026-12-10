@@ -178,7 +178,7 @@ class Baseline:
 
     @classmethod
     def read(cls, path: Path) -> Baseline:
-        """The baseline at *path*. A missing file is an empty version 5 baseline.
+        """The baseline at *path*. A missing file is an empty version 6 baseline.
 
         Raises:
             ValueError: when the file has an unsupported version or shape.

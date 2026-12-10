@@ -1169,15 +1169,28 @@ _RESHAPING_A_VALUE = (
 )
 
 
+def _is_root_model(tp: object) -> bool:
+    """*tp* is a pydantic ``RootModel``, which stores its root value with
+    no field names."""
+    return bool(getattr(tp, "__pydantic_root_model__", False))
+
+
 def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
     """Raise when *value* stores no field names, so no transform can
-    reshape it: an enum stores its value only."""
+    reshape it: an enum stores its value only, and a pydantic root model
+    stores its root only."""
+    where = f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__}"
     if issubclass(value, enum.Enum):
         raise ValueError(
-            f"TransformFields({op.module}:{op.qualname!r}): {value.__qualname__} "
-            f"is an enum. LangGraph stores a member by its value, with no "
-            f"field names, so a transform cannot reshape it. To replace a "
+            f"{where} is an enum. LangGraph stores a member by its value, with "
+            f"no field names, so a transform cannot reshape it. To replace a "
             f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
+        )
+    if _is_root_model(value):
+        raise ValueError(
+            f"{where} is a pydantic root model. LangGraph stores its root "
+            f"value, with no field names, so a transform cannot reshape it. "
+            f"Put the transform on the class that holds it. {_RESHAPING_A_VALUE}"
         )
 
 

@@ -10,7 +10,7 @@ import sys
 import types
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, TypedDict
 
 import ormsgpack
 import pydantic
@@ -26,6 +26,7 @@ from langgraph_events.serde import (
     split_event,
     transform_fields,
 )
+from langgraph_events.serde._value_shapes import ValueShape
 from langgraph_events.serde.migrations import (
     Invocation,
     Migration,
@@ -673,6 +674,17 @@ def describe_refused_value_transforms():
             with pytest.raises(ValueError, match="is an enum"):
                 NamespaceAwareSerde(values=[Tone])
 
+    def when_the_class_is_a_root_model():
+        def it_refuses_the_serde(temp_module: types.ModuleType):
+            @transform_fields(legacy_total)
+            class Totals(pydantic.RootModel[list[int]]):
+                pass
+
+            _bind(temp_module, Totals)
+
+            with pytest.raises(ValueError, match="is a pydantic root model"):
+                NamespaceAwareSerde(values=[Totals])
+
     def when_the_class_is_a_typed_dict():
         def it_refuses_the_serde(temp_module: types.ModuleType):
             @transform_fields(legacy_total)
@@ -850,7 +862,7 @@ def describe_the_gate_on_value_fields():
 
             assert check(target).passed
 
-    def when_the_transform_is_not_idempotent():
+    def when_the_transform_needs_a_field_that_the_release_does_not_write():
         def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
             def pop_total(fields: dict[str, Any]) -> dict[str, Any]:
                 fields["total"] = fields.pop("count")
@@ -875,6 +887,22 @@ def describe_the_gate_on_value_fields():
 
             findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
             assert "the current release writes" in findings[0].error
+
+    def when_the_transform_changes_its_own_output():
+        def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
+            def bump(fields: dict[str, Any]) -> dict[str, Any]:
+                fields["n"] = (fields.get("n") or 0) + 1
+                return fields
+
+            @transform_fields(bump)
+            class Count(pydantic.BaseModel):
+                n: int
+
+            _bind(temp_module, Count)
+
+            report = _check_value(tmp_path, Count, {"n": None})
+
+            assert "Count must return its input unchanged" in _error(report)
 
     def when_the_baseline_is_version_5():
         def it_reports_a_stale_baseline(tmp_path: Path):
@@ -1141,3 +1169,52 @@ def describe_the_gate_on_a_pydantic_dump():
 
             assert report.passed
             assert f"{temp_module.__name__}:Top at mid.w0" in report.unverified
+
+    def when_a_transform_branches_on_a_tag():
+        def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+            class OldRef(pydantic.BaseModel):
+                kind: Literal["ref"] = "ref"
+                ref_id: int
+
+            class Ref(pydantic.BaseModel):
+                kind: Literal["ref"] = "ref"
+                id: int
+
+            class Text(pydantic.BaseModel):
+                kind: Literal["text"] = "text"
+                text: str
+
+            def rename_ref_id(fields: dict[str, Any]) -> dict[str, Any]:
+                held = fields.get("held")
+                if isinstance(held, dict) and held.get("kind") == "ref":
+                    if "ref_id" in held:
+                        held["id"] = held.pop("ref_id")
+                return fields
+
+            old = pydantic.create_model(
+                "Marked",
+                held=(Annotated[OldRef | Text, pydantic.Discriminator("kind")], ...),
+            )
+            new = transform_fields(rename_ref_id)(
+                pydantic.create_model(
+                    "Marked",
+                    held=(Annotated[Ref | Text, pydantic.Discriminator("kind")], ...),
+                )
+            )
+            _bind(temp_module, OldRef, Ref, Text, new)
+
+            report = _check_value(tmp_path, new, ValueShape.of(old)[0].template)
+
+            assert _error(report) == ""
+
+    def when_the_value_is_a_root_model():
+        def it_names_it_as_not_verified(tmp_path: Path, temp_module: types.ModuleType):
+            class Totals(pydantic.RootModel[list[Inner]]):
+                pass
+
+            _bind(temp_module, Totals)
+
+            report = _check_value(tmp_path, Totals, {})
+
+            assert report.passed
+            assert report.unverified == (f"{temp_module.__name__}:Totals at root",)

@@ -24,6 +24,7 @@ from langgraph_events.serde._values import (
     _is_value_class,
     _value_field_hints,
 )
+from langgraph_events.serde.migrations._core import _is_root_model
 
 _OPTIONS = "|"
 """The template key of the options of one place. No field has this name."""
@@ -95,17 +96,21 @@ class Place(abc.ABC):
 
 @dataclass(frozen=True)
 class Leaf(Place):
-    """A place that a template holds as ``None``. *scalar* says that no
-    ``dict`` or ``list`` belongs there. *hides* says that a dump can hold a
-    value class there, in a form that this module does not place."""
+    """A place that a template holds as its *tag*. *tag* is the one value
+    of a ``Literal`` annotation, so each option of a union carries the tag
+    that a transform can branch on. It is ``None`` for each other place.
+    *scalar* says that no ``dict`` or ``list`` belongs there. *hides* says
+    that a dump can hold a value class there, in a form that this module
+    does not place."""
 
     scalar: bool = False
     hides: bool = False
+    tag: str | int | bool | None = None
 
     def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
         if self.hides:
             build.unverified.append(path)
-        return None
+        return self.tag
 
     def problems(self, data: object, path: str) -> list[str]:
         return _misfit(data, path) if self.scalar else []
@@ -279,13 +284,24 @@ def _leaf(annotation: object) -> Leaf:
             )
             for tp in _annotation_types(annotation)
         ),
+        tag=_tag(annotation),
     )
+
+
+def _tag(annotation: object) -> str | int | bool | None:
+    """The one value of a ``Literal`` annotation, when JSON holds it."""
+    if typing.get_origin(annotation) is not typing.Literal:
+        return None
+    values = typing.get_args(annotation)
+    if len(values) == 1 and type(values[0]) in (str, int, bool):
+        return typing.cast("str | int | bool", values[0])
+    return None
 
 
 def _holds_fields(tp: object) -> bool:
     """A dump stores *tp* as a ``dict`` of its fields. It stores a
     ``NamedTuple`` as a tuple, and a pydantic root model as its root."""
-    if not isinstance(tp, type) or getattr(tp, "__pydantic_root_model__", False):
+    if not isinstance(tp, type) or _is_root_model(tp):
         return False
     return typing.is_typeddict(tp) or (
         _is_value_class(tp) and (_is_pydantic_model(tp) or dataclasses.is_dataclass(tp))
@@ -327,7 +343,11 @@ class ValueShape:
     def of(cls, value: type) -> tuple[ValueShape, tuple[str, ...]]:
         """The shape that the code stores for *value*, and each place whose
         fields it does not hold: a form that this module does not place, or
-        a place below the size limit of a template."""
+        a place below the size limit of a template. A pydantic root model
+        stores its root, with no field names, so its shape holds no field
+        and its root is not verified."""
+        if _is_root_model(value):
+            return cls.read({}), ("root",)
         if not _is_pydantic_model(value):
             names = StoredFields.of(value).accepted
             return cls.read(dict.fromkeys(names)), ()

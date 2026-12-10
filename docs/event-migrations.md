@@ -607,6 +607,7 @@ The `revive` rule of `check` proves that the transform of the record handles eac
 | Case | Reason |
 |---|---|
 | `@transform_fields` on an enum | LangGraph stores a member by its value, with no field names |
+| `@transform_fields` on a pydantic root model | LangGraph stores its root value, with no field names. Put the transform on the class that holds it |
 | `@transform_fields` on a `TypedDict` | LangGraph stores a `TypedDict` as a plain dict with no class name. Put the transform on the class that holds it |
 | A transform keyed on a class that is neither an event nor a value class stored by name | The transform would never run |
 | A transform keyed on the old identity of a [move](#moving-a-value-class) | A move relabels the old identity first, so key the transform on the live class |
@@ -618,9 +619,15 @@ The `revive` rule of `check` proves that the transform of the record handles eac
 The shape of a place comes from its annotation. `check` places a dataclass, a `TypedDict` or a pydantic model under `T`, `T | Other`, `list`, `tuple`, `Sequence`, `dict` and `Mapping`. It passes, and prints `not verified <class> at <place>`, in these cases:
 
 - The dump holds a value class in another form, for example a `NamedTuple`, a pydantic root model, or a generic container.
+- The value class is a pydantic root model. The gate prints its place as `root`.
 - A template would hold more than 2000 fields. The gate then cuts the deepest places.
 
-Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`.
+Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`. For the same reason, `check` passes and prints nothing in these cases:
+
+- A plain value became a class, for example `x: int` became `x: Inner`.
+- An optional class became required, for example `x: Inner | None = None` became `x: Inner`.
+
+A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class.
 
 ### Reaching the class
 
@@ -644,9 +651,9 @@ LangGraph logs `Deserializing unregistered type <module>.<Name>` for each value 
     - A required field was added, and no transform adds it.
     - The transform of a record misses a place in its dump, for example `returns[]`.
     - A place changed its container, for example from `Shipping` to `list[Shipping]`.
-    - A transform is not idempotent.
+    - A transform is not idempotent. The rule reads the result of each read a second time, and a change fails. A transform must return its input unchanged when the input already has the live shape.
 
-    The rule sends `None` for each plain value. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
+    The rule sends the value of a field whose annotation is a `Literal` with one value, for example `kind: Literal["event"]`. So each option of a union carries its own tag, and a transform can branch on the tag. The rule sends `None` for each other plain value. It sends a `dict` for each class in a dump, and also `None` when the place is optional. Guard each value that the transform reads.
 3. Deploy, then run the post-deploy rewrite. Each command, the source of the fingerprint and the backup are in [The steps](migration-gate.md#the-steps).
 4. In the next release, `check --previous` reports `survived-release` until you delete the decorator and the transform.
 
