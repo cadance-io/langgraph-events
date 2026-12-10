@@ -349,10 +349,11 @@ def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Plac
         return _place(annotation.__supertype__, aliases)
     alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
     if isinstance(alias, typing.TypeAliasType) and alias not in aliases:
-        with contextlib.suppress(
-            NameError, TypeError, AttributeError, KeyError, ValueError
-        ):
-            return _place(_alias_value(alias, args), aliases | {alias})
+        try:
+            value = _alias_value(alias, args)
+        except (NameError, TypeError, AttributeError, KeyError, ValueError):
+            return _leaf(annotation)  # an alias that does not evaluate is opaque
+        return _place(value, aliases | {alias})
     elif origin is typing.Annotated:
         return _place(args[0], aliases)
     elif origin is typing.Union:
