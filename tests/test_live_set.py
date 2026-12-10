@@ -27,11 +27,12 @@ from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from test_rewrite_store import _settled_drop_pair
 
-from langgraph_events import EventGraph
+from langgraph_events import EventGraph, RewriteReport, ThreadRewrite
 from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.serde.migrations import (
     BackupOutcome,
     BackupRows,
+    Invocation,
     LiveSetOutcome,
     Migration,
     MigrationTarget,
@@ -535,6 +536,30 @@ def describe_LiveSetOutcome():
                 assert isinstance(outcome, LiveSetOutcome)
                 assert outcome.verdict is Verdict.CLEAN
                 assert outcome.clean
+
+    def describe_render():
+        def when_a_pass_and_the_last_plan_name_damaged_values():
+            def it_prints_each_distinct_line_once():
+                first = (
+                    ThreadRewrite("t1", "rewrite", lost_values=("m:A", "m:B")),
+                    ThreadRewrite("t2", "rewrite", lost_values=("m:C",)),
+                )
+                last = (
+                    ThreadRewrite("t1", "unchanged", lost_values=("m:A",)),
+                    ThreadRewrite("t2", "unchanged", lost_values=("m:C",)),
+                )
+                outcome = LiveSetOutcome(
+                    (RewriteReport(True, first),), RewriteReport(False, last)
+                )
+
+                lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                remedy = "To remove it, follow 'Removing a damaged value on purpose'."
+                assert lines[1:] == [
+                    f"  t1: reads as raw data: m:A, m:B. {remedy}",
+                    f"  t2: reads as raw data: m:C. {remedy}",
+                    f"  t1: reads as raw data: m:A. {remedy}",
+                ]
 
     def describe_accepted():
         def when_the_verdict_is_rewrite():

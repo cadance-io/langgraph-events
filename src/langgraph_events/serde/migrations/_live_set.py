@@ -130,16 +130,14 @@ class LiveSetOutcome:
         checkpoint needs the action that its reason names first.
         """
         head = self.final.summary
-        damaged = {
-            (t.thread_id, i): line
+        damaged = dict.fromkeys(
+            line
             for report in (*self.passes, self.final)
             for t in report.threads
-            for i, line in enumerate(t.value_lines)
-        }
+            for line in t.value_lines
+        )
         if self.clean:
-            return "\n".join(
-                (f"lge rewrite: clean (last plan: {head})", *damaged.values())
-            )
+            return "\n".join((f"lge rewrite: clean (last plan: {head})", *damaged))
         accepted = self.accepted(accept)
         if accepted:
             verdict = f"accepted, {self.verdict} (--accept {accept}; last plan: {head})"
@@ -163,7 +161,7 @@ class LiveSetOutcome:
                 )
             elif thread.status == "refused":
                 lines.append(f"  {thread.thread_id}: refused, {thread.reason}")
-        lines.extend(damaged.values())
+        lines.extend(damaged)
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
                 noun = "pass" if len(self.passes) == 1 else "passes"
