@@ -1,5 +1,6 @@
 """A value class keeps its name and reshapes its stored fields on read."""
 
+import asyncio
 import base64
 import contextlib
 import datetime  # noqa: TC003 - pydantic reads the annotations of Sampled
@@ -759,19 +760,36 @@ def _plan_value(
     *,
     accept_raw_revive: bool = False,
     allowed: Any = True,
+    apply: Literal["sync", "async"] | None = None,
 ) -> Any:
     """Store *stored* through a real run, put *live* under its name, and
-    plan the thread with *allowed* as the allowlist."""
+    plan the thread with *allowed* as the allowlist. With *apply*, the
+    serde reaches *live*, and the function rewrites the thread through the
+    sync or async walk and returns the report."""
     saver = MemorySaver()
     saver.serde = NamespaceAwareSerde(events=[Holds])
     EventGraph([_on_holds], checkpointer=saver).invoke(
         Holds(value=stored), config=_cfg("t1")
     )
-    saver.serde = NamespaceAwareSerde(events=[Holds], allowed_msgpack_modules=allowed)
-    graph = EventGraph([_on_holds], checkpointer=saver)
     if live is not None:
         live.__name__ = type(stored).__name__
         _bind(module, live)
+    saver.serde = NamespaceAwareSerde(
+        events=[Holds],
+        values=[live] if apply and live is not None else [],
+        allowed_msgpack_modules=allowed,
+    )
+    graph = EventGraph([_on_holds], checkpointer=saver)
+    if apply == "async":
+        return asyncio.run(
+            graph.event_store.arewrite_store(
+                thread_ids=["t1"], accept_raw_revive=accept_raw_revive
+            )
+        )
+    if apply == "sync":
+        return graph.event_store.rewrite_store(
+            thread_ids=["t1"], accept_raw_revive=accept_raw_revive
+        )
     report = graph.event_store.plan_rewrite(
         thread_ids=["t1"], accept_raw_revive=accept_raw_revive
     )
@@ -1165,6 +1183,36 @@ def describe_a_plan_of_a_pydantic_value():
 
             assert "V: note.code: int_parsing revives raw" in thread.reason
             assert not [w for w in caught if "s3cr3t" in str(w.message)]
+
+        def with_an_accepted_raw_revive_that_the_rewrite_writes():
+            @pytest.mark.parametrize("apply", ["sync", "async"])
+            def it_prints_no_stored_value(temp_module: types.ModuleType, apply: str):
+                old = pydantic.create_model(
+                    "V", a=(int, ...), note=(dict[str, str], ...)
+                )
+                _bind(temp_module, old)
+                inner = pydantic.create_model("Inner", code=(int, ...))
+
+                def renamed(fields: dict[str, Any]) -> dict[str, Any]:
+                    return {"b": fields.pop("a", fields.get("b")), **fields}
+
+                live = transform_fields(renamed)(
+                    pydantic.create_model("Live", b=(int, ...), note=(inner, ...))
+                )
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    report = _plan_value(
+                        temp_module,
+                        old(a=1, note={"code": "s3cr3t"}),
+                        live,
+                        accept_raw_revive=True,
+                        apply=apply,
+                    )
+
+                assert report.applied
+                assert report.threads[0].status == "rewrite"
+                assert not [w for w in caught if "s3cr3t" in str(w.message)]
 
         def it_is_a_write_that_pydantic_warns_on():
             inner = pydantic.create_model("Inner", code=(int, ...))

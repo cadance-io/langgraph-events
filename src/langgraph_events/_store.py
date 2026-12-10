@@ -23,6 +23,7 @@ from langgraph_events._rewrite import (
     plan_thread,
     validate_drop,
 )
+from langgraph_events.serde._stored import no_stored_data_in_warnings
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -930,15 +931,17 @@ class EventStore:
         ids = _explicit_thread_ids(method, thread_ids)
         serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
-        for tid in ids:
-            cfg = self._thread_config(tid)
-            tup, planned = self._read_and_plan(cfg, serde, plan, method)
-            if isinstance(planned, RewritePlan) and apply and tup is not None:
-                self._write_plan(cfg, tup, planned, method)
-                after, again = self._read_and_plan(cfg, serde, plan, method)
-                results.append(_written_outcome(tup, planned, after, again))
-            else:
-                results.append(_planned_outcome(planned))
+        # The rewrite writes each accepted raw value back.
+        with no_stored_data_in_warnings(active=accept_raw_revive):
+            for tid in ids:
+                cfg = self._thread_config(tid)
+                tup, planned = self._read_and_plan(cfg, serde, plan, method)
+                if isinstance(planned, RewritePlan) and apply and tup is not None:
+                    self._write_plan(cfg, tup, planned, method)
+                    after, again = self._read_and_plan(cfg, serde, plan, method)
+                    results.append(_written_outcome(tup, planned, after, again))
+                else:
+                    results.append(_planned_outcome(planned))
         return RewriteReport(applied=apply, threads=tuple(results))
 
     def _prepare_rewrite(
@@ -1010,15 +1013,16 @@ class EventStore:
         ids = _explicit_thread_ids(method, thread_ids)
         serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
-        for tid in ids:
-            cfg = self._thread_config(tid)
-            tup, planned = await self._aread_and_plan(cfg, serde, plan, method)
-            if isinstance(planned, RewritePlan) and apply and tup is not None:
-                await self._awrite_plan(cfg, tup, planned, method)
-                after, again = await self._aread_and_plan(cfg, serde, plan, method)
-                results.append(_written_outcome(tup, planned, after, again))
-            else:
-                results.append(_planned_outcome(planned))
+        with no_stored_data_in_warnings(active=accept_raw_revive):
+            for tid in ids:
+                cfg = self._thread_config(tid)
+                tup, planned = await self._aread_and_plan(cfg, serde, plan, method)
+                if isinstance(planned, RewritePlan) and apply and tup is not None:
+                    await self._awrite_plan(cfg, tup, planned, method)
+                    after, again = await self._aread_and_plan(cfg, serde, plan, method)
+                    results.append(_written_outcome(tup, planned, after, again))
+                else:
+                    results.append(_planned_outcome(planned))
         return RewriteReport(applied=apply, threads=tuple(results))
 
     async def _awrite_plan(

@@ -1,8 +1,10 @@
 """The stored form of a named record that LangGraph writes, and the
 compare of two stored payloads by value and type."""
 
+import contextlib
 import struct
-from typing import NamedTuple, TypeGuard
+import warnings
+from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 
 import ormsgpack
 from langgraph.checkpoint.serde.jsonplus import (
@@ -15,6 +17,9 @@ from langgraph.checkpoint.serde.jsonplus import (
 )
 
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _NAMED_RECORD_CODES = frozenset(
     {
@@ -31,10 +36,18 @@ can revive a class. A method record is absent: LangGraph allows only
 ``datetime.datetime.fromisoformat``, so a subclass name holds no fact."""
 
 
-PYDANTIC_WARNING = "Pydantic serializer warnings"
-"""The start of the warning that pydantic gives when it writes a field
-whose value is not of its type, for example in a raw value. The warning
-holds the stored value."""
+@contextlib.contextmanager
+def no_stored_data_in_warnings(*, active: bool = True) -> Iterator[None]:
+    """Ignore, when *active*, the warning that pydantic gives when it
+    writes a field whose value is not of its type, for example in a raw
+    value. The warning holds the stored value. The filter is process-wide
+    while the block runs."""
+    with warnings.catch_warnings():
+        if active:
+            warnings.filterwarnings(
+                "ignore", "Pydantic serializer warnings", UserWarning
+            )
+        yield
 
 
 def is_pydantic_model(tp: object) -> TypeGuard[type]:
