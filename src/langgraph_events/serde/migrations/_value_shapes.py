@@ -19,11 +19,11 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from langgraph_events.serde._values import (
     StoredFields,
-    _annotation_types,
-    _is_pydantic_model,
-    _is_root_model,
-    _is_value_class,
-    _value_field_hints,
+    annotation_types,
+    is_pydantic_model,
+    is_root_model,
+    is_value_class,
+    value_field_hints,
 )
 
 if TYPE_CHECKING:
@@ -341,10 +341,10 @@ def _leaf(annotation: object) -> Leaf:
         hides=any(
             typing.is_typeddict(tp)
             or (
-                _is_value_class(tp)
+                is_value_class(tp)
                 and not issubclass(typing.cast("type", tp), enum.Enum)
             )
-            for tp in _annotation_types(annotation)
+            for tp in annotation_types(annotation)
         ),
         tag=_tag(annotation),
     )
@@ -363,15 +363,15 @@ def _tag(annotation: object) -> str | int | bool | None:
 def _holds_fields(tp: object) -> bool:
     """A dump stores *tp* as a ``dict`` of its fields. It stores a
     ``NamedTuple`` as a tuple, and a pydantic root model as its root."""
-    if not isinstance(tp, type) or _is_root_model(tp):
+    if not isinstance(tp, type) or is_root_model(tp):
         return False
     return typing.is_typeddict(tp) or (
-        _is_value_class(tp) and (_is_pydantic_model(tp) or dataclasses.is_dataclass(tp))
+        is_value_class(tp) and (is_pydantic_model(tp) or dataclasses.is_dataclass(tp))
     )
 
 
 def _field_places(cls: type) -> dict[str, Place]:
-    hints = _value_field_hints(cls)
+    hints = value_field_hints(cls)
     return {
         name: _place(hints.get(name, Any)) for name in StoredFields.of(cls).accepted
     }
@@ -428,10 +428,10 @@ class LiveShape(NamedTuple):
         """The live shape of *value*. A pydantic root model stores its root,
         with no field names, so its shape holds no field and its root is
         not verified."""
-        if _is_root_model(value):
+        if is_root_model(value):
             return cls(ValueShape.read({}), ("root",))
-        if not _is_pydantic_model(value):
-            hints = _value_field_hints(value)
+        if not is_pydantic_model(value):
+            hints = value_field_hints(value)
             names = StoredFields.of(value).accepted
             return cls(ValueShape.read({n: _tag(hints.get(n)) for n in names}), ())
         for depth in (64, *range(8, -1, -1)):
@@ -499,7 +499,7 @@ def shape_problems(value: type, stored: dict[str, Any]) -> list[str]:
     with no loss. A pydantic dump is judged at each place, because pydantic
     drops an unknown nested field too."""
     problems = _name_problems(value, stored, "")
-    if _is_pydantic_model(value):
+    if is_pydantic_model(value):
         problems += _nested_problems(value, stored, "")
     return [problem.text for problem in problems]
 

@@ -67,9 +67,9 @@ if not hasattr(JsonPlusSerializer(), "_unpack_ext_hook"):  # pragma: no cover
 # The dataclass ``TypeError`` for a kwarg the class does not declare.
 # ``_revival_remedy`` and the revive gate's failure hint both read the
 # field name out of it.
-_UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
+UNEXPECTED_KWARG_RE = re.compile(r"unexpected keyword argument '(\w+)'")
 
-# Imported AFTER ``_UNEXPECTED_KWARG_RE`` and ``_option`` are bound: ``_core``
+# Imported AFTER ``UNEXPECTED_KWARG_RE`` and ``_option`` are bound: ``_core``
 # pulls in the ``serde.migrations`` package whose ``__init__`` re-exports
 # ``testing``, which imports those names back from this module. Defining them
 # first lets that re-entry resolve against a partially-initialized
@@ -96,8 +96,8 @@ from langgraph_events.serde.migrations._core import (  # noqa: E402
     _collect_decorated_migrations,
     _flatten_and_validate,
     _init_fields,
-    _resolve_identity,
     _unreached_decorated_classes,
+    resolve_identity,
 )
 from langgraph_events.serde.migrations._value_shapes import (  # noqa: E402
     LiveShape,
@@ -242,7 +242,7 @@ def _revival_remedy(qualname: str, exc: Exception) -> str:
             f"dead identity onto a tombstone class with "
             f"@migrate_from({qualname!r})."
         )
-    match = _UNEXPECTED_KWARG_RE.search(str(exc))
+    match = UNEXPECTED_KWARG_RE.search(str(exc))
     if match is None:
         return (
             f"{qualname}'s fields no longer match the stored payload — "
@@ -438,7 +438,7 @@ def _make_ext_hook(
     *reads*, when not ``None``, is a second collector. Every stored
     ``EXT_NAMESPACE_AWARE_EVENT`` record is appended to it as a
     :class:`EventRead`, touched or not, and each named value as a
-    :class:`ValueRead`. Only ``NamespaceAwareSerde._record_reads``
+    :class:`ValueRead`. Only ``NamespaceAwareSerde.record_reads``
     passes one.
 
     *values* reads every record that LangGraph owns. With no move and
@@ -560,7 +560,7 @@ def _make_ext_hook(
             module_name, qualname, kwargs = tables.migrate(
                 module_name, qualname, kwargs
             )
-            instance = _resolve_identity(module_name, qualname, scope=scope)(**kwargs)
+            instance = resolve_identity(module_name, qualname, scope=scope)(**kwargs)
             if reads is not None:
                 # Recorded after the record revived, so a degraded record
                 # lands in *unresolved* only. Touched means the table
@@ -656,7 +656,7 @@ def _library_event_record(
     if (module, name) in tables.rename_table:
         return True
     try:
-        cls = _resolve_identity(module, name, scope=scope)
+        cls = resolve_identity(module, name, scope=scope)
     except ImportError, AttributeError:
         return False
     return isinstance(cls, type) and issubclass(cls, Event)
@@ -737,20 +737,20 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         value_scope.refuse_transforms(client.value_transform_table)
         if legacy_write:
             client.refuse_legacy_write()
-        self._client_tables = client
-        self._tables = client.with_framework(
+        self.client_tables = client
+        self.tables = client.with_framework(
             _flatten_and_validate(FRAMEWORK_MIGRATIONS, scope)
         )
-        # The read path resolves through ``_scope`` before it falls back to
-        # importing — see ``_resolve_identity``. ``_live_identities`` is its
+        # The read path resolves through ``scope`` before it falls back to
+        # importing — see ``resolve_identity``. ``_live_identities`` is its
         # key set: the identities revivable with no migration at all.
-        self._scope = scope
-        self._value_scope = value_scope
+        self.scope = scope
+        self.value_scope = value_scope
         self._value_reader = ValueReader.build(
             client.value_move_table, client.value_transform_table
         )
         self._live_identities = frozenset(scope)
-        self._legacy_write = legacy_write
+        self.legacy_write = legacy_write
         self._oldest_historic = oldest_historic
         self._tolerant_depth = 0
         self._unresolved: list[UnrevivedIdentity] | None = None
@@ -822,7 +822,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 self._unresolved = None
 
     @contextlib.contextmanager
-    def _record_reads(
+    def record_reads(
         self, decoded: list[DecodedValue] | None = None
     ) -> Iterator[list[StoredRead]]:
         """Collect every stored record this serde reads, for the duration
@@ -876,12 +876,12 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """
         return frozenset(
             Identity(*identity)
-            for identity in self._live_identities | self._tables.rename_table.keys()
+            for identity in self._live_identities | self.tables.rename_table.keys()
         )
 
     def value_identities(self) -> frozenset[ValueIdentity]:
         """Each value class this serde reaches."""
-        return frozenset(self._value_scope.classes)
+        return frozenset(self.value_scope.classes)
 
     def value_shapes(self) -> dict[ValueIdentity, ValueShape]:
         """The stored shape of each value class this serde reaches. The
@@ -894,20 +894,20 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         return unverified_places(self._live_shapes())
 
     def _live_shapes(self) -> dict[ValueIdentity, LiveShape]:
-        return {i: LiveShape.of(cls) for i, cls in self._value_scope.classes.items()}
+        return {i: LiveShape.of(cls) for i, cls in self.value_scope.classes.items()}
 
     def unreached_value_transforms(self) -> tuple[ValueIdentity, ...]:
         """Each ``@transform_fields`` value class that this serde does not
         reach, so that its transform does nothing."""
-        return self._value_scope.unreached_transforms(self._modules())
+        return self.value_scope.unreached_transforms(self._modules())
 
     def unreached_value_moves(self) -> tuple[ValueIdentity, ...]:
         """Each ``@migrate_value_from`` class that this serde does not
         reach, so that its move does nothing."""
-        return self._value_scope.unreached_moves(self._modules())
+        return self.value_scope.unreached_moves(self._modules())
 
     def _modules(self) -> set[str]:
-        return {module for module, _qualname in self._scope}
+        return {module for module, _qualname in self.scope}
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:
         """The init fields of every live event class this serde speaks for.
@@ -918,7 +918,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         """
         return {
             Identity(*identity): _init_fields(cls)
-            for identity, cls in self._scope.items()
+            for identity, cls in self.scope.items()
         }
 
     def client_migrations(self) -> MigrationSet:
@@ -929,8 +929,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         its own release schedule.
         """
         return MigrationSet(
-            self._client_tables.keys(),
-            MappingProxyType(self._client_tables.rename_table),
+            self.client_tables.keys(),
+            MappingProxyType(self.client_tables.rename_table),
         )
 
     def dumps_typed(self, obj: object) -> tuple[str, bytes]:
@@ -951,7 +951,7 @@ class NamespaceAwareSerde(JsonPlusSerializer):
         # The hook is built per call so *refusals* is local to this
         # write. A per-instance list would leak across concurrent writes.
         refusals: list[str] = []
-        default = _make_default(self._legacy_write, self._oldest_historic, refusals)
+        default = _make_default(self.legacy_write, self._oldest_historic, refusals)
         try:
             return "msgpack", ormsgpack.packb(obj, default=default, option=_option)
         except ormsgpack.MsgpackEncodeError as exc:
@@ -980,8 +980,8 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                 ext_hook=_make_ext_hook(
                     errors,
                     self._unpack_ext_hook,
-                    self._tables,
-                    self._scope,
+                    self.tables,
+                    self.scope,
                     values=self._value_reader,
                     unresolved=self._unresolved,
                     reads=self._reads,

@@ -304,7 +304,7 @@ def describe_a_transformed_value():
 
 def _untouched(data: tuple[str, bytes]) -> bool:
     serde = _serde()
-    with serde._record_reads() as reads:
+    with serde.record_reads() as reads:
         serde.loads_typed(data)
     return not any(read.touched for read in reads)
 
@@ -602,7 +602,7 @@ def describe_a_transform_that_only_retypes_a_field():
         )
         data = serde.dumps_typed(Retyped(stored))
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             value = serde.loads_typed(data).value
 
         assert (type(value), value) == (type(expected), expected)
@@ -624,7 +624,7 @@ def describe_an_event_transform_that_only_retypes_a_field():
             events=[Flagged],
         )
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             flag = serde.loads_typed(_event("Flagged", flag=1)).flag
 
         assert flag is True

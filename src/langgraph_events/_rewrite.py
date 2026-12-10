@@ -175,7 +175,7 @@ def validate_drop(
     """Each ``drop`` entry must be an ``Event`` class this serde revives to
     that same class. Raises ``ValueError`` naming *method* otherwise."""
     from langgraph_events.serde.migrations._core import (  # noqa: PLC0415
-        _resolve_identity,
+        resolve_identity,
     )
 
     classes: list[type[Event]] = []
@@ -186,9 +186,7 @@ def validate_drop(
                 f"class whose stored instances must leave the log."
             )
         try:
-            live = _resolve_identity(
-                cls.__module__, cls.__qualname__, scope=serde._scope
-            )
+            live = resolve_identity(cls.__module__, cls.__qualname__, scope=serde.scope)
         except ImportError, AttributeError:
             live = None
         if live is not cls:
@@ -348,7 +346,7 @@ def plan_thread(
     store when the answer is ``"rewrite"``.
 
     *tup* was read inside ``serde.tolerate_unresolved()`` and
-    ``serde._record_reads(decoded)``; *unresolved* and *decoded* are those
+    ``serde.record_reads(decoded)``; *unresolved* and *decoded* are those
     two collectors. This function runs after both blocks closed, so its
     verification reads are strict. ``drop`` matches the stored identity
     exactly, not the class hierarchy: the rule ``validate_drop`` and the
@@ -619,7 +617,7 @@ def _verify_and_bump(
     of *moved*. A saver stores a blob only for a bumped channel. *built*
     holds the ``id()`` of each field value a migration built. Returns the
     refusal reason, or ``None`` and the ``new_versions`` for ``put``."""
-    historic = set(serde._tables.rename_table)
+    historic = set(serde.tables.rename_table)
     versions: dict[str, Any] = checkpoint["channel_versions"]
     new_versions: dict[str, Any] = {}
     for channel, value in checkpoint["channel_values"].items():
@@ -825,7 +823,7 @@ def _revival_problem(
     not store these bytes. A value that still names a moved source does
     not settle, because its read relabels it.
     """
-    with serde._record_reads() as reads:
+    with serde.record_reads() as reads:
         start = len(reads)
         try:
             serde.loads_typed(data)

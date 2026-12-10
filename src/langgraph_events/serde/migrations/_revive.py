@@ -27,18 +27,18 @@ from langgraph.checkpoint.serde.jsonplus import (
 from langgraph_events._event import Event
 from langgraph_events._identity import Identity
 from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
-from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
+from langgraph_events.serde._jsonplus import UNEXPECTED_KWARG_RE
 from langgraph_events.serde._values import (
     StoredValue,
     ValueRead,
-    _is_pydantic_model,
-    _is_root_model,
+    is_pydantic_model,
+    is_root_model,
     same_stored_value,
 )
 from langgraph_events.serde.migrations._core import (
     ValueIdentity,
-    _resolve_identity,
-    _resolve_rename,
+    resolve_identity,
+    resolve_rename,
 )
 from langgraph_events.serde.migrations._value_shapes import ValueShape, shape_problems
 
@@ -100,7 +100,7 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
     process-global. The probe record holds no payload, so LangGraph checks
     the allowlist and then stops before the constructor.
     """
-    if dataclasses.is_dataclass(live) and not _is_pydantic_model(live):
+    if dataclasses.is_dataclass(live) and not is_pydantic_model(live):
         stored = dict.fromkeys(f.name for f in dataclasses.fields(live))
         try:
             signature = inspect.signature(
@@ -160,7 +160,7 @@ def value_shape_failure(
     the construction. An enum and a pydantic root model store no field
     names, so no shape of theirs is judged.
     """
-    if issubclass(live, enum.Enum) or _is_root_model(live):
+    if issubclass(live, enum.Enum) or is_root_model(live):
         return None
     serde = code.serde
     current = code.live_shape(live).shape
@@ -240,7 +240,7 @@ def _received_fields(serde: NamespaceAwareSerde, record: StoredValue) -> Any:  #
     Raises:
         ValueError: when the read fails, with the message of the read.
     """
-    with serde._record_reads() as reads:
+    with serde.record_reads() as reads:
         serde.loads_typed(("msgpack", ormsgpack.packb(record.ext(), option=_option)))
     received = [read for read in reads if isinstance(read, ValueRead)][-1]
     return StoredValue.read(*received.source).fields
@@ -251,11 +251,11 @@ def _resolve_failure(
 ) -> str | None:
     """Resolves through *serde*'s own scope first, exactly as its read path
     does, so the answer matches the reader in both directions."""
-    target_module, target_qualname = _resolve_rename(
-        *identity, serde._tables.rename_table
+    target_module, target_qualname = resolve_rename(
+        *identity, serde.tables.rename_table
     )
     try:
-        obj = _resolve_identity(target_module, target_qualname, scope=serde._scope)
+        obj = resolve_identity(target_module, target_qualname, scope=serde.scope)
     except (ImportError, AttributeError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if not (isinstance(obj, type) and issubclass(obj, Event)):
@@ -277,14 +277,14 @@ def _revive_failure(
     placeholder-masked. A real payload from such an era raises at read.
     """
     module, qualname = identity
-    target_module, target_qualname = _resolve_rename(
-        module, qualname, serde._tables.rename_table
+    target_module, target_qualname = resolve_rename(
+        module, qualname, serde.tables.rename_table
     )
     backfilled = frozenset(
         op.field
         for op in (
-            *serde._tables.origin_addfield_table.get(identity, ()),
-            *serde._tables.addfield_table.get((target_module, target_qualname), ()),
+            *serde.tables.origin_addfield_table.get(identity, ()),
+            *serde.tables.addfield_table.get((target_module, target_qualname), ()),
         )
     )
     kwargs = _placeholder_kwargs(
@@ -292,7 +292,7 @@ def _revive_failure(
         target_qualname,
         recorded,
         skip=backfilled,
-        scope=serde._scope,
+        scope=serde.scope,
     )
     try:
         revived = serde.loads_typed(synthesize_legacy_payload(module, qualname, kwargs))
@@ -322,7 +322,7 @@ def _placeholder_kwargs(
     yields ``{}``, so ``loads_typed`` reports the real failure.
     """
     try:
-        obj = _resolve_identity(module, qualname, scope=scope)
+        obj = resolve_identity(module, qualname, scope=scope)
     except ImportError, AttributeError:
         return {}
     if not dataclasses.is_dataclass(obj):
@@ -357,7 +357,7 @@ def _failure_hint(exc: Exception) -> str:
             "values with synthesize_legacy_payload if the transform or the "
             "select reads them."
         )
-    match = _UNEXPECTED_KWARG_RE.search(text)
+    match = UNEXPECTED_KWARG_RE.search(text)
     if match is None:
         return ""
     return f" The baseline recorded {match.group(1)!r}."

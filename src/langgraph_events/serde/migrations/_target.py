@@ -316,7 +316,7 @@ class Snapshot:
         """The live shape of each value class that the serde reaches."""
         return {
             identity: self.live_shape(cls)
-            for identity, cls in self.serde._value_scope.classes.items()
+            for identity, cls in self.serde.value_scope.classes.items()
         }
 
     def live_fields(self) -> dict[Identity, frozenset[str]]:

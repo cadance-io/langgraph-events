@@ -890,7 +890,7 @@ class EventStore:
     ) -> tuple[CheckpointTuple | None, ThreadRewrite | RewritePlan]:
         """The latest checkpoint at *cfg*, and the plan of it."""
         decoded: list[DecodedValue] = []
-        with serde._record_reads(decoded):
+        with serde.record_reads(decoded):
             tup, unresolved = self._read_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
 
@@ -939,7 +939,7 @@ class EventStore:
         version function."""
         saver = self._checkpointer
         serde = self._require_namespace_aware_serde(method)
-        if serde._legacy_write:
+        if serde.legacy_write:
             raise ValueError(
                 f"{method}() cannot run under legacy_write=True: the rewrite "
                 f"would store every event under its historic identity again. "
@@ -1028,6 +1028,6 @@ class EventStore:
     ) -> tuple[CheckpointTuple | None, ThreadRewrite | RewritePlan]:
         """Async sibling of :meth:`_read_and_plan`."""
         decoded: list[DecodedValue] = []
-        with serde._record_reads(decoded):
+        with serde.record_reads(decoded):
             tup, unresolved = await self._aread_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)

@@ -850,7 +850,7 @@ class MigrationTables:
         key = (module, qualname)
         kwargs = _transform_kwargs(self.origin_transform_table.get(key), kwargs)
         _inject_addfields(self.origin_addfield_table.get(key, ()), kwargs)
-        module, qualname = _resolve_rename(module, qualname, self.rename_table)
+        module, qualname = resolve_rename(module, qualname, self.rename_table)
         key = (module, qualname)
         kwargs = _transform_kwargs(self.transform_table.get(key), kwargs)
         module, qualname, kwargs = _split_kwargs(
@@ -881,7 +881,7 @@ def _flatten_and_validate(
     worst possible time to discover it. It asks the same "does this
     identity reach a live class?" question the read path asks, so it takes
     the same *scope* map and answers it the same way (see
-    :func:`_resolve_identity`); validating import-only would reject a
+    :func:`resolve_identity`); validating import-only would reject a
     chain that terminates on a class the reader resolves perfectly well.
 
     Raises:
@@ -1077,9 +1077,7 @@ def _validate_split_target(
             f"`targets` lists the event classes `select` can return."
         )
     try:
-        resolved = _resolve_identity(
-            target.__module__, target.__qualname__, scope=scope
-        )
+        resolved = resolve_identity(target.__module__, target.__qualname__, scope=scope)
     except ImportError, AttributeError:
         resolved = None
     if resolved is not target:
@@ -1172,7 +1170,7 @@ def _is_event(
     target: tuple[str, str], scope: Mapping[tuple[str, str], type] | None
 ) -> bool:
     """The resolvable identity *target* is an event class."""
-    found = _resolve_identity(*target, scope=scope)
+    found = resolve_identity(*target, scope=scope)
     return isinstance(found, type) and issubclass(found, Event)
 
 
@@ -1254,7 +1252,7 @@ def _bucket_addfields(
         # terminus ``_resolve_chain_terminus`` already validated. Only
         # ``init=True`` fields count: an ``init=False`` field is not a kwarg
         # the constructor accepts, so a fill on it breaks every read (#172).
-        live_cls = _resolve_identity(*live_identity, scope=scope)
+        live_cls = resolve_identity(*live_identity, scope=scope)
         if is_dataclass(live_cls) and op.field not in {
             f.name for f in fields(live_cls) if f.init
         }:
@@ -1399,7 +1397,7 @@ class ValueIdentity(NamedTuple):
         return f"{self.module}:{self.name}"
 
 
-def _resolve_identity(
+def resolve_identity(
     module: str,
     qualname: str,
     *,
@@ -1440,17 +1438,17 @@ def _resolves(
     scope: Mapping[tuple[str, str], type] | None = None,
 ) -> bool:
     """``True`` iff ``(module, qualname)`` reaches a live class — found in
-    *scope*, or importable and walkable. Mirrors :func:`_resolve_identity`
+    *scope*, or importable and walkable. Mirrors :func:`resolve_identity`
     exactly, so "resolvable" means the same thing to migration validation
     as it does to the read path."""
     try:
-        _resolve_identity(module, qualname, scope=scope)
+        resolve_identity(module, qualname, scope=scope)
     except ImportError, AttributeError:
         return False
     return True
 
 
-def _resolve_rename(
+def resolve_rename(
     module: str,
     qualname: str,
     rename_table: dict[tuple[str, str], tuple[str, str]],
@@ -1990,7 +1988,7 @@ def _collect_decorated_migrations(
     qualname)`` the namespace walk reached, mapped to the class object
     itself. Events in it revive directly with no migration.
     ``NamespaceAwareSerde`` stores it as the read path's first port of call
-    (:func:`_resolve_identity`) and derives its ``revivable_identities`` /
+    (:func:`resolve_identity`) and derives its ``revivable_identities`` /
     the gate's coverage key set from it; the walk already
     happens here so the map is free.
     """

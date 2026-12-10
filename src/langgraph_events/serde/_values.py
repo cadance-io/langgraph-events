@@ -78,7 +78,7 @@ def _client_module(module: str) -> bool:
     return root not in sys.stdlib_module_names and root not in _FRAMEWORK_ROOTS
 
 
-def _annotation_types(
+def annotation_types(
     tp: object, followed: set[object] | None = None
 ) -> Iterator[object]:
     """*tp* and every type under it, depth first: each type argument, the
@@ -91,7 +91,7 @@ def _annotation_types(
     followed = set() if followed is None else followed
     yield tp
     if isinstance(tp, typing.NewType):
-        yield from _annotation_types(tp.__supertype__, followed)
+        yield from annotation_types(tp.__supertype__, followed)
         return
     origin = typing.get_origin(tp)
     if origin is typing.Literal:
@@ -106,14 +106,14 @@ def _annotation_types(
                 value = annotationlib.call_evaluate_function(
                     alias.evaluate_value, annotationlib.Format.FORWARDREF
                 )
-                yield from _annotation_types(value, followed)
+                yield from annotation_types(value, followed)
     elif isinstance(origin, type):
         yield origin
     for arg in typing.get_args(tp):
-        yield from _annotation_types(arg, followed)
+        yield from annotation_types(arg, followed)
 
 
-def _is_pydantic_model(tp: object) -> TypeGuard[type]:
+def is_pydantic_model(tp: object) -> TypeGuard[type]:
     """Duck-typed the same way the LangGraph serializer decides to write
     a pydantic ext record: a class with a callable ``model_dump`` (v2)
     or a callable ``dict`` (v1). Both decode branches upstream revive by
@@ -123,7 +123,7 @@ def _is_pydantic_model(tp: object) -> TypeGuard[type]:
     )
 
 
-def _is_root_model(tp: object) -> bool:
+def is_root_model(tp: object) -> bool:
     """*tp* is a pydantic ``RootModel``, which stores its root value with
     no field names."""
     return bool(getattr(tp, "__pydantic_root_model__", False))
@@ -170,7 +170,7 @@ def _is_named_tuple(tp: object) -> bool:
     return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(tp, "_fields")
 
 
-def _is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
+def is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
     """*tp* is a class that LangGraph stores by name, for this client.
 
     An event, a namespace, a standard-library class and a framework class
@@ -183,7 +183,7 @@ def _is_value_class(tp: object, first_party: Collection[str] = ()) -> bool:
         return False
     return (
         issubclass(tp, enum.Enum)
-        or _is_pydantic_model(tp)
+        or is_pydantic_model(tp)
         or dataclasses.is_dataclass(tp)
         or _is_named_tuple(tp)
     )
@@ -195,7 +195,7 @@ def _is_field_container(tp: object) -> bool:
     return typing.is_typeddict(tp) or _is_named_tuple(tp)
 
 
-def _value_field_hints(cls: type) -> dict[str, object]:
+def value_field_hints(cls: type) -> dict[str, object]:
     """The annotation of each stored field of *cls*, by field name."""
     if _is_field_container(cls):
         return typing.get_type_hints(
@@ -248,8 +248,8 @@ class ValueScope:
         seen: set[tuple[object, type | None]] = set()
 
         def visit(tp: object, where: str, *, inside: _Dump | None) -> None:
-            for inner in _annotation_types(tp):
-                stored_by_name = _is_value_class(inner, first_party)
+            for inner in annotation_types(tp):
+                stored_by_name = is_value_class(inner, first_party)
                 if not stored_by_name and not _is_field_container(inner):
                     continue
                 holder = None if inside is None else inside[0]
@@ -275,10 +275,10 @@ class ValueScope:
                     continue
                 if inside is not None and stored_by_name:
                     dumped_in.setdefault(value, []).append(inside)
-                for name, hint in _value_field_hints(value).items():
+                for name, hint in value_field_hints(value).items():
                     if inside is not None:
                         child: _Dump | None = (inside[0], (*inside[1], name))
-                    elif _is_pydantic_model(value):
+                    elif is_pydantic_model(value):
                         child = (value, (name,))
                     else:
                         child = None
@@ -366,7 +366,7 @@ class ValueScope:
         transformed.update(c for c in self.dumped_in if _TRANSFORM_ATTR in c.__dict__)
         for value in sorted(transformed, key=lambda c: c.__qualname__):
             for record, path in self.dumped_in.get(value, ()):
-                if _is_root_model(record):
+                if is_root_model(record):
                     raise ValueError(
                         f"{record.__qualname__} holds {value.__qualname__}, a "
                         f"class with a transform, but a class with a transform "
@@ -424,7 +424,7 @@ def _refuse_fieldless_value(value: type, op: TransformFields) -> None:
             f"no field names, so a transform cannot reshape it. To replace a "
             f"member, move or tombstone the enum. {_RESHAPING_A_VALUE}"
         )
-    if _is_root_model(value):
+    if is_root_model(value):
         raise ValueError(
             f"{where} is a pydantic root model. LangGraph stores its root "
             f"value, with no field names, so a transform cannot reshape it. "
@@ -478,7 +478,7 @@ class StoredFields(NamedTuple):
         pydantic model."""
         if typing.is_typeddict(value):
             return cls(
-                frozenset(_value_field_hints(value)),
+                frozenset(value_field_hints(value)),
                 frozenset(getattr(value, "__required_keys__", ())),
             )
         if issubclass(value, enum.Enum):
@@ -487,7 +487,7 @@ class StoredFields(NamedTuple):
             names = frozenset(getattr(value, "_fields", ()))
             defaults = frozenset(getattr(value, "_field_defaults", {}))
             return cls(names, names - defaults)
-        if _is_pydantic_model(value):
+        if is_pydantic_model(value):
             model_fields: Mapping[str, Any] = getattr(value, "model_fields", {})
             return cls(
                 frozenset(model_fields),
@@ -570,7 +570,7 @@ class StoredValue(NamedTuple):
     ) -> StoredValue:
         """The record that LangGraph writes for a value of the class *live*
         under *identity*: a pydantic dump, or constructor keywords."""
-        if _is_pydantic_model(live):
+        if is_pydantic_model(live):
             return cls(EXT_PYDANTIC_V2, *identity, fields, ("model_validate_json",))
         return cls(EXT_CONSTRUCTOR_KW_ARGS, *identity, fields)
 
@@ -933,7 +933,7 @@ def _validates(read: ValueRead, fallback: Callable[[int, bytes], Any]) -> bool:
     if stored.code not in (EXT_PYDANTIC_V1, EXT_PYDANTIC_V2):
         return True
     revived = fallback(*read.source)
-    if not _is_pydantic_model(type(revived)):
+    if not is_pydantic_model(type(revived)):
         return True
     fields = ormsgpack.unpackb(
         ormsgpack.packb(stored.fields, option=_option),

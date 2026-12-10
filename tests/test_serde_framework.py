@@ -329,9 +329,9 @@ def describe_framework_migrations():
             assert new.isdisjoint(old)
 
         def it_counts_the_old_event_as_touched_until_rewritten(client_serde):
-            with client_serde._record_reads() as first:
+            with client_serde.record_reads() as first:
                 event = client_serde.loads_typed(_stored("v0_40_0")["RunPaused"])
-            with client_serde._record_reads() as second:
+            with client_serde.record_reads() as second:
                 client_serde.loads_typed(client_serde.dumps_typed(event))
             assert [read.touched for read in first] == [True]
             assert [read.touched for read in second] == [False]
@@ -343,10 +343,10 @@ def describe_framework_migrations():
                 assert type(revived) is FrontendToolCallRequested
 
             def it_counts_the_record_as_touched_until_rewritten(client_serde):
-                with client_serde._record_reads() as first:
+                with client_serde.record_reads() as first:
                     event = client_serde.loads_typed(_stored("v0_1_1")["Halted"])
                 written = client_serde.dumps_typed(event)
-                with client_serde._record_reads() as second:
+                with client_serde.record_reads() as second:
                     client_serde.loads_typed(written)
                 assert [read.touched for read in first] == [True]
                 assert [read.touched for read in second] == [False]
@@ -364,7 +364,7 @@ def describe_framework_migrations():
                         ),
                     )
                 )
-                with client_serde._record_reads() as reads:
+                with client_serde.record_reads() as reads:
                     revived = client_serde.loads_typed(("msgpack", stored))
                 assert revived == SourceDropped(**_DROPPED)
                 assert not any(read.touched for read in reads)

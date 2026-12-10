@@ -1356,7 +1356,7 @@ def describe_NamespaceAwareSerde():
                 # marker and produced a second entry, triggering
                 # "Duplicate rename source" at serde construction.
                 serde = NamespaceAwareSerde(namespaces=[SubLeak])
-                sources = [old_qn for (_, old_qn) in serde._client_tables.rename_table]
+                sources = [old_qn for (_, old_qn) in serde.client_tables.rename_table]
                 assert sources == ["SubLeak.OldParent"]
 
             def it_encodes_subclass_instances_under_their_own_qualname():
@@ -2109,7 +2109,7 @@ def describe_NamespaceAwareSerde():
 
                 a_sources = [
                     old_qn
-                    for (_, old_qn) in serde._tables.rename_table
+                    for (_, old_qn) in serde.tables.rename_table
                     if old_qn.startswith("ScopeFixtureA.")
                 ]
                 assert a_sources == []
@@ -2121,7 +2121,7 @@ def describe_NamespaceAwareSerde():
 
                 a_sources = [
                     old_qn
-                    for (_, old_qn) in serde._tables.rename_table
+                    for (_, old_qn) in serde.tables.rename_table
                     if old_qn.startswith("ScopeFixtureA.")
                 ]
                 assert a_sources == ["ScopeFixtureA.Persisted"]
@@ -2132,8 +2132,8 @@ def describe_NamespaceAwareSerde():
                 # authored ``migrations=`` entries (none here) would apply.
                 serde = NamespaceAwareSerde()
 
-                assert serde._client_tables.rename_table == {}
-                assert serde._client_tables.addfield_table == {}
+                assert serde.client_tables.rename_table == {}
+                assert serde.client_tables.addfield_table == {}
 
         def when_class_is_decorated_but_out_of_scope():
             def with_legacy_write_enabled():
@@ -2655,7 +2655,7 @@ def describe_backfill():
             # addfield table.
             serde = NamespaceAwareSerde(namespaces=[BackfillSubLeak])
 
-            targets = [qn for (_, qn) in serde._tables.addfield_table]
+            targets = [qn for (_, qn) in serde.tables.addfield_table]
             assert targets == ["BackfillSubLeak.Parent"]
 
     def when_backfill_decorators_are_stacked():
@@ -2740,7 +2740,7 @@ def describe_origin_scoped_backfill():
             # duplicate-fill guard at construction.
             serde = NamespaceAwareSerde(namespaces=[OriginBackfillSubLeak])
 
-            assert list(serde._tables.origin_addfield_table) == [
+            assert list(serde.tables.origin_addfield_table) == [
                 (OriginBackfillSubLeak.__module__, "OriginBackfillSubLeak.OldParent")
             ]
 
@@ -4008,7 +4008,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(namespaces=[_Rec])
         mod = _Rec.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
             serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
 
@@ -4021,7 +4021,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecSameIdentity,))
         mod = _RecSameIdentity.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed(_RecSameIdentity()))
 
         assert [read[:4] for read in reads] == [
@@ -4040,7 +4040,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecIdentityTransform,))
         mod = _RecIdentityTransform.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed(_RecIdentityTransform()))
 
         assert [read[:4] for read in reads] == [
@@ -4051,7 +4051,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecFilled,))
         mod = _RecFilled.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_RecFilled", {}))
             serde.loads_typed(serde.dumps_typed(_RecFilled(flag=False)))
 
@@ -4064,7 +4064,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecUntouched,))
         mod = _RecUntouched.__module__
 
-        with serde.tolerate_unresolved() as unresolved, serde._record_reads() as reads:
+        with serde.tolerate_unresolved() as unresolved, serde.record_reads() as reads:
             serde.loads_typed(synthesize_legacy_payload(mod, "_RecGone", {}))
 
         assert [u.qualname for u in unresolved] == ["_RecGone"]
@@ -4074,7 +4074,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(events=(_RecUntouched,))
         mod = _RecUntouched.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             serde.loads_typed(serde.dumps_typed([_RecUntouched()]))
 
         assert [read[:4] for read in reads] == [
@@ -4085,7 +4085,7 @@ def describe_record_reads():
         serde = NamespaceAwareSerde(namespaces=[_Rec])
         mod = _Rec.__module__
 
-        with serde._record_reads() as reads:
+        with serde.record_reads() as reads:
             pass
         serde.loads_typed(synthesize_legacy_payload(mod, "_Rec.Old", {}))
 

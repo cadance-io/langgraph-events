@@ -758,7 +758,7 @@ def _value_findings(
     """The ``coverage`` and ``revive`` rules for each recorded value."""
     if isinstance(judged.values, ValuesUnrecorded):
         return []
-    moves = code.serde._client_tables.value_move_table
+    moves = code.serde.client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
     for identity, shapes in sorted(
