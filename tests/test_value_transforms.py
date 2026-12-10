@@ -911,8 +911,10 @@ def describe_a_plan_of_a_pydantic_value():
 
             label = f"{temp_module.__name__}:{type(stored).__name__}"
             assert thread.status == "refused"
-            assert thread.reason.startswith(f"{label}: {cause} revives raw. ")
-            assert "pass --accept raw-revive" in thread.reason
+            assert thread.reason == (
+                f"{label}: {cause} revives raw. See 'A checkpoint that a plan "
+                f"refuses' in docs/migration-gate.md"
+            )
 
         def with_an_accepted_raw_revive():
             def it_plans_the_thread_and_names_the_value(

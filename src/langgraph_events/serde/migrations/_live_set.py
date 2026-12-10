@@ -85,6 +85,18 @@ RAW_REVIVE = "raw-revive"
 """The ``--accept`` word that accepts a pydantic value that LangGraph builds
 with no validation."""
 
+_RAW_REVIVE_REMEDY = (
+    "A value revives raw when LangGraph's constructor refuses its stored "
+    "fields. LangGraph then builds the value with model_construct and no "
+    "validation. If the stored shape is old, add or fix @transform_fields on "
+    "the class. If a stored value breaks a constraint of the class, make the "
+    "transform convert the value, or relax the constraint. If the class "
+    "revives raw by its own design, fix the class. Then rerun, or pass "
+    "--accept raw-revive to keep the raw value. See 'Reshaping the fields of a "
+    "value class' in docs/event-migrations.md."
+)
+"""The remedy of each thread that a raw value refuses, printed once."""
+
 
 class Accept(NamedTuple):
     """What a ``rewrite`` run accepts: the worst verdict of the last plan
@@ -203,6 +215,10 @@ class LiveSetOutcome:
             elif thread.status == "refused":
                 lines.append(f"  {thread.thread_id}: refused, {thread.reason}")
         lines.extend(damaged)
+        if not self.accept_raw_revive and any(
+            t.values is not None and t.values.raw for t in self.final.refused
+        ):
+            lines.append(f"  {_RAW_REVIVE_REMEDY}")
         if _to_rewrite(self.final) and (self.passes or not accepted):
             if self.passes:
                 noun = "pass" if len(self.passes) == 1 else "passes"

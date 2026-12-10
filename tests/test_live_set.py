@@ -28,6 +28,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from test_rewrite_store import _settled_drop_pair
 
 from langgraph_events import EventGraph, RewriteReport, ThreadRewrite, ValueJudgment
+from langgraph_events._revival import ConstructorRaised, RevivedRaw
 from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.serde.migrations import (
     BackupOutcome,
@@ -566,6 +567,39 @@ def describe_LiveSetOutcome():
                     f"  t2: reads as raw data: m:C. {remedy}",
                     f"  t1: reads as raw data: m:A. {remedy}",
                 ]
+
+        def when_two_threads_hold_a_raw_value():
+            def it_prints_the_remedy_once_after_the_threads():
+                raw = ValueJudgment(raw=(RevivedRaw("m:A", ConstructorRaised("E")),))
+                last = tuple(
+                    ThreadRewrite(t, "refused", reason="m:A revives raw", values=raw)
+                    for t in ("t1", "t2")
+                )
+                outcome = LiveSetOutcome((), RewriteReport(False, last))
+
+                text = outcome.render(Invocation("app:target"), "fp")
+
+                assert text.count("A value revives raw when") == 1
+                assert text.splitlines()[3].startswith("  A value revives raw when")
+                assert (
+                    "If a stored value breaks a constraint of the class, make the "
+                    "transform convert the value, or relax the constraint."
+                ) in text
+                assert "pass --accept raw-revive" in text
+
+            def with_an_accepted_raw_revive():
+                def it_prints_no_remedy():
+                    raw = ValueJudgment(
+                        raw=(RevivedRaw("m:A", ConstructorRaised("E")),)
+                    )
+                    last = (ThreadRewrite("t1", "refused", reason="r", values=raw),)
+                    outcome = LiveSetOutcome(
+                        (), RewriteReport(False, last), accept_raw_revive=True
+                    )
+
+                    text = outcome.render(Invocation("app:target"), "fp")
+
+                    assert "A value revives raw when" not in text
 
         def when_the_plans_accept_a_raw_revive():
             def it_keeps_the_accept_in_the_next_command():

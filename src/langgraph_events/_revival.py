@@ -135,13 +135,7 @@ class ValueJudgment:
         if self.raw and not accept_raw_revive:
             return (
                 "; ".join(f"{raw} revives raw" for raw in self.raw)
-                + ". LangGraph's constructor refuses the stored fields, so "
-                "LangGraph builds the value with model_construct and no "
-                "validation. If the stored shape is old, add or fix "
-                "@transform_fields on the class, then rerun. If the class "
-                "revives raw by its own design, fix the class, or pass --accept "
-                "raw-revive (accept_raw_revive=True). See 'Reshaping the fields "
-                "of a value class' in docs/event-migrations.md"
+                + ". See 'A checkpoint that a plan refuses' in docs/migration-gate.md"
             )
         if self.unjudged:
             labels = ", ".join(label for u in self.unjudged for label in u.labels)

@@ -641,8 +641,10 @@ Test the transform on a stored value for each place that `check` prints. A recur
 
 - A plain value became a class, for example `x: int` became `x: Inner`.
 - An optional class became required, for example `x: Inner | None = None` became `x: Inner`.
+- An optional plain value became required, for example `note: str | None = None` became `note: str`.
+- A field got a new constraint, for example `Field(pattern=...)` or `Field(gt=0)`.
 
-A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class.
+A stored `None` or a stored plain value at such a place does not fail the read. LangGraph builds the value with `model_construct`, with no validation, and the field keeps the old value. Make the transform replace the old value with the fields of the class, or with a value that the constraint accepts. The rewrite plan judges each real stored value with the class, so it refuses such a thread. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 
 ### Reaching the class
 
