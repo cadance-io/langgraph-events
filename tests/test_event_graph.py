@@ -6354,7 +6354,10 @@ def describe_unrevivable_threads():
 
             with pytest.raises(
                 RuntimeError,
-                match=r"unrevivable_threads\(\) could not read thread 'bad'",
+                match=(
+                    r"unrevivable_threads\(\) could not read the checkpoint of "
+                    r"thread 'bad'"
+                ),
             ):
                 graph.event_store.unrevivable_threads(thread_ids=["bad"])
 

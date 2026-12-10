@@ -75,10 +75,11 @@ def test_migration_gate() -> None:
 | `names` | `AnonymousCallable` | A transform or a split uses a lambda, a callable object, or a local function that captures a value with no stable form. A replacement callable would read as the same migration. | Give the callable a module-level name, then `baseline update` |
 | `coverage` | `MigrationOutOfScope` | A class of the graph declares a read-time migration, and the serde does not read the class. The migration does nothing. | Pass its namespace in `namespaces=` of the serde, or the class in `events=`, then `baseline update` |
 | `coverage` | `ValueMoveOutOfScope` (`value-move-out-of-scope`) | A class declares `@migrate_value_from`, and the serde does not reach it. The move does nothing. | Pass the class in `values=` of the serde, then `baseline update` |
+| `coverage` | `ValueTransformOutOfScope` (`value-transform-out-of-scope`) | A value class declares `@transform_fields`, and the serde does not reach it. The transform does nothing, and a stored value keeps its old fields. | Pass the class in `values=` of the serde, then `baseline update` |
 | `coverage` | `Uncovered` | A recorded identity has no live class and no migration. The finding names live classes with the same last name, a likely rename. | Add the migration, then `baseline update` |
 | `coverage` | `UncoveredValue` (`uncovered-value`) | A recorded value class is not defined at its identity, and no move names it. An import left at the old module does not cover it. The finding names a live class with the same name, a likely move. | Add `@migrate_value_from`, then `baseline update`. For a class that you deleted on purpose, follow [Removing a damaged value on purpose](event-migrations.md#removing-a-damaged-value-on-purpose) |
 | `revive` | `Unrevivable` | A synthesized payload of the recorded shape fails the real read path. | Add or fix the migration, then `baseline update` |
-| `revive` | `UnrevivableValue` (`unrevivable-value`) | LangGraph cannot rebuild a recorded value: its allowlist blocks the live class, for example because it names only the old module, or the dataclass constructor does not accept exactly the stored fields. | Fix the class or `allowed_msgpack_modules`, then `baseline update` |
+| `revive` | `UnrevivableValue` (`unrevivable-value`) | LangGraph cannot rebuild a recorded value: its allowlist blocks the live class, for example because it names only the old module, or the dataclass constructor does not accept exactly the stored fields. Or a recorded shape of the value does not fit the live class after every value migration: a field that the class does not accept, or a required field that is not stored, at any place of a pydantic dump. The rule sends each recorded shape exactly, so it also reports a new required field with no transform, a place that the transform of a record misses, and a transform that is not idempotent: the rule reads the result of each read a second time, and a change fails. | Fix the class or `allowed_msgpack_modules`, or add or fix `@transform_fields` on the value class, then `baseline update`. See [Reshaping the fields of a value class](event-migrations.md#reshaping-the-fields-of-a-value-class) |
 | `handlers` | `HandlerMissing` | A recorded handler node name has no live handler and no `@on(previously=...)` alias. | Declare the alias, then `baseline update` |
 | `release` | `SurvivedRelease` | The previous release shipped this migration, and the code still holds it. | Delete the migration, then `baseline update --previous` |
 
@@ -118,7 +119,7 @@ One label form names a migration everywhere: in the baseline, in a finding, in a
 <kind> <module>:<qualname>[<field>] [via <module>:<qualname>[#<digest>]]
 ```
 
-`rename myapp.events:Order.Old`, `fill myapp.events:Order[status]` and `transform myapp.events:Order via myapp.events:drop_total` are examples. A transform that a factory builds has a `via` such as `myapp.events:drop_field.<locals>._drop#3f0c2a9e41b7`. The 12 hex digits are the digest of the captured values. The key of a partial holds a digest of its arguments. So a new factory argument gives a new key. A captured value must be a scalar, a tuple, a list, a set, a dict, a class, an enum member or another callable with a stable name. A read error names a stored identity as `<module>:<qualname>`.
+`rename myapp.events:Order.Old`, `fill myapp.events:Order[status]` and `transform myapp.events:Order via myapp.events:drop_total` are examples. A transform of a value class keys on its `__name__`, for example `transform myapp.money:Price via myapp.money:legacy_amount`. A transform that a factory builds has a `via` such as `myapp.events:drop_field.<locals>._drop#3f0c2a9e41b7`. The 12 hex digits are the digest of the captured values. The key of a partial holds a digest of its arguments. So a new factory argument gives a new key. A captured value must be a scalar, a tuple, a list, a set, a dict, a class, an enum member or another callable with a stable name. A read error names a stored identity as `<module>:<qualname>`.
 
 `NamespaceAwareSerde.client_migrations()` returns a `MigrationSet`. Its `keys` hold one `MigrationKey` per operation that you declared, and its `fingerprint` names the set. The framework migrations of the library are not in it. `MigrationKey.parse(label)` reads a label back to its key. `python -m langgraph_events.serde.migrations fingerprint <baseline file>` prints the fingerprint of the migrations a file records. It reads the JSON only.
 
@@ -136,7 +137,7 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "events": [{"module": "myapp.orders", "qualname": "Order.Place.Placed",
               "fields": ["legacy_total", "order_id", "tracking"], "live": ["order_id", "tracking"]}],
   "retired": [{"module": "myapp.orders", "qualname": "Order.ApprovalRequired", "fields": ["order_id"]}],
@@ -144,7 +145,10 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
   "migrations": [{"label": "rename myapp.orders:Order.ApprovalRequired"},
                  {"label": "fill myapp.orders:Order.Place.Placed[tracking]",
                   "hold": {"reason": "a paused thread refuses the rewrite", "against": "lge-b1-3f0c2a9e41b7d655"}}],
-  "values": [{"module": "myapp.money", "name": "Currency"}]
+  "values": [{"module": "myapp.money", "name": "Currency", "live": {}},
+             {"module": "myapp.orders", "name": "Order",
+              "live": {"returns": [{"address": null, "speed": null}]},
+              "earlier": [{"returns": [{"address": null, "express": null}]}]}]
 }
 ```
 
@@ -156,9 +160,9 @@ The removed form `python -m langgraph_events.serde.migrations <module:factory> <
 | `retired` | Every identity an update dropped from `events`, with the fields last recorded for it. No `fields` key when the last record predates version 3. An identity that is live again leaves `retired`. A retired identity must revive through a migration onto a surviving class or a tombstone |
 | `handlers` | The handler node names. An update rebuilds it. `EventGraph.resumable_node_names` returns each handler node name and each `@on(previously=...)` alias |
 | `migrations` | The label of every migration of your own that the code holds, and any hold. The framework migrations of the library are not in it |
-| `values` | Each value class that a checkpoint can store by name. Cumulative. It holds names and no shape, so a deleted enum member passes `check`. The `rewrite` plan names a thread that holds the member under `reads as raw data`. The plan does not fail, and its verdict can stay `clean` |
+| `values` | Each value class that a checkpoint can store by name. Cumulative. `live` is the stored shape of the current class, and `earlier` lists each other shape that a release stored. A shape is a payload template with `null` for each value. In a pydantic dump it holds an object for each nested class, inside a list for a list or a tuple, and under the key `""` for a mapping. The options of a union are `{"|": [...]}`. The shape of an enum holds no field. A value has neither key when a version 5 file recorded it and the code no longer reaches it. A value transform that the previous release shipped and the code dropped removes `earlier`. An enum member is not a field, so a deleted member passes `check`. The `rewrite` plan names a thread that holds the member under `reads as raw data`. The plan does not fail, and its verdict can stay `clean` |
 
-`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1, 2, 3 or 4 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 5. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values. So the gate cannot see a value class that moved before the first version 5 baseline. Write the version 5 baseline on the old code first.
+`events` and `retired` never share an identity. The reader raises `ValueError` on an overlap. A file of version 1 to 5 still loads. A file with an unknown version raises `ValueError`. The next `baseline update` writes version 6. A move that the previous release shipped and the code dropped removes its source. A file of version 1 to 4 recorded no values, and a file of version 5 recorded no value shapes. So the gate cannot see a value class that moved, or a value field that changed, before the first version 6 baseline. Write the version 6 baseline on the old code first.
 
 ## Lifecycle of a read-time migration
 
@@ -417,5 +421,5 @@ What the rewrite does not do:
 - A historic checkpoint keeps the old bytes. After the class is deleted, `get_state_history()` cannot read it.
 - `drop=` removes the stored event only. Reducer state is not recomputed. Use [`replay_reducer`](event-migrations.md#recovering-with-replay_reducer).
 - An event inside a non-Event container field, a dataclass or a pydantic model, has no migratable identity. The rewrite does not reach it.
-- A value class in a field or a channel is rewritten only for a declared move. See [Moving a value class](event-migrations.md#moving-a-value-class).
+- A value class in a field or a channel is rewritten only for a declared move or a value transform. See [Moving a value class](event-migrations.md#moving-a-value-class) and [Reshaping the fields of a value class](event-migrations.md#reshaping-the-fields-of-a-value-class).
 - `legacy_write=True` is refused with `ValueError`. Under `legacy_write` the rewrite would store the historic identity again.

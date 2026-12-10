@@ -1,0 +1,1244 @@
+"""A value class keeps its name and reshapes its stored fields on read."""
+
+import base64
+import contextlib
+import enum
+import json
+import os
+import subprocess
+import sys
+import types
+import uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, TypedDict
+
+import ormsgpack
+import pydantic
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import _option
+
+from langgraph_events import EventGraph, IntegrationEvent, on
+from langgraph_events.serde import (
+    NamespaceAwareSerde,
+    UnreachableMigrationWarning,
+    backfill,
+    split_event,
+    transform_fields,
+)
+from langgraph_events.serde._value_shapes import ValueShape
+from langgraph_events.serde.migrations import (
+    Invocation,
+    Migration,
+    MigrationTarget,
+    MoveValue,
+    SurvivedRelease,
+    UnrevivableValue,
+    check,
+    rewrite_live_set,
+    update_baseline,
+)
+from langgraph_events.serde.migrations._baseline import Baseline
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from langgraph.checkpoint.base import BaseCheckpointSaver
+
+_HERE = __name__
+
+
+def legacy_place(fields: dict[str, Any]) -> dict[str, Any]:
+    """The old bool ``replaces_current`` becomes ``place``."""
+    if "replaces_current" in fields:
+        fields["place"] = "after" if fields.pop("replaces_current") else None
+    return fields
+
+
+@transform_fields(legacy_place)
+class Change(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+
+    amendment: str
+    place: str | None
+    resume_id: uuid.UUID | None = None
+
+
+def legacy_request(fields: dict[str, Any]) -> dict[str, Any]:
+    """The dump of a request holds each change as a plain dict."""
+    if isinstance(fields.get("change"), dict):
+        fields["change"] = legacy_place(fields["change"])
+    fields["earlier"] = [legacy_place(c) for c in fields.get("earlier") or []]
+    return fields
+
+
+@transform_fields(legacy_request)
+class Request(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+
+    change: Change
+    earlier: list[Change] = []
+
+
+def legacy_total(fields: dict[str, Any]) -> dict[str, Any]:
+    """The old ``count`` becomes ``total``."""
+    if "count" in fields:
+        fields["total"] = fields.pop("count")
+    return fields
+
+
+def refuse_total(fields: dict[str, Any]) -> dict[str, Any]:
+    raise KeyError("total")
+
+
+@transform_fields(legacy_total)
+@dataclass(frozen=True)
+class Tally:
+    total: int
+
+
+@transform_fields(legacy_total)
+class Pair(NamedTuple):
+    total: int
+    label: str = ""
+
+
+@dataclass
+class Plain:
+    total: int
+
+
+@dataclass
+class Stranger:
+    total: int
+
+
+@transform_fields(legacy_total)
+class Leaf(pydantic.BaseModel):
+    total: int
+
+
+class Branch(pydantic.BaseModel):
+    leaf: Leaf
+
+
+def legacy_root(fields: dict[str, Any]) -> dict[str, Any]:
+    """Two levels: the root calls the leaf transform on ``branch.leaf``."""
+    branch = fields.get("branch")
+    if isinstance(branch, dict) and isinstance(branch.get("leaf"), dict):
+        branch["leaf"] = legacy_total(branch["leaf"])
+    return fields
+
+
+@transform_fields(legacy_root)
+class Root(pydantic.BaseModel):
+    branch: Branch
+
+
+def legacy_node(fields: dict[str, Any]) -> dict[str, Any]:
+    """A recursive model: the transform recurses into its own children."""
+    fields = legacy_total(fields)
+    fields["children"] = [legacy_node(c) for c in fields.get("children") or []]
+    return fields
+
+
+@transform_fields(legacy_node)
+class Node(pydantic.BaseModel):
+    total: int
+    children: list[Node] = []
+
+
+def keep_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """Changes nothing, but rebuilds the dict in another key order."""
+    return dict(reversed(fields.items()))
+
+
+@transform_fields(keep_fields)
+class Tagged(pydantic.BaseModel):
+    name: str
+    tags: set[str] = set()
+
+
+def legacy_note(fields: dict[str, Any]) -> dict[str, Any]:
+    if "text" in fields:
+        fields["body"] = fields.pop("text")
+    return fields
+
+
+class Noted(IntegrationEvent):
+    body: str = ""
+
+
+@transform_fields(legacy_note)
+@dataclass
+class Envelope:
+    body: str
+    event: Noted | None = None
+
+
+class Asked(IntegrationEvent):
+    change: Change | None = None
+    request: Request | None = None
+    tally: Tally | None = None
+    pair: Pair | None = None
+    plain: Plain | None = None
+
+
+class Retold(IntegrationEvent):
+    request: Request | None = None
+
+
+class Grown(IntegrationEvent):
+    root: Root | None = None
+    node: Node | None = None
+    tagged: Tagged | None = None
+    envelope: Envelope | None = None
+
+
+_RESUME = uuid.UUID(int=7)
+
+
+def _serde(**kwargs: Any) -> NamespaceAwareSerde:
+    return NamespaceAwareSerde(events=[Asked, Retold, Grown], **kwargs)
+
+
+def _ext(code: int, name: str, fields: dict[str, Any]) -> ormsgpack.Ext:
+    """A stored record of the value class *name* of this module."""
+    payload: list[object] = [_HERE, name, fields]
+    if code == 5:
+        payload.append("model_validate_json")
+    return ormsgpack.Ext(code, ormsgpack.packb(payload, option=_option))
+
+
+def _event(name: str, **fields: object) -> tuple[str, bytes]:
+    """A stored event of this module, as an earlier release wrote it."""
+    record = ormsgpack.packb([_HERE, name, fields], option=_option)
+    return "msgpack", ormsgpack.packb(ormsgpack.Ext(100, record), option=_option)
+
+
+_CHANGE = {"amendment": None, "place": None, "resume_id": None}
+_OLD_CHANGE_SHAPE = {"amendment": None, "replaces_current": None, "resume_id": None}
+_OLD_CHANGE = {"amendment": "a", "replaces_current": True, "resume_id": None}
+_OLD_REQUEST = {
+    "change": {"amendment": "b", "replaces_current": False, "resume_id": None},
+    "earlier": [{"amendment": "c", "replaces_current": True, "resume_id": None}],
+}
+_NEW_REQUEST = Request(
+    change=Change(amendment="b", place=None),
+    earlier=[Change(amendment="c", place="after")],
+)
+
+
+def describe_a_transformed_value():
+    def when_an_event_field_holds_the_old_shape():
+        def it_revives_the_new_fields():
+            data = _event("Asked", change=_ext(5, "Change", _OLD_CHANGE))
+
+            assert _serde().loads_typed(data).change == Change(
+                amendment="a", place="after"
+            )
+
+    def when_two_events_hold_the_old_shape_in_another_value():
+        @pytest.mark.parametrize("event", ["Asked", "Retold"])
+        def it_revives_the_inner_fields(event: str):
+            data = _event(event, request=_ext(5, "Request", _OLD_REQUEST))
+
+            assert _serde().loads_typed(data).request == _NEW_REQUEST
+
+    def when_the_value_has_the_new_shape():
+        def it_revives_it_unchanged():
+            new = Asked(change=Change(amendment="a", place="after", resume_id=_RESUME))
+
+            assert _serde().loads_typed(_serde().dumps_typed(new)) == new
+
+    def when_a_dump_holds_a_dump():
+        def it_runs_the_transform_of_the_named_record():
+            root = {"branch": {"leaf": {"count": 3}}}
+            data = _event("Grown", root=_ext(5, "Root", root))
+
+            revived = _serde().loads_typed(data).root
+
+            assert revived == Root(branch=Branch(leaf=Leaf(total=3)))
+
+    def when_the_model_holds_itself():
+        def it_reshapes_each_level():
+            node = {"count": 1, "children": [{"count": 2, "children": []}]}
+            data = _event("Grown", node=_ext(5, "Node", node))
+
+            revived = _serde().loads_typed(data).node
+
+            assert revived == Node(total=1, children=[Node(total=2)])
+
+    def when_the_value_is_a_dataclass():
+        def it_revives_the_new_fields():
+            data = _event("Asked", tally=_ext(2, "Tally", {"count": 3}))
+
+            assert _serde().loads_typed(data).tally == Tally(total=3)
+
+    def when_the_value_is_a_named_tuple():
+        def it_revives_the_new_fields():
+            data = _event("Asked", pair=_ext(2, "Pair", {"count": 4, "label": "x"}))
+
+            assert _serde().loads_typed(data).pair == Pair(total=4, label="x")
+
+    def when_the_value_holds_an_event():
+        def it_keeps_the_event_after_the_transform():
+            envelope = {"text": "t", "event": _ext(2, "Noted", {"body": "n"})}
+            data = _event("Grown", envelope=_ext(2, "Envelope", envelope))
+
+            revived = _serde().loads_typed(data).envelope
+
+            assert revived == Envelope(body="t", event=Noted(body="n"))
+
+
+def _untouched(data: tuple[str, bytes]) -> bool:
+    serde = _serde()
+    with serde._record_reads() as reads:
+        serde.loads_typed(data)
+    return not any(read.touched for read in reads)
+
+
+def _written_in_a_fresh_process(seed: int) -> bytes:
+    code = (
+        "import base64, sys, test_value_transforms as t\n"
+        "e = t.Grown(tagged=t.Tagged(name='n', tags={f'tag{i}' for i in range(8)}))\n"
+        "sys.stdout.write(base64.b64encode(t._serde().dumps_typed(e)[1]).decode())\n"
+    )
+    env = {**os.environ, "PYTHONHASHSEED": str(seed)}
+    out = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+        cwd=os.path.dirname(__file__),
+    )
+    return base64.b64decode(out.stdout)
+
+
+def describe_an_unchanged_value():
+    def when_the_transform_reorders_the_keys():
+        def it_is_untouched():
+            data = _serde().dumps_typed(Grown(tagged=Tagged(name="n")))
+
+            assert _untouched(data)
+
+    def when_a_set_was_written_in_another_order():
+        def it_is_untouched():
+            first, second = (
+                _written_in_a_fresh_process(1),
+                _written_in_a_fresh_process(2),
+            )
+            assert first != second
+
+            assert _untouched(("msgpack", first))
+            assert _untouched(("msgpack", second))
+
+
+@on(Asked)
+def _on_asked(event: Asked) -> None:
+    return None
+
+
+def _graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+    saver.serde = _serde()
+    return EventGraph([_on_asked], checkpointer=saver)
+
+
+def _cfg(thread_id: str) -> dict[str, dict[str, str]]:
+    return {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+
+
+@contextlib.contextmanager
+def _old_classes() -> Iterator[Any]:
+    """``Change`` and ``Request`` as an earlier release stored them: the same
+    names in the same module, with ``replaces_current: bool``."""
+
+    class OldChange(pydantic.BaseModel):
+        amendment: str
+        replaces_current: bool
+        resume_id: uuid.UUID | None = None
+
+    class OldRequest(pydantic.BaseModel):
+        change: OldChange
+        earlier: list[OldChange] = []
+
+    for cls, name in ((OldChange, "Change"), (OldRequest, "Request")):
+        cls.__module__ = _HERE
+        cls.__name__ = name
+    yield OldChange, OldRequest
+
+
+def _seed_old(saver: BaseCheckpointSaver[Any]) -> None:
+    """A real run of an earlier release, which stored the old shape."""
+    with _old_classes() as (old_change, old_request):
+        request = old_request(
+            change=old_change(amendment="b", replaces_current=False),
+            earlier=[old_change(amendment="c", replaces_current=True)],
+        )
+        event = Asked(request=request)  # type: ignore[arg-type]
+    _graph(saver).invoke(event, config=_cfg("t1"))
+
+
+class _Opaque:
+    pass
+
+
+def to_opaque(fields: dict[str, Any]) -> dict[str, Any]:
+    return {"total": _Opaque()}
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+@dataclass
+class Retyped:
+    value: Any
+
+
+class _Spy(NamespaceAwareSerde):
+    """Keeps the bytes of each read, so a test sees what the saver stores."""
+
+    def __init__(self) -> None:
+        super().__init__(events=[Asked, Retold, Grown])
+        self.read: list[bytes] = []
+
+    def loads_typed(self, data: tuple[str, bytes]) -> Any:
+        self.read.append(data[1])
+        return super().loads_typed(data)
+
+
+def _stored(saver: BaseCheckpointSaver[Any]) -> bytes:
+    spy = saver.serde = _Spy()
+    saver.get_tuple(_cfg("t1"))
+    return b"".join(spy.read)
+
+
+def _target(saver: BaseCheckpointSaver[Any], tmp_path: Path) -> MigrationTarget:
+    return MigrationTarget(
+        graph=_graph,
+        baseline=tmp_path / "b.json",
+        store=lambda: contextlib.nullcontext(saver),
+    )
+
+
+def _rewrite(target: MigrationTarget) -> Any:
+    expect = target.snapshot().migrations.fingerprint
+    return rewrite_live_set(target, expect=expect, apply=True, log=sys.stderr)
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+def any_saver(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]:
+    if request.param == "memory":
+        yield MemorySaver()
+    elif request.param == "sqlite":
+        from langgraph.checkpoint.sqlite import SqliteSaver
+
+        with SqliteSaver.from_conn_string(str(tmp_path / "s.db")) as saver:
+            yield saver
+    else:
+        from langgraph.checkpoint.postgres import PostgresSaver
+
+        url = request.getfixturevalue("postgres_url")
+        with PostgresSaver.from_conn_string(url) as saver:
+            yield saver
+
+
+def describe_the_rewrite():
+    def when_the_store_holds_the_old_shape():
+        def it_writes_the_new_fields_back(any_saver: Any, tmp_path: Path):
+            _seed_old(any_saver)
+            assert b"replaces_current" in _stored(any_saver)
+
+            outcome = _rewrite(_target(any_saver, tmp_path))
+
+            assert [t.status for t in outcome.final.threads] == ["unchanged"]
+            assert b"replaces_current" not in _stored(any_saver)
+            any_saver.serde = _serde()
+            tup = any_saver.get_tuple(_cfg("t1"))
+            assert tup is not None
+            assert tup.checkpoint["channel_values"]["events"][-1].request == (
+                _NEW_REQUEST
+            )
+
+    def when_the_transform_raises():
+        def it_refuses_the_thread(tmp_path: Path):
+            saver = MemorySaver()
+            _graph(saver).invoke(Asked(plain=Plain(total=1)), config=_cfg("t1"))
+            raising = [Migration.transform_fields(target=Plain, transform=refuse_total)]
+
+            def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                saver.serde = NamespaceAwareSerde(raising, events=[Asked])
+                return EventGraph([_on_asked], checkpointer=saver)
+
+            target = MigrationTarget(
+                graph=graph,
+                baseline=tmp_path / "b.json",
+                store=lambda: contextlib.nullcontext(saver),
+            )
+            store = target.build(saver).store
+
+            report = store.plan_rewrite(thread_ids=["t1"])
+
+            assert [t.status for t in report.threads] == ["refused"]
+            assert "history names Plain" in report.threads[0].reason
+
+
+def describe_a_read_that_fails():
+    def when_the_transform_raises():
+        def it_names_the_value_and_the_guide():
+            serde = NamespaceAwareSerde(
+                [Migration.transform_fields(target=Plain, transform=refuse_total)],
+                events=[Asked],
+                values=[Plain],
+            )
+            data = serde.dumps_typed({"events": [Plain(total=1)]})
+
+            with pytest.raises(
+                ValueError, match=f"value {_HERE}:Plain.*Reshaping the fields"
+            ):
+                serde.loads_typed(data)
+
+    def when_the_result_does_not_encode():
+        _unencodable = [Migration.transform_fields(target=Plain, transform=to_opaque)]
+
+        def it_names_the_value_and_the_transform():
+            serde = NamespaceAwareSerde(_unencodable, events=[Asked])
+            data = serde.dumps_typed(Asked(plain=Plain(total=1)))
+
+            with pytest.raises(ValueError, match=f"value {_HERE}:Plain.*to_opaque"):
+                serde.loads_typed(data)
+
+        def it_refuses_the_thread_of_a_rewrite(tmp_path: Path):
+            saver = MemorySaver()
+            _graph(saver).invoke(Asked(plain=Plain(total=1)), config=_cfg("t1"))
+
+            def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                saver.serde = NamespaceAwareSerde(_unencodable, events=[Asked])
+                return EventGraph([_on_asked], checkpointer=saver)
+
+            target = MigrationTarget(graph=graph, baseline=tmp_path / "b.json")
+            report = target.build(saver).store.plan_rewrite(thread_ids=["t1"])
+
+            assert [t.status for t in report.threads] == ["refused"]
+            assert "history names Plain" in report.threads[0].reason
+
+    def when_another_dataclass_holds_the_value():
+        def it_raises(temp_module: types.ModuleType):
+            @dataclass
+            class Case:
+                plain: Plain
+
+            _bind(temp_module, Case)
+            serde = NamespaceAwareSerde(
+                [
+                    Migration.transform_fields(target=Plain, transform=refuse_total),
+                    Migration.transform_fields(target=Retyped, transform=keep_fields),
+                ],
+                events=[Asked],
+                values=[Case, Retyped],
+            )
+            data = serde.dumps_typed([Retyped(Case(Plain(1)))])
+
+            with pytest.raises(ValueError, match=f"value {_HERE}:Plain.*refuse_total"):
+                serde.loads_typed(data)
+
+
+def describe_a_transform_that_only_retypes_a_field():
+    @pytest.mark.parametrize(
+        ("stored", "retype", "expected"),
+        [("red", Color, Color.RED), (1, bool, True), (2, float, 2.0)],
+    )
+    def it_is_applied_and_touched(stored: object, retype: Any, expected: object):
+        def apply(fields: dict[str, Any]) -> dict[str, Any]:
+            return {"value": retype(fields["value"])}
+
+        serde = NamespaceAwareSerde(
+            [Migration.transform_fields(target=Retyped, transform=apply)],
+            events=[Asked],
+            values=[Retyped],
+        )
+        data = serde.dumps_typed(Retyped(stored))
+
+        with serde._record_reads() as reads:
+            value = serde.loads_typed(data).value
+
+        assert (type(value), value) == (type(expected), expected)
+        assert any(read.touched for read in reads)
+
+
+def describe_an_event_migration_on_a_value_class():
+    @pytest.mark.parametrize(
+        ("decorator", "name"),
+        [
+            (backfill("total", default=1), "@backfill"),
+            (split_event(lambda kw: None, targets=(Noted,)), "@split_event"),
+        ],
+    )
+    def it_refuses_the_decorator(
+        decorator: Any, name: str, temp_module: types.ModuleType
+    ):
+        @dataclass
+        class Decorated:
+            total: int
+
+        _bind(temp_module, decorator(Decorated))
+
+        with pytest.raises(ValueError, match=f"has {name}.*Use @transform_fields"):
+            NamespaceAwareSerde(values=[Decorated])
+
+    @pytest.mark.parametrize(
+        "migration",
+        [
+            Migration.add_field(target=Plain, field="total", default=1),
+            Migration.split_event(
+                source=Plain, select=lambda kw: None, targets=(Noted,)
+            ),
+        ],
+    )
+    def it_refuses_the_operation(migration: Migration):
+        with pytest.raises(ValueError, match=r"not an event.*use @transform_fields"):
+            NamespaceAwareSerde([migration], events=[Asked])
+
+
+def describe_a_hand_authored_transform():
+    def when_it_names_a_value_class_stored_by_name():
+        def it_reshapes_the_stored_fields():
+            serde = NamespaceAwareSerde(
+                [Migration.transform_fields(target=Plain, transform=legacy_total)],
+                values=[Plain],
+            )
+            stored = ("msgpack", ormsgpack.packb(_ext(2, "Plain", {"count": 2})))
+
+            assert serde.loads_typed(stored) == Plain(total=2)
+
+    def when_it_names_neither_an_event_nor_a_value_class():
+        def it_refuses_the_serde():
+            migration = Migration.transform_fields(
+                target=Stranger, transform=legacy_total
+            )
+
+            with pytest.raises(ValueError, match="neither an event nor a value"):
+                NamespaceAwareSerde([migration], events=[Asked])
+
+    def when_it_names_a_class_that_only_a_dump_holds():
+        def it_refuses_the_serde():
+            migration = Migration.transform_fields(target=Branch, transform=keep_fields)
+
+            with pytest.raises(ValueError, match="only a pydantic dump holds"):
+                NamespaceAwareSerde([migration], events=[Grown])
+
+    def when_it_names_the_old_identity_of_a_move():
+        def it_refuses_the_serde():
+            move = Migration((MoveValue("gone.module", "Change", Change),))
+            migration = Migration.transform_fields(
+                module="gone.module", qualname="Change", transform=legacy_place
+            )
+
+            with pytest.raises(ValueError, match="neither resolves"):
+                NamespaceAwareSerde([move, migration], events=[Asked])
+
+
+@pytest.fixture
+def temp_module() -> Iterator[types.ModuleType]:
+    """A module that binds classes under a test-owned name."""
+    module = types.ModuleType("temp_value_transform_module")
+    sys.modules[module.__name__] = module
+    yield module
+    del sys.modules[module.__name__]
+
+
+def _bind(module: types.ModuleType, *classes: type) -> None:
+    for cls in classes:
+        cls.__module__ = module.__name__
+        cls.__qualname__ = cls.__name__
+        setattr(module, cls.__name__, cls)
+
+
+def describe_refused_value_transforms():
+    def when_legacy_write_is_on():
+        def it_refuses_the_serde():
+            with pytest.raises(ValueError, match="on an event or on a value class"):
+                _serde(legacy_write=True)
+
+    def when_the_class_is_an_enum():
+        def it_refuses_the_serde(temp_module: types.ModuleType):
+            @transform_fields(legacy_total)
+            class Tone(enum.Enum):
+                LOW = 1
+
+            _bind(temp_module, Tone)
+
+            with pytest.raises(ValueError, match="is an enum"):
+                NamespaceAwareSerde(values=[Tone])
+
+    def when_the_class_is_a_root_model():
+        def it_refuses_the_serde(temp_module: types.ModuleType):
+            @transform_fields(legacy_total)
+            class Totals(pydantic.RootModel[list[int]]):
+                pass
+
+            _bind(temp_module, Totals)
+
+            with pytest.raises(ValueError, match="is a pydantic root model"):
+                NamespaceAwareSerde(values=[Totals])
+
+    def when_the_class_is_a_typed_dict():
+        def it_refuses_the_serde(temp_module: types.ModuleType):
+            @transform_fields(legacy_total)
+            class Slot(TypedDict):
+                total: int
+
+            @dataclass
+            class Holder:
+                slot: Slot
+
+            _bind(temp_module, Slot, Holder)
+
+            with pytest.raises(ValueError, match="TypedDict as a plain dict"):
+                NamespaceAwareSerde(values=[Holder])
+
+    def when_a_dump_holds_it_and_the_record_has_no_transform():
+        def it_names_the_record_and_the_field(temp_module: types.ModuleType):
+            class Bare(pydantic.BaseModel):
+                change: Change
+
+            _bind(temp_module, Bare)
+
+            with pytest.raises(
+                ValueError, match=r"Decorate \S*Bare with.*fields\['change'\]"
+            ):
+                NamespaceAwareSerde(values=[Bare])
+
+    def when_a_dump_holds_it_two_levels_down():
+        def it_names_the_path(temp_module: types.ModuleType):
+            class Top(pydantic.BaseModel):
+                branch: Branch
+
+            _bind(temp_module, Top)
+
+            with pytest.raises(
+                ValueError, match=r"Decorate \S*Top with.*fields\['branch'\]\['leaf'\]"
+            ):
+                NamespaceAwareSerde(values=[Top])
+
+    def when_two_models_hold_each_other():
+        def it_refuses_the_serde(temp_module: types.ModuleType):
+            class Ping(pydantic.BaseModel):
+                pong: Pong | None = None
+                leaf: Leaf | None = None
+
+            class Pong(pydantic.BaseModel):
+                ping: Ping | None = None
+
+            _bind(temp_module, Ping, Pong)
+            Ping.model_rebuild()
+            Pong.model_rebuild()
+
+            with pytest.raises(ValueError, match=r"Decorate \S*Ping with"):
+                NamespaceAwareSerde(values=[Ping])
+
+
+def describe_an_unreached_value_transform():
+    def it_is_a_coverage_finding(tmp_path: Path, temp_module: types.ModuleType):
+        @dataclass
+        class Reached:
+            total: int
+
+        @transform_fields(legacy_total)
+        @dataclass
+        class Lonely:
+            total: int
+
+        _bind(temp_module, Reached, Lonely)
+
+        def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+            saver.serde = _serde(values=[Reached])
+            return EventGraph([_on_asked], checkpointer=saver)
+
+        with pytest.warns(UnreachableMigrationWarning, match="Lonely"):
+            target = MigrationTarget(graph=graph, baseline=tmp_path / "b.json")
+            update_baseline(target)
+            report = check(target)
+
+        assert [(f.code, f.subject) for f in report.findings] == [
+            ("value-transform-out-of-scope", f"{temp_module.__name__}:Lonely")
+        ]
+
+
+def _labels(path: Path) -> list[str]:
+    return [entry["label"] for entry in json.loads(path.read_text())["migrations"]]
+
+
+def describe_the_gate():
+    def when_the_baseline_is_updated():
+        def it_records_the_transform_label(tmp_path: Path):
+            path = tmp_path / "b.json"
+
+            update_baseline(MigrationTarget(graph=_graph, baseline=path))
+
+            assert f"transform {_HERE}:Change via {_HERE}:legacy_place" in (
+                _labels(path)
+            )
+
+        def it_records_the_shape_of_each_value(tmp_path: Path):
+            path = tmp_path / "b.json"
+
+            update_baseline(MigrationTarget(graph=_graph, baseline=path))
+
+            values = json.loads(path.read_text())["values"]
+            change = next(v for v in values if v["name"] == "Change")
+            assert change["live"] == _CHANGE
+            request = next(v for v in values if v["name"] == "Request")
+            assert request["live"] == {"change": _CHANGE, "earlier": [_CHANGE]}
+
+        def it_passes_the_gate(tmp_path: Path):
+            target = MigrationTarget(graph=_graph, baseline=tmp_path / "b.json")
+            update_baseline(target)
+
+            assert check(target).passed
+
+    def when_a_shipped_transform_survives_a_release():
+        def it_reports_survived_release(tmp_path: Path):
+            path, previous = tmp_path / "b.json", tmp_path / "previous.json"
+            target = MigrationTarget(graph=_graph, baseline=path)
+            update_baseline(target)
+            previous.write_text(path.read_text())
+
+            report = check(target, previous=previous)
+
+            assert all(isinstance(f, SurvivedRelease) for f in report.findings)
+            assert f"transform {_HERE}:Change via {_HERE}:legacy_place" in [
+                f.subject for f in report.findings
+            ]
+
+
+def _recorded(path: Path, name: str, shape: dict[str, Any]) -> None:
+    """The baseline of an earlier release, which stored *shape*."""
+    raw = json.loads(path.read_text())
+    for entry in raw["values"]:
+        if entry["name"] == name:
+            entry["earlier"] = [shape]
+    path.write_text(json.dumps(raw))
+
+
+def describe_the_gate_on_value_fields():
+    def when_a_field_was_dropped():
+        def without_a_transform():
+            def it_reports_unrevivable_value(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                @dataclass
+                class Slip:
+                    total: int
+
+                _bind(temp_module, Slip)
+
+                def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                    saver.serde = NamespaceAwareSerde(events=[Asked], values=[Slip])
+                    return EventGraph([_on_asked], checkpointer=saver)
+
+                path = tmp_path / "b.json"
+                target = MigrationTarget(graph=graph, baseline=path)
+                update_baseline(target)
+                _recorded(path, "Slip", {"count": None, "total": None})
+
+                report = check(target)
+
+                findings = [
+                    f for f in report.findings if isinstance(f, UnrevivableValue)
+                ]
+                assert [f.subject for f in findings] == [f"{temp_module.__name__}:Slip"]
+                assert "['count']" in findings[0].error
+
+    def when_the_transform_covers_the_dropped_field():
+        def it_passes(tmp_path: Path):
+            path = tmp_path / "b.json"
+            target = MigrationTarget(graph=_graph, baseline=path)
+            update_baseline(target)
+            _recorded(path, "Change", _OLD_CHANGE_SHAPE)
+
+            assert check(target).passed
+
+    def when_the_transform_needs_a_field_that_the_release_does_not_write():
+        def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
+            def pop_total(fields: dict[str, Any]) -> dict[str, Any]:
+                fields["total"] = fields.pop("count")
+                return fields
+
+            @transform_fields(pop_total)
+            @dataclass
+            class Once:
+                total: int
+
+            _bind(temp_module, Once)
+
+            def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+                saver.serde = NamespaceAwareSerde(events=[Asked], values=[Once])
+                return EventGraph([_on_asked], checkpointer=saver)
+
+            path = tmp_path / "b.json"
+            target = MigrationTarget(graph=graph, baseline=path)
+            update_baseline(target)
+
+            report = check(target)
+
+            findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
+            assert "the current release writes" in findings[0].error
+
+    def when_the_transform_changes_its_own_output():
+        def it_reports_unrevivable_value(tmp_path: Path, temp_module: types.ModuleType):
+            def bump(fields: dict[str, Any]) -> dict[str, Any]:
+                fields["n"] = (fields.get("n") or 0) + 1
+                return fields
+
+            @transform_fields(bump)
+            class Count(pydantic.BaseModel):
+                n: int
+
+            _bind(temp_module, Count)
+
+            report = _check_value(tmp_path, Count, {"n": None})
+
+            assert "Count must return its input unchanged" in _error(report)
+
+    def when_the_baseline_is_version_5():
+        def it_reports_a_stale_baseline(tmp_path: Path):
+            path = tmp_path / "b.json"
+            target = MigrationTarget(graph=_graph, baseline=path)
+            update_baseline(target)
+            raw = json.loads(path.read_text())
+            raw["version"] = 5
+            raw["values"] = [
+                {"module": v["module"], "name": v["name"]} for v in raw["values"]
+            ]
+            path.write_text(json.dumps(raw))
+
+            report = check(target)
+
+            lines = report.findings[0].lines(Invocation("app:target"))
+            assert "  ~ version 5 -> 6" in lines
+
+    def when_a_shape_is_not_an_object():
+        def it_refuses_the_file(tmp_path: Path):
+            path = tmp_path / "b.json"
+            value = {"module": "app.money", "name": "Price", "live": ["amount"]}
+            raw = {"events": [], "migrations": [], "values": [value]}
+            path.write_text(json.dumps({"version": 6, **raw}))
+
+            with pytest.raises(ValueError, match=r"malformed.*not an object"):
+                Baseline.read(path)
+
+    def when_a_version_5_file_is_written_again():
+        def it_keeps_its_own_content(tmp_path: Path):
+            path = tmp_path / "b.json"
+            raw = {"events": [], "retired": [], "handlers": [], "migrations": []}
+            values = [{"module": "app.money", "name": "Price"}]
+            path.write_text(json.dumps({"version": 5, **raw, "values": values}))
+
+            assert json.loads(json.dumps(Baseline.read(path)._payload())) == {
+                "version": 5,
+                **raw,
+                "values": values,
+            }
+
+    def when_a_shipped_transform_left_the_code():
+        def it_resets_the_shapes_to_the_live_shape(tmp_path: Path):
+            path, previous = tmp_path / "b.json", tmp_path / "previous.json"
+            target = MigrationTarget(graph=_graph, baseline=path)
+            update_baseline(target)
+            _recorded(path, "Change", _OLD_CHANGE_SHAPE)
+            previous.write_text(path.read_text())
+            raw = json.loads(path.read_text())
+            raw["migrations"] = [
+                m for m in raw["migrations"] if "legacy_place" not in m["label"]
+            ]
+            path.write_text(json.dumps(raw))
+            previous_raw = json.loads(previous.read_text())
+            previous_raw["migrations"].append(
+                {"label": f"transform {_HERE}:Change via {_HERE}:gone_place"}
+            )
+            previous.write_text(json.dumps(previous_raw))
+
+            update_baseline(target, previous=previous)
+
+            values = json.loads(path.read_text())["values"]
+            change = next(v for v in values if v["name"] == "Change")
+            assert change["live"] == _CHANGE
+            assert "earlier" not in change
+
+    def when_a_required_field_was_added():
+        def without_a_transform():
+            def it_reports_unrevivable_value(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                report = _check_class(tmp_path, temp_module, lambda cls: cls)
+
+                findings = [
+                    f for f in report.findings if isinstance(f, UnrevivableValue)
+                ]
+                assert "requires the fields ['extra']" in findings[0].error
+
+        def when_a_transform_adds_it():
+            def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+                report = _check_class(
+                    tmp_path, temp_module, transform_fields(add_extra)
+                )
+
+                assert report.passed
+
+
+def add_extra(fields: dict[str, Any]) -> dict[str, Any]:
+    fields.setdefault("extra", 0)
+    return fields
+
+
+def _check_class(tmp_path: Path, module: types.ModuleType, decorate: Any) -> Any:
+    """The gate on release 2 of ``Box``, which requires ``extra``. Release 1
+    stored ``total`` only, and the baseline update of release 2 ran."""
+
+    @decorate
+    @dataclass
+    class Box:
+        total: int
+        extra: int
+
+    _bind(module, Box)
+    return _check_value(tmp_path, Box, {"total": None})
+
+
+def _check_value(tmp_path: Path, value: type, earlier: dict[str, Any]) -> Any:
+    def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+        saver.serde = _serde(values=[value])
+        return EventGraph([_on_asked], checkpointer=saver)
+
+    path = tmp_path / "b.json"
+    target = MigrationTarget(graph=graph, baseline=path)
+    update_baseline(target)
+    _recorded(path, value.__name__, earlier)
+    return check(target)
+
+
+def _error(report: Any) -> str:
+    findings = [f for f in report.findings if isinstance(f, UnrevivableValue)]
+    return findings[0].error if findings else ""
+
+
+def forget_change(fields: dict[str, Any]) -> dict[str, Any]:
+    fields.pop("note", None)
+    return fields
+
+
+def forget_earlier(fields: dict[str, Any]) -> dict[str, Any]:
+    fields["change"] = legacy_place(fields["change"])
+    return fields
+
+
+class Inner(pydantic.BaseModel):
+    amount: int
+
+
+class Plainer(pydantic.BaseModel):
+    note: str = ""
+
+
+def describe_the_gate_on_a_pydantic_dump():
+    def when_a_class_that_only_the_dump_holds_changed():
+        def it_reports_the_place(tmp_path: Path, temp_module: types.ModuleType):
+            class Holder(pydantic.BaseModel):
+                inner: Inner
+
+            _bind(temp_module, Holder)
+
+            report = _check_value(tmp_path, Holder, {"inner": {"total": None}})
+
+            assert "Inner at inner does not accept the stored fields ['total']" in (
+                _error(report)
+            )
+
+    def when_the_transform_of_the_record_misses_a_place():
+        @pytest.mark.parametrize(
+            ("transform", "place"),
+            [(forget_change, "change"), (forget_earlier, "earlier[]")],
+        )
+        def it_reports_the_place(
+            transform: Any, place: str, tmp_path: Path, temp_module: types.ModuleType
+        ):
+            @transform_fields(transform)
+            class Ask(pydantic.BaseModel):
+                change: Change
+                earlier: list[Change] = []
+
+            _bind(temp_module, Ask)
+            old = {"change": _OLD_CHANGE_SHAPE, "earlier": [_OLD_CHANGE_SHAPE]}
+
+            report = _check_value(tmp_path, Ask, old)
+
+            assert f"Change at {place} does not accept" in _error(report)
+
+    def when_the_transform_of_the_record_calls_the_inner_one():
+        def it_passes(tmp_path: Path):
+            old = {"change": _OLD_CHANGE_SHAPE, "earlier": [_OLD_CHANGE_SHAPE]}
+
+            assert _check_value(tmp_path, Request, old).passed
+
+    def when_the_model_holds_itself():
+        def it_passes(tmp_path: Path):
+            old = {"count": None, "children": [{"count": None, "children": []}]}
+
+            assert _check_value(tmp_path, Node, old).passed
+
+    def when_one_class_became_a_list():
+        def it_reports_the_place(tmp_path: Path, temp_module: types.ModuleType):
+            class Many(pydantic.BaseModel):
+                inner: list[Inner]
+
+            _bind(temp_module, Many)
+
+            report = _check_value(tmp_path, Many, {"inner": {"amount": None}})
+
+            assert "inner holds a mapping" in _error(report)
+
+    def when_a_container_holds_the_class():
+        @pytest.mark.parametrize(
+            ("annotation", "old", "place"),
+            [
+                (dict[str, Inner], {"": {"total": None}}, "held{}"),
+                (tuple[Inner, int], [{"total": None}, None], "held[0]"),
+                (Inner | None, {"|": [{"total": None}, None]}, "held"),
+                (list[Inner | Plainer], [{"total": None}], "held[]"),
+            ],
+        )
+        def it_reports_the_place(
+            annotation: Any,
+            old: Any,
+            place: str,
+            tmp_path: Path,
+            temp_module: types.ModuleType,
+        ):
+            holder = pydantic.create_model("Holder", held=(annotation, ...))
+            _bind(temp_module, holder)
+
+            report = _check_value(tmp_path, holder, {"held": old})
+
+            assert f"at {place} does not accept" in _error(report)
+
+        def it_records_each_option_of_a_union(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            holder = pydantic.create_model("Holder", held=(Inner | Plainer | None, ...))
+            _bind(temp_module, holder)
+
+            _check_value(tmp_path, holder, {"held": None})
+
+            values = json.loads((tmp_path / "b.json").read_text())["values"]
+            entry = next(v for v in values if v["name"] == "Holder")
+            options = [{"amount": None}, {"note": None}, None]
+            assert entry["live"] == {"held": {"|": options}}
+
+    def when_the_place_cannot_be_judged():
+        def it_names_the_place(tmp_path: Path, temp_module: types.ModuleType):
+            @transform_fields(keep_fields)
+            class Outer(pydantic.BaseModel):
+                pair: Pair
+
+            _bind(temp_module, Outer)
+
+            report = _check_value(tmp_path, Outer, {"pair": None})
+
+            assert report.passed
+            assert report.unverified == (f"{temp_module.__name__}:Outer at pair",)
+            assert "not verified" in report.render(Invocation("app:target"))
+
+    def when_a_wide_model_is_too_large():
+        def it_names_each_place_it_cut(tmp_path: Path, temp_module: types.ModuleType):
+            wide = pydantic.create_model(
+                "Wide", **{f"f{i}": (int, 0) for i in range(60)}
+            )
+            mid = pydantic.create_model(
+                "Mid", **{f"w{i}": (wide, ...) for i in range(60)}
+            )
+            top = pydantic.create_model("Top", mid=(mid, ...))
+            _bind(temp_module, wide, mid, top)
+
+            report = _check_value(
+                tmp_path, top, {"mid": {f"w{i}": None for i in range(60)}}
+            )
+
+            assert report.passed
+            assert f"{temp_module.__name__}:Top at mid.w0" in report.unverified
+
+    def when_a_transform_branches_on_a_tag():
+        def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+            class OldRef(pydantic.BaseModel):
+                kind: Literal["ref"] = "ref"
+                ref_id: int
+
+            class Ref(pydantic.BaseModel):
+                kind: Literal["ref"] = "ref"
+                id: int
+
+            class Text(pydantic.BaseModel):
+                kind: Literal["text"] = "text"
+                text: str
+
+            def rename_ref_id(fields: dict[str, Any]) -> dict[str, Any]:
+                held = fields.get("held")
+                if isinstance(held, dict) and held.get("kind") == "ref":
+                    if "ref_id" in held:
+                        held["id"] = held.pop("ref_id")
+                return fields
+
+            old = pydantic.create_model(
+                "Marked",
+                held=(Annotated[OldRef | Text, pydantic.Discriminator("kind")], ...),
+            )
+            new = transform_fields(rename_ref_id)(
+                pydantic.create_model(
+                    "Marked",
+                    held=(Annotated[Ref | Text, pydantic.Discriminator("kind")], ...),
+                )
+            )
+            _bind(temp_module, OldRef, Ref, Text, new)
+
+            report = _check_value(tmp_path, new, ValueShape.of(old)[0].template)
+
+            assert _error(report) == ""
+
+    def when_a_transform_branches_on_the_tag_of_a_dataclass():
+        def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+            @dataclass
+            class Word:
+                kind: Literal["word"]
+
+            def add_size(fields: dict[str, Any]) -> dict[str, Any]:
+                if fields.get("kind") == "word":
+                    fields.setdefault("size", 0)
+                return fields
+
+            @transform_fields(add_size)
+            @dataclass
+            class Sized:
+                kind: Literal["word"]
+                size: int
+
+            Sized.__name__ = "Word"
+            _bind(temp_module, Sized)
+
+            report = _check_value(tmp_path, Sized, ValueShape.of(Word)[0].template)
+
+            assert _error(report) == ""
+
+    def when_the_value_is_a_root_model():
+        def it_names_it_as_not_verified(tmp_path: Path, temp_module: types.ModuleType):
+            class Totals(pydantic.RootModel[list[Inner]]):
+                pass
+
+            _bind(temp_module, Totals)
+
+            report = _check_value(tmp_path, Totals, {})
+
+            assert report.passed
+            assert report.unverified == (f"{temp_module.__name__}:Totals at root",)

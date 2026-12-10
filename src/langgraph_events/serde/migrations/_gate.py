@@ -7,6 +7,7 @@ command, rendered with the caller's own arguments.
 
 import shlex
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -26,6 +27,7 @@ from langgraph_events.serde.migrations._core import (
 from langgraph_events.serde.migrations._revive import (
     revival_failure,
     value_revival_failure,
+    value_shape_failure,
 )
 
 if TYPE_CHECKING:
@@ -113,8 +115,9 @@ class BaselineStale:
     ``changed`` pairs each deleted key with a new key of the code of the
     same kind on the same identity: the key of one migration can have
     changed, for example when a factory argument changed.
-    ``values_unrecorded`` is true for a committed file of version 1 to 4,
-    which never recorded values. A version 5 file with an empty list is false.
+    ``values_unrecorded`` is true for a committed file of version 1 to 5,
+    which recorded no value field. A version 6 file with an empty list is
+    false.
     """
 
     code: ClassVar[str] = "baseline-stale"
@@ -133,8 +136,9 @@ class BaselineStale:
         changes = tuple(f"  {change}" for change in self.changes)
         values = (
             (
-                "The committed baseline records no value class, so run this "
-                "update on code that moves no value class.",
+                "The committed baseline records no value field, so run this "
+                "update on code that moves no value class and changes no value "
+                "field.",
             )
             if self.values_unrecorded
             else ()
@@ -323,6 +327,29 @@ class ValueMoveOutOfScope:
 
 
 @dataclass(frozen=True)
+class ValueTransformOutOfScope:
+    """A value class with ``@transform_fields`` that the serde does not
+    reach."""
+
+    code: ClassVar[str] = "value-transform-out-of-scope"
+    identity: ValueIdentity
+
+    @property
+    def subject(self) -> str:
+        return self.identity.label
+
+    def lines(self, invocation: Invocation) -> tuple[str, ...]:
+        """The explanation, then the fix and the next command."""
+        return (
+            "The value class declares @transform_fields, but no event field or "
+            "channel type of the serde reaches it, so its transform does "
+            "nothing and a stored value keeps its old fields.",
+            f"Pass the class in values= of the serde, then run: "
+            f"{invocation.baseline_update()}",
+        )
+
+
+@dataclass(frozen=True)
 class UnrevivableValue:
     """A recorded value identity that LangGraph cannot rebuild as its live
     class: the allowlist blocks it, or a field is ``init=False``."""
@@ -401,6 +428,7 @@ Finding = (
     | AnonymousCallable
     | MigrationOutOfScope
     | ValueMoveOutOfScope
+    | ValueTransformOutOfScope
     | Uncovered
     | Unrevivable
     | UncoveredValue
@@ -416,13 +444,15 @@ class GateReport:
 
     ``release_not_run`` says why the release rule did not run. ``held``
     lists each migration whose hold applies. An expired hold is in the
-    ``SurvivedRelease`` finding of its migration.
+    ``SurvivedRelease`` finding of its migration. ``unverified`` lists each
+    place in a pydantic dump whose stored fields the gate cannot judge.
     """
 
     findings: tuple[Finding, ...]
     rules_run: frozenset[Rule]
     release_not_run: ReleaseNotRun | None
     held: tuple[MigrationRecord, ...]
+    unverified: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -449,6 +479,11 @@ class GateReport:
                     f"  held  {record.key.label}: {record.hold.reason} "
                     f"(made against {record.hold.against})"
                 )
+        lines.extend(
+            f"  not verified  {place}: the gate cannot judge the fields that the "
+            f"dump stores there"
+            for place in self.unverified
+        )
         return "\n".join(lines)
 
 
@@ -484,7 +519,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
                 committed.changes_to(want),
                 deleted,
                 _changed(deleted, committed, code),
-                values_unrecorded=isinstance(committed.values, ValuesUnrecorded),
+                values_unrecorded=not isinstance(committed.values, Mapping),
             )
         )
     findings.extend(
@@ -492,6 +527,9 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
     )
     findings.extend(MigrationOutOfScope(i) for i in code.migrations_out_of_scope())
     findings.extend(ValueMoveOutOfScope(i) for i in code.serde.unreached_value_moves())
+    findings.extend(
+        ValueTransformOutOfScope(i) for i in code.serde.unreached_value_transforms()
+    )
     findings.extend(_coverage_and_revival(code, judged))
     findings.extend(_value_findings(code, judged))
     findings.extend(
@@ -517,6 +555,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         held=tuple(
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
+        unverified=code.serde.unverified_value_places(),
     )
 
 
@@ -653,7 +692,9 @@ def _value_findings(
     moves = code.serde._client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
-    for identity in sorted(judged.values):
+    for identity, shapes in sorted(
+        judged.value_history.items(), key=lambda item: item[0]
+    ):
         live = moves.get(identity) or live_value_class(*identity)
         if live is None:
             findings.append(
@@ -666,6 +707,8 @@ def _value_findings(
             )
             continue
         failure = value_revival_failure(code.serde, live)
+        if failure is None and shapes is not None:
+            failure = value_shape_failure(code.serde, identity, live, shapes)
         if failure is not None:
             findings.append(UnrevivableValue(identity, failure))
     return findings

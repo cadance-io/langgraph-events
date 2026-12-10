@@ -1,0 +1,426 @@
+"""The stored shape of a value class: its field names, and the field names
+of each class that its pydantic dump holds, at each place.
+
+A shape is a payload template. The gate records each shape that a release
+stored, sends it through the real read path, and judges the field names
+that LangGraph receives against the live class.
+"""
+
+import abc
+import annotationlib
+import collections.abc
+import contextlib
+import dataclasses
+import enum
+import json
+import typing
+from dataclasses import dataclass
+from typing import Any
+
+from langgraph_events.serde._values import (
+    StoredFields,
+    _annotation_types,
+    _is_pydantic_model,
+    _is_value_class,
+    _value_field_hints,
+)
+from langgraph_events.serde.migrations._core import _is_root_model
+
+_OPTIONS = "|"
+"""The template key of the options of one place. No field has this name."""
+
+_MAX_TEMPLATE_NODES = 2000
+_MAX_CLASS_REPEATS = 2
+"""How often one class can be on the path to a place. Twice, so the first
+level of a recursive model is judged too."""
+
+_SCALARS = (str, int, float, bool, bytes, type(None), enum.Enum)
+
+
+class _TooLargeError(Exception):
+    """A template holds more than ``_MAX_TEMPLATE_NODES`` places."""
+
+
+_CUT: Any = object()
+"""The template of a place where the path already holds the class often
+enough, or is too deep."""
+
+
+class _Build:
+    """One build of a template. *depth* limits how many classes nest, and
+    zero also lifts the size limit, so a build always ends."""
+
+    def __init__(self, depth: int) -> None:
+        self.depth = depth
+        self.nodes = 0
+        self.unverified: list[str] = []
+
+    def fields(
+        self, cls: type, path: str = "", stack: tuple[type, ...] = ()
+    ) -> dict[str, Any]:
+        template: dict[str, Any] = {}
+        for name, place in sorted(_field_places(cls).items()):
+            self.nodes += 1
+            if self.depth and self.nodes > _MAX_TEMPLATE_NODES:
+                raise _TooLargeError
+            node = place.template(self, _below(path, name), (*stack, cls))
+            template[name] = None if node is _CUT else node
+        return template
+
+
+def _below(path: str, name: str) -> str:
+    return f"{path}.{name}" if path else name
+
+
+def _misfit(data: object, path: str) -> list[str]:
+    """*data* is a container that the annotation at *path* does not accept.
+    A value that is no container is never judged: a template holds ``None``
+    for it."""
+    if not isinstance(data, (dict, list)):
+        return []
+    kind = "a mapping" if isinstance(data, dict) else "a list"
+    return [f"{path} holds {kind}, which its annotation does not accept"]
+
+
+class Place(abc.ABC):
+    """What a pydantic dump stores at one place."""
+
+    @abc.abstractmethod
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - JSON data or _CUT
+        """The payload template of this place, or ``_CUT``."""
+
+    @abc.abstractmethod
+    def problems(self, data: object, path: str) -> list[str]:
+        """Why the packed *data* does not fit this place."""
+
+
+@dataclass(frozen=True)
+class Leaf(Place):
+    """A place that a template holds as its *tag*. *tag* is the one value
+    of a ``Literal`` annotation, so each option of a union carries the tag
+    that a transform can branch on. It is ``None`` for each other place.
+    *scalar* says that no ``dict`` or ``list`` belongs there. *hides* says
+    that a dump can hold a value class there, in a form that this module
+    does not place."""
+
+    scalar: bool = False
+    hides: bool = False
+    tag: str | int | bool | None = None
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        if self.hides:
+            build.unverified.append(path)
+        return self.tag
+
+    def problems(self, data: object, path: str) -> list[str]:
+        return _misfit(data, path) if self.scalar else []
+
+
+@dataclass(frozen=True)
+class Model(Place):
+    """A class with fields, which the dump stores as a ``dict``."""
+
+    cls: type
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        if stack.count(self.cls) >= _MAX_CLASS_REPEATS:
+            return _CUT
+        if len(stack) > build.depth:
+            build.unverified.append(path)
+            return _CUT
+        return build.fields(self.cls, path, stack)
+
+    def problems(self, data: object, path: str) -> list[str]:
+        if not isinstance(data, dict):
+            return _misfit(data, path)
+        return _name_problems(self.cls, data, path) + _nested_problems(
+            self.cls, data, path
+        )
+
+
+@dataclass(frozen=True)
+class Items(Place):
+    """A list, or a tuple of any length, of one place."""
+
+    item: Place
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        node = self.item.template(build, f"{path}[]", stack)
+        return [] if node is _CUT else [node]
+
+    def problems(self, data: object, path: str) -> list[str]:
+        if not isinstance(data, list):
+            return _misfit(data, path)
+        return [p for node in data for p in self.item.problems(node, f"{path}[]")]
+
+
+@dataclass(frozen=True)
+class Entries(Place):
+    """A mapping to one place."""
+
+    value: Place
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        node = self.value.template(build, f"{path}{{}}", stack)
+        return {} if node is _CUT else {"": node}
+
+    def problems(self, data: object, path: str) -> list[str]:
+        if not isinstance(data, dict):
+            return _misfit(data, path)
+        return [
+            p
+            for node in data.values()
+            for p in self.value.problems(node, f"{path}{{}}")
+        ]
+
+
+@dataclass(frozen=True)
+class Positions(Place):
+    """A tuple with one place per position."""
+
+    items: tuple[Place, ...]
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        nodes = [
+            item.template(build, f"{path}[{i}]", stack)
+            for i, item in enumerate(self.items)
+        ]
+        return [None if node is _CUT else node for node in nodes]
+
+    def problems(self, data: object, path: str) -> list[str]:
+        if not isinstance(data, list) or len(data) != len(self.items):
+            return _misfit(data, path)
+        return [
+            p
+            for i, (item, node) in enumerate(zip(self.items, data, strict=True))
+            for p in item.problems(node, f"{path}[{i}]")
+        ]
+
+
+@dataclass(frozen=True)
+class OneOf(Place):
+    """A union. Data that fits one option fits the union."""
+
+    options: tuple[Place, ...]
+
+    def template(self, build: _Build, path: str, stack: tuple[type, ...]) -> Any:  # noqa: ANN401 - see Place
+        kept: list[Any] = []
+        for option in self.options:
+            node = option.template(build, path, stack)
+            if node is not _CUT and node not in kept:
+                kept.append(node)
+        kept.sort(key=lambda node: node is None)
+        if not kept:
+            return _CUT
+        return kept[0] if len(kept) == 1 else {_OPTIONS: kept}
+
+    def problems(self, data: object, path: str) -> list[str]:
+        # The fitting kind first, so a message names fields, not the kind.
+        results = [option.problems(data, path) for option in self.options]
+        return [] if [] in results else max(results, key=_names_fields)
+
+
+def _names_fields(problems: list[str]) -> bool:
+    return not any("which its annotation does not accept" in p for p in problems)
+
+
+def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Place:
+    """What a pydantic dump stores for a field with *annotation*."""
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    place: Place = Leaf()
+    if isinstance(annotation, typing.TypeAliasType) and annotation not in aliases:
+        with contextlib.suppress(NameError, TypeError, AttributeError):
+            value = annotationlib.call_evaluate_function(
+                annotation.evaluate_value, annotationlib.Format.FORWARDREF
+            )
+            return _place(value, aliases | {annotation})
+    elif origin is typing.Annotated:
+        return _place(args[0], aliases)
+    elif origin is typing.Union:
+        options = tuple(dict.fromkeys(_place(arg, aliases) for arg in args))
+        if not all(option == Leaf(scalar=True) for option in options):
+            place = OneOf(options)
+    elif origin is tuple and args[1:] != (Ellipsis,):
+        place = Positions(tuple(_place(arg, aliases) for arg in args))
+    elif origin in (list, tuple, collections.abc.Sequence):
+        place = Items(_place(args[0], aliases))
+    elif origin in (dict, collections.abc.Mapping):
+        place = Entries(_place(args[1], aliases))
+    elif _holds_fields(annotation):
+        place = Model(typing.cast("type", annotation))
+    return place if _leads_to_fields(place) else _leaf(annotation)
+
+
+def _leads_to_fields(place: Place) -> bool:
+    """*place* holds the fields of a class, directly or below a container."""
+    match place:
+        case Model():
+            return True
+        case Items(inner) | Entries(inner):
+            return _leads_to_fields(inner)
+        case Positions(inners) | OneOf(inners):
+            return any(_leads_to_fields(inner) for inner in inners)
+    return False
+
+
+def _leaf(annotation: object) -> Leaf:
+    members = (
+        typing.get_args(annotation)
+        if typing.get_origin(annotation) is typing.Union
+        else (annotation,)
+    )
+    return Leaf(
+        scalar=all(
+            typing.get_origin(tp) is typing.Literal
+            or (isinstance(tp, type) and issubclass(tp, _SCALARS))
+            for tp in members
+        ),
+        hides=any(
+            typing.is_typeddict(tp)
+            or (
+                _is_value_class(tp)
+                and not issubclass(typing.cast("type", tp), enum.Enum)
+            )
+            for tp in _annotation_types(annotation)
+        ),
+        tag=_tag(annotation),
+    )
+
+
+def _tag(annotation: object) -> str | int | bool | None:
+    """The one value of a ``Literal`` annotation, when JSON holds it."""
+    if typing.get_origin(annotation) is not typing.Literal:
+        return None
+    values = typing.get_args(annotation)
+    if len(values) == 1 and type(values[0]) in (str, int, bool):
+        return typing.cast("str | int | bool", values[0])
+    return None
+
+
+def _holds_fields(tp: object) -> bool:
+    """A dump stores *tp* as a ``dict`` of its fields. It stores a
+    ``NamedTuple`` as a tuple, and a pydantic root model as its root."""
+    if not isinstance(tp, type) or _is_root_model(tp):
+        return False
+    return typing.is_typeddict(tp) or (
+        _is_value_class(tp) and (_is_pydantic_model(tp) or dataclasses.is_dataclass(tp))
+    )
+
+
+def _field_places(cls: type) -> dict[str, Place]:
+    hints = _value_field_hints(cls)
+    return {
+        name: _place(hints.get(name, Any)) for name in StoredFields.of(cls).accepted
+    }
+
+
+@dataclass(frozen=True, order=True)
+class ValueShape:
+    """One stored shape, as the canonical JSON of its payload template.
+
+    A template holds ``None`` for each plain value, the tag of a ``Literal``
+    with one ``str``, ``int`` or ``bool`` value, a ``dict`` for each nested
+    class, and the list or mapping around it. A union is ``{"|": [...]}``
+    with one option each.
+    """
+
+    text: str
+
+    @classmethod
+    def read(cls, template: object) -> ValueShape:
+        """The shape of a *template* from a baseline file.
+
+        Raises:
+            TypeError: when *template* is not an object.
+        """
+        if not isinstance(template, dict):
+            raise TypeError(
+                f"a value shape is a JSON {type(template).__name__}, not an object"
+            )
+        return cls(json.dumps(template, sort_keys=True))
+
+    @classmethod
+    def of(cls, value: type) -> tuple[ValueShape, tuple[str, ...]]:
+        """The shape that the code stores for *value*, and each place whose
+        fields it does not hold: a form that this module does not place, or
+        a place below the size limit of a template. A pydantic root model
+        stores its root, with no field names, so its shape holds no field
+        and its root is not verified."""
+        if _is_root_model(value):
+            return cls.read({}), ("root",)
+        if not _is_pydantic_model(value):
+            hints = _value_field_hints(value)
+            names = StoredFields.of(value).accepted
+            return cls.read({n: _tag(hints.get(n)) for n in names}), ()
+        for depth in (64, *range(8, -1, -1)):
+            build = _Build(depth)
+            with contextlib.suppress(_TooLargeError):
+                return cls.read(build.fields(value)), tuple(build.unverified)
+        raise AssertionError("a build of depth zero has no size limit")
+
+    @property
+    def template(self) -> dict[str, Any]:
+        return typing.cast("dict[str, Any]", json.loads(self.text))
+
+    def payloads(self) -> list[Any]:
+        """Stored fields of this shape. Each option of each union is in at
+        least one payload."""
+        return _variants(self.template)
+
+
+def _variants(node: object) -> list[Any]:
+    if isinstance(node, dict) and node.keys() == {_OPTIONS}:
+        return [v for option in node[_OPTIONS] for v in _variants(option)]
+    if isinstance(node, dict):
+        return [dict(zip(node, row, strict=True)) for row in _rows(node.values())]
+    if isinstance(node, list):
+        return _rows(node)
+    return [node]
+
+
+def _rows(nodes: typing.Iterable[object]) -> list[list[Any]]:
+    """One row of first variants, then one row per other variant."""
+    columns = [_variants(node) for node in nodes]
+    base = [column[0] for column in columns]
+    return [
+        base,
+        *(
+            [*base[:i], variant, *base[i + 1 :]]
+            for i, column in enumerate(columns)
+            for variant in column[1:]
+        ),
+    ]
+
+
+def shape_problems(value: type, stored: dict[str, Any]) -> list[str]:
+    """Why LangGraph cannot build *value* from the field names of *stored*
+    with no loss. A pydantic dump is judged at each place, because pydantic
+    drops an unknown nested field too."""
+    problems = _name_problems(value, stored, "")
+    if _is_pydantic_model(value):
+        problems += _nested_problems(value, stored, "")
+    return problems
+
+
+def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[str]:
+    fields = StoredFields.of(cls)
+    where = f"{cls.__qualname__} at {path}" if path else cls.__qualname__
+    extra = sorted(stored.keys() - fields.accepted)
+    missing = sorted(fields.required - stored.keys())
+    return [
+        *([f"{where} does not accept the stored fields {extra}"] if extra else []),
+        *(
+            [f"{where} requires the fields {missing}, which are not stored"]
+            if missing
+            else []
+        ),
+    ]
+
+
+def _nested_problems(cls: type, stored: dict[str, Any], path: str) -> list[str]:
+    return [
+        problem
+        for name, place in sorted(_field_places(cls).items())
+        for problem in place.problems(stored.get(name), _below(path, name))
+    ]

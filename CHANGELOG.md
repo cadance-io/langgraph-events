@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+`@transform_fields` and `TransformFields` now reshape the stored fields of a value class, and the baseline records the fields of each value class. Before, a transform ran on an event only, and on any other class it did nothing with no error.
+
+| Before | Now | Fix |
+|---|---|---|
+| The baseline was version 5 and recorded each value class by name | The baseline is version 6. Each `values` entry adds `live`, the stored shape of the current class, and `earlier`, each other shape that a release stored. The shape of a pydantic model includes the fields of each class that its dump holds, at each place. A read accepts versions 1 to 6. The first `check` after the upgrade reports `baseline-stale` | Run `baseline update` once, on code that moves no value class and changes no value field. Commit that baseline before you change a value field. A version 5 baseline records no value shape, so the gate cannot see a field change made in the same change |
+| The gate ignored the fields of a value class | The `revive` rule sends each recorded shape through the real read path and judges the field names at each place. A dropped field, a new required field, a place that the transform of a record misses, or a value transform that is not idempotent fails `check` with `unrevivable-value`. The rule reads each payload that it sends a second time, and a change fails. A change that depends on a stored value, such as a counter, is not detected. The rule sends the value of each field whose annotation is a `Literal` with one `str`, `int` or `bool` value, so a transform can branch on a tag. It sends `None` for each other plain value, an enum member included. A place that the gate cannot judge passes, and `check` prints it as `not verified` | Add `@transform_fields` to the value class, or make its transform accept the fields of every era at each place |
+| `@transform_fields` on a dataclass or a pydantic value class did nothing, and the baseline did not record it | The transform runs on read, and the baseline records its key `transform <module>:<name> via <callable>` | Run `baseline update`. If the transform was not meant to run, remove it |
+| A hand-authored `TransformFields` keyed on a class that is neither an event nor a value class stored by name was accepted and did nothing | `NamespaceAwareSerde` raises `ValueError` at construction | Remove the transform, or reach the class from an event field or a channel type, or pass it in `values=` |
+| `@transform_fields` on an enum, a `TypedDict` or a pydantic root model did nothing | `NamespaceAwareSerde` raises `ValueError` at construction | Remove the decorator. For a `TypedDict`, put the transform on the class that holds it |
+| `@backfill` and `@split_event` on a value class, and `AddField` and `SplitEvent` keyed on a class that is not an event, did nothing | `NamespaceAwareSerde` raises `ValueError` at construction | Use `@transform_fields` |
+| A value class with `@transform_fields` that the serde does not reach passed `check` | The serde warns with `UnreachableMigrationWarning`, and `check` reports `value-transform-out-of-scope` | Pass the class in `values=` |
+
+### Added
+
+- `@transform_fields` on a dataclass, a `NamedTuple` or a pydantic model reshapes the stored fields of the value before LangGraph builds it: in an event field, in a channel and in a field of a dataclass. The class keeps its name. The transform receives the stored fields with each stored value revived. A changed order of keys or of set members is not a change, and a changed type is one.
+- A pydantic dump stores a nested class as a plain dict, so the transform of the record that holds the dump calls the transform of the nested class. `NamespaceAwareSerde` refuses a dump that holds a class with a transform when its record has none, and the message names the field path. See "Reshaping the fields of a value class" in the event migrations guide.
+- `rewrite --apply` writes the new fields back, and the release rule then asks you to delete the transform. A value transform that raises during a rewrite plan refuses the thread.
+- `ValueTransformOutOfScope` (`value-transform-out-of-scope`) is a new `coverage` finding.
+- `NamespaceAwareSerde.value_shapes()` returns the stored shape of each value class that the serde reaches. `NamespaceAwareSerde.unverified_value_places()` returns each place that the gate cannot judge, and `GateReport.unverified` holds them.
+- A value transform that raises, or returns a value that LangGraph cannot encode, fails the read with `Cannot revive the value <module>:<name>` and a link to the guide.
+
+### Fixed
+
+- A rewrite plan that refuses a thread because a stored identity does not revive now also names a transform or a split that raised as a cause. Before, it asked only for a tombstone.
+- The error of an unreadable thread checkpoint says `could not read the checkpoint of thread 't9'`, not `thread 't9''s checkpoint`.
+
 ## [0.58.0] - 2026-12-09
 
 ### Breaking
