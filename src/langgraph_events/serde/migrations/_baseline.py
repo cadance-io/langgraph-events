@@ -248,9 +248,14 @@ class Baseline:
             values=_read_values(values, version),
         )
 
+    @property
+    def text(self) -> str:
+        """The file text of this baseline in its own version."""
+        return json.dumps(self._payload(), indent=2, sort_keys=True) + "\n"
+
     def write(self, path: Path) -> None:
         """Write this baseline to *path* in its own version."""
-        path.write_text(json.dumps(self._payload(), indent=2, sort_keys=True) + "\n")
+        path.write_text(self.text)
 
     @property
     def digest(self) -> str:

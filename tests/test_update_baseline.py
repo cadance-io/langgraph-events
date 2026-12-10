@@ -172,6 +172,28 @@ def describe_update_baseline():
 
             assert target.baseline.read_text() == first
 
+        def it_does_not_write_the_file(tmp_path: Path):
+            target = _target(tmp_path, Renamed)
+            update_baseline(target)
+            target.baseline.chmod(0o444)
+
+            assert update_baseline(target) == ()
+
+        def when_only_the_layout_of_the_file_differs():
+            def it_writes_the_file_and_says_so(tmp_path: Path):
+                target = _target(tmp_path, Renamed)
+                update_baseline(target)
+                written = target.baseline.read_text()
+                target.baseline.write_text(json.dumps(json.loads(written)))
+
+                changes = update_baseline(target)
+
+                assert changes == (
+                    "~ the layout of the file: the same content, in the layout "
+                    "that the update writes",
+                )
+                assert target.baseline.read_text() == written
+
     def when_the_existing_baseline_has_an_unsupported_version():
         def it_raises_naming_the_version(tmp_path: Path):
             target = _target(tmp_path, Shop)

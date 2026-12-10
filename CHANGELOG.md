@@ -20,7 +20,7 @@ Each row is one breaking change.
 
 ### Added
 
-- `baseline update` prints each difference that it writes, or says that the file matches the code. `update_baseline()` returns those lines.
+- `baseline update` prints each difference that it writes, or says that the file matches the code. `update_baseline()` returns those lines. The update writes the file only when its text changes. A file with the same content in another layout gives the line `~ the layout of the file`.
 - A `rewrite` plan refuses a thread that holds a pydantic value whose class refuses its stored fields. The reason is `<module>:<name> does not fit its live class: <place>: <error>`. LangGraph builds such a value with no validation, so its fields hold raw data. Before, the plan could say `clean`, and `--apply` wrote the value. `ThreadRewrite.unfit_values` holds the classes. A class whose constructor refuses the dump of its own value, for example through a field alias, is not judged. The plan builds each judged value once more, so its validators run again.
 - A `rewrite` plan names each class that a migration rewrites, for example `t1: needs a rewrite, migrates myapp.order:Shipping`. `ThreadRewrite.migrated_label` holds the text.
 - When a plan refuses a thread and rewrites another, the output says that the rewrite skips the refused thread.

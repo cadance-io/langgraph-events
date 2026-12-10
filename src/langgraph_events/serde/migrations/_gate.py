@@ -636,6 +636,11 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
     )
 
 
+_LAYOUT_CHANGE = (
+    "~ the layout of the file: the same content, in the layout that the update writes"
+)
+
+
 def update_baseline(
     target: MigrationTarget,
     *,
@@ -643,7 +648,9 @@ def update_baseline(
     no_value_change: bool = False,
 ) -> tuple[str, ...]:
     """Write the baseline the code of *target* needs, and return one line
-    per difference from the committed baseline.
+    per difference from the committed baseline. A file that already holds
+    that text is not written. A file with the same content in another
+    layout gives one line that says so.
 
     With *previous*, the baseline of the previous release, the update drops
     the history of each migration that release shipped and the code no
@@ -666,8 +673,13 @@ def update_baseline(
     if unrecorded is not None and not no_value_change:
         raise ValueFieldsUnrecordedError(unrecorded.version)
     updated = committed.updated(code, _read_previous(previous))
-    updated.write(target.baseline)
-    return committed.changes_to(updated)
+    changes = committed.changes_to(updated)
+    path = target.baseline
+    if path.exists() and path.read_text() == updated.text:
+        return changes
+    layout_only = not changes and path.exists()
+    path.write_text(updated.text)
+    return (_LAYOUT_CHANGE,) if layout_only else changes
 
 
 def hold_migration(
