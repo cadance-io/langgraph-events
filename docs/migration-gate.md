@@ -93,6 +93,8 @@ The `revive` rule builds each value class through LangGraph. So LangGraph logs `
 
 A recorded shape of a dataclass or a `NamedTuple` that does not fit its live class makes the constructor refuse the stored fields. A recent langgraph-checkpoint then logs `Could not reconstruct <module>.<Name> from checkpoint (TypeError); returning its serialized data instead.`, and returns the stored fields. An older one returns `None` with no log. The `revive` rule reports such a shape as `unrevivable-value`. The log tells you the class, and the finding tells you the fields.
 
+A pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, can convert old field names itself. When the names of a stored shape do not fit such a class, the `revive` rule calls the constructor of the value class on the shape, with a live sample value at each place where the shape holds `None`. A missing or an extra field fails the rule. Another error, for example a constraint that a sample value breaks, passes the rule, and `check` prints the class as not verified. See [What the gate does not verify](event-migrations.md#what-the-gate-does-not-verify).
+
 ### The release rule
 
 A read-time migration ships in release N and leaves the code in release N+1. The `release` rule needs the baseline of the previous release. The library does not run git. Give the file with `--previous`. If the store cannot be made clean in time, keep the migration one more release with `baseline hold`:

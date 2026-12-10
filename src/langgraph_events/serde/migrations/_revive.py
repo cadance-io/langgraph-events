@@ -11,7 +11,8 @@ import enum
 import inspect
 import json
 import threading
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import ormsgpack
 
@@ -44,7 +45,13 @@ from langgraph_events.serde.migrations._core import (
     resolve_identity,
     resolve_rename,
 )
-from langgraph_events.serde.migrations._value_shapes import ValueShape, shape_problems
+from langgraph_events.serde.migrations._value_shapes import (
+    LiveShape,
+    Problem,
+    ValueShape,
+    converts_its_fields,
+    shape_problems,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -144,16 +151,90 @@ def value_revival_failure(serde: NamespaceAwareSerde, live: type) -> str | None:
     )
 
 
-def value_shape_failure(
+class ValidationIssue(NamedTuple):
+    """One error of a pydantic validation: its place and its type, with no
+    message, because a message can hold a stored value. The place is the
+    ``loc`` that pydantic gives, so a place inside a dict holds the stored
+    key."""
+
+    loc: tuple[str | int, ...]
+    type: str
+
+    def __str__(self) -> str:
+        return f"{'.'.join(map(str, self.loc)) or 'the value'}: {self.type}"
+
+
+class ConstructorRaised(NamedTuple):
+    """The constructor raised an error that is not a validation error."""
+
+    type_name: str
+
+    def __str__(self) -> str:
+        return f"the constructor raised {self.type_name}"
+
+
+def constructor_error(
+    cls: type,
+    fields: Any,  # noqa: ANN401 - any stored fields
+) -> tuple[ValidationIssue, ...] | ConstructorRaised | None:
+    """Why the call ``cls(**fields)`` of LangGraph's reader raises, or
+    ``None`` when it builds the value. The validators of *cls* run in the
+    call."""
+    try:
+        cls(**fields)
+    except Exception as error:  # LangGraph catches any Exception here
+        errors = getattr(error, "errors", None)
+        return (
+            tuple(ValidationIssue(tuple(e["loc"]), e["type"]) for e in errors())
+            if callable(errors)
+            else ConstructorRaised(type(error).__name__)
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class UnjudgedConversion:
+    """A validator or an alias of a value class converts the stored fields,
+    the names of a stored shape do not fit, and the constructor raised an
+    error that is not a missing or an extra field. The gate sends its own
+    sample values, so it cannot judge that error."""
+
+    label: str
+    cause: tuple[ValidationIssue, ...] | ConstructorRaised
+
+    def __str__(self) -> str:
+        cause = (
+            str(self.cause)
+            if isinstance(self.cause, ConstructorRaised)
+            else "; ".join(map(str, self.cause))
+        )
+        return (
+            f"{self.label}: a validator or an alias converts the stored fields; "
+            f"the gate cannot judge them: {cause}"
+        )
+
+
+class ShapeVerdict(NamedTuple):
+    """What the ``revive`` rule finds for the recorded shapes of one value
+    identity."""
+
+    misfit: str | None
+    """Why a stored value loses a field or lacks a required one, or
+    ``None``."""
+    unjudged: UnjudgedConversion | None
+    """The first build that the gate cannot judge, or ``None``."""
+
+
+def value_shape_verdict(
     code: Snapshot,
     identity: ValueIdentity,
     live: type,
     shapes: frozenset[ValueShape],
-) -> str | None:
+) -> ShapeVerdict:
     """Why a stored value of *identity* loses a field, or lacks a required
-    one, when it revives as the live class *live*. ``None`` when each of
-    *shapes* passes. Each cause gives one line, which names the first
-    payload that shows it.
+    one, when it revives as the live class *live*. The misfit is ``None``
+    when each of *shapes* passes. Each cause gives one line, which names
+    the first payload that shows it.
 
     Each payload of each shape goes through the real read path, value moves
     and value transforms included. A payload of the live shape holds a
@@ -165,14 +246,19 @@ def value_shape_failure(
     A change that depends on a stored value, such as a counter, is not
     detected, because only the payloads of *shapes* are read. Pydantic
     drops an unknown field with no error, so the field names are judged,
-    at each place of a pydantic dump, not the construction. An enum and a
-    pydantic root model store no field names, so no shape of theirs is
-    judged.
+    at each place of a pydantic dump, not the construction. When the names
+    do not fit, and a validator or an alias converts the fields of each
+    class that holds a misfit, the constructor that LangGraph calls judges
+    the payload instead, with the first live sample at each place where
+    the payload holds ``None``. A missing or an extra field is a misfit.
+    Another error makes the build unjudged. An enum and a pydantic root
+    model store no field names, so no shape of theirs is judged.
     """
     if issubclass(live, enum.Enum) or is_root_model(live):
-        return None
+        return ShapeVerdict(None, None)
     current = code.live_shape(live)
     found: dict[str, str] = {}
+    unjudged: UnjudgedConversion | None = None
     for shape in sorted(shapes):
         sampled = shape == current.shape and bool(current.samples)
         payloads = (
@@ -182,11 +268,13 @@ def value_shape_failure(
         )
         for payload in payloads:
             failure = _payload_failure(
-                code, identity, live, payload, shape == current.shape, sampled
+                code, identity, live, payload, current, shape == current.shape, sampled
             )
-            if failure is not None:
+            if isinstance(failure, UnjudgedConversion):
+                unjudged = unjudged or failure
+            elif failure is not None:
                 found.setdefault(*failure)
-    return "\n".join(found.values()) or None
+    return ShapeVerdict("\n".join(found.values()) or None, unjudged)
 
 
 def _payload_failure(
@@ -194,13 +282,15 @@ def _payload_failure(
     identity: ValueIdentity,
     live: type,
     payload: Any,  # noqa: ANN401 - any stored fields
+    current: LiveShape,
     of_live: bool,
     sampled: bool,
-) -> tuple[str, str] | None:
+) -> tuple[str, str] | UnjudgedConversion | None:
     """Why the read of one stored *payload* of *identity* fails, as a key
     that is the same for the same cause, and the message. ``None`` when
-    the read passes. *of_live* says that *payload* is of the live shape.
-    *sampled* says that the read must return the payload unchanged."""
+    the read passes. *current* is the live shape of *live*. *of_live* says
+    that *payload* is of the live shape. *sampled* says that the read must
+    return the payload unchanged."""
     label = (
         "a value that the current release writes"
         if of_live
@@ -225,9 +315,12 @@ def _payload_failure(
     if not _same_fields(fields, again):
         change = _first_change(fields, again)
         return change, f"A second read of {label} changes it again{change}. {remedy}"
-    problems = ". ".join(shape_problems(live, fields))
-    if not problems:
+    misfits = _misfits(identity, live, fields, current)
+    if isinstance(misfits, UnjudgedConversion):
+        return misfits
+    if not misfits:
         return None
+    problems = ". ".join(p.text for p in misfits)
     if is_pydantic_model(live):
         effect = (
             "Pydantic ignores an unknown field by default, and LangGraph builds "
@@ -252,6 +345,33 @@ def _payload_failure(
         f"{fix} See 'Reshaping the fields of a value class' in "
         f"docs/event-migrations.md."
     )
+
+
+def _misfits(
+    identity: ValueIdentity,
+    live: type,
+    fields: Any,  # noqa: ANN401 - any stored fields
+    current: LiveShape,
+) -> list[Problem] | UnjudgedConversion:
+    """Why *fields* do not fit *live*, by their names. When a validator or
+    an alias converts the fields of each class that holds a misfit, the
+    constructor of *live* judges *fields* instead, filled with the live
+    sample of *current*: no misfit when it builds the value, the misfits
+    when each error is a missing or an extra field, and an unjudged build
+    for any other error."""
+    misfits = shape_problems(live, fields)
+    if not misfits or not all(
+        p.owner is not None and converts_its_fields(p.owner) for p in misfits
+    ):
+        return misfits
+    error = constructor_error(live, current.filled(fields))
+    if error is None:
+        return []
+    if not isinstance(error, ConstructorRaised) and all(
+        issue.type in ("missing", "extra_forbidden") for issue in error
+    ):
+        return misfits
+    return UnjudgedConversion(identity.label, error)
 
 
 def _same_fields(left: object, right: object) -> bool:

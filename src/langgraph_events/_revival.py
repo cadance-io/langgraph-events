@@ -9,7 +9,7 @@ the data that a read in production meets, not a sample.
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import ormsgpack
 from langgraph.checkpoint.serde.jsonplus import EXT_PYDANTIC_V1, EXT_PYDANTIC_V2
@@ -18,6 +18,11 @@ from langgraph_events._identity import Identity
 from langgraph_events.serde._jsonplus import EventRead
 from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import ValueRead
+from langgraph_events.serde.migrations._revive import (
+    ConstructorRaised,
+    ValidationIssue,
+    constructor_error,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -26,28 +31,6 @@ if TYPE_CHECKING:
 
 _RAW_DATA_TYPES = (dict, list, str, int, float, bool, bytes, type(None))
 """The types that LangGraph returns for a record that it cannot revive."""
-
-
-class ValidationIssue(NamedTuple):
-    """One error of a pydantic validation: its place and its type, with no
-    message, because a message can hold a stored value. The place is the
-    ``loc`` that pydantic gives, so a place inside a dict holds the stored
-    key."""
-
-    loc: tuple[str | int, ...]
-    type: str
-
-    def __str__(self) -> str:
-        return f"{'.'.join(map(str, self.loc)) or 'the value'}: {self.type}"
-
-
-class ConstructorRaised(NamedTuple):
-    """The constructor raised an error that is not a validation error."""
-
-    type_name: str
-
-    def __str__(self) -> str:
-        return f"the constructor raised {self.type_name}"
 
 
 @dataclass(frozen=True)
@@ -142,19 +125,10 @@ def _raw_revive(
     tup = ormsgpack.unpackb(
         record.pack(), ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
     )
-    try:
-        cls(**tup[2])
-    except Exception as error:  # LangGraph catches any Exception here
-        if not isinstance(fallback(record.code, record.pack()), cls):
-            return None
-        errors = getattr(error, "errors", None)
-        cause: tuple[ValidationIssue, ...] | ConstructorRaised = (
-            tuple(ValidationIssue(tuple(e["loc"]), e["type"]) for e in errors())
-            if callable(errors)
-            else ConstructorRaised(type(error).__name__)
-        )
-        return RevivedRaw(Identity(*record.identity).label, cause)
-    return None
+    cause = constructor_error(cls, tup[2])
+    if cause is None or not isinstance(fallback(record.code, record.pack()), cls):
+        return None
+    return RevivedRaw(Identity(*record.identity).label, cause)
 
 
 def _lost(

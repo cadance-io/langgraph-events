@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import (
     StoredFields,
-    ValueScope,
     annotation_types,
     is_root_model,
     is_value_class,
@@ -130,10 +129,12 @@ def _below(path: str, name: str) -> str:
 class Problem(NamedTuple):
     """Why stored data does not fit one place. A ``container`` problem
     says that the place holds the wrong kind of container. A ``fields``
-    problem names the fields of a class."""
+    problem names the fields of a class. *owner* is the innermost class
+    whose fields hold the place, once a class judges the problem."""
 
     kind: Literal["container", "fields"]
     text: str
+    owner: type | None = None
 
 
 def _misfit(data: object, path: str) -> list[Problem]:
@@ -216,8 +217,6 @@ class Model(Place):
     def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, dict):
             return _misfit(data, path)
-        if converts_its_fields(self.cls):
-            return []
         return _name_problems(self.cls, data, path) + _nested_problems(
             self.cls, data, path
         )
@@ -583,6 +582,28 @@ class LiveShape(NamedTuple):
                 )
         raise AssertionError("a build of depth zero has no size limit")
 
+    def filled(self, payload: object) -> object:
+        """*payload* with the value of the first sample at each place where
+        *payload* holds ``None`` and that sample holds the place. With no
+        sample, *payload* is returned unchanged."""
+        return _filled(payload, self.samples[0]) if self.samples else payload
+
+
+def _filled(node: object, sample: object) -> object:
+    if node is None:
+        return sample
+    if isinstance(node, dict) and isinstance(sample, dict):
+        return {
+            key: _filled(value, sample[key]) if key in sample else value
+            for key, value in node.items()
+        }
+    if isinstance(node, list) and isinstance(sample, (list, tuple)):
+        return [
+            _filled(item, sample[i]) if i < len(sample) else item
+            for i, item in enumerate(node)
+        ]
+    return node
+
 
 def _options_in_order(node: object) -> object:
     """*node* with the options of each union in one order."""
@@ -651,7 +672,8 @@ def _rows(nodes: typing.Iterable[object]) -> list[list[Any]]:
 def converts_its_fields(cls: type) -> bool:
     """*cls* is a pydantic model with a ``before`` or ``wrap`` model
     validator, or with a validation alias. Such a class can convert old
-    field names, so the names of a stored shape do not show a misfit."""
+    field names, so a misfit of the names of a stored shape does not prove
+    that its constructor refuses the shape."""
     decorators = getattr(cls, "__pydantic_decorators__", None)
     if decorators is None:
         return False
@@ -661,33 +683,14 @@ def converts_its_fields(cls: type) -> bool:
     ) or any(info.validation_alias is not None for info in model_fields.values())
 
 
-def converted_places(scope: ValueScope) -> tuple[str, ...]:
-    """Each value class of *scope* that converts its own fields, as
-    ``<module>:<name>``, or as the named record that holds its dump and
-    the path in that dump."""
-    labels = {cls: identity.label for identity, cls in scope.classes.items()}
-    return (
-        *sorted(label for cls, label in labels.items() if converts_its_fields(cls)),
-        *sorted(
-            f"{labels[record]} at {'.'.join(path)}"
-            for cls, places in scope.dumped_in.items()
-            if converts_its_fields(cls)
-            for record, path in places
-        ),
-    )
-
-
-def shape_problems(value: type, stored: dict[str, Any]) -> list[str]:
+def shape_problems(value: type, stored: dict[str, Any]) -> list[Problem]:
     """Why LangGraph cannot build *value* from the field names of *stored*
     with no loss. A pydantic dump is judged at each place, because pydantic
-    drops an unknown nested field too. A class that converts its own fields
-    is not judged, at any place."""
-    if converts_its_fields(value):
-        return []
+    drops an unknown nested field too."""
     problems = _name_problems(value, stored, "")
     if is_pydantic_model(value):
         problems += _nested_problems(value, stored, "")
-    return [problem.text for problem in problems]
+    return problems
 
 
 def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem]:
@@ -703,12 +706,12 @@ def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem
             else []
         ),
     ]
-    return [Problem("fields", text) for text in texts]
+    return [Problem("fields", text, cls) for text in texts]
 
 
 def _nested_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem]:
     return [
-        problem
+        problem if problem.owner is not None else problem._replace(owner=cls)
         for name, place in sorted(_field_places(cls).items())
         for problem in place.problems(stored.get(name), _below(path, name))
     ]
