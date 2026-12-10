@@ -29,7 +29,7 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer, _option
 
-from langgraph_events import EventGraph, IntegrationEvent, on
+from langgraph_events import EventGraph, IntegrationEvent, ValueJudgment, on
 from langgraph_events.serde import (
     NamespaceAwareSerde,
     UnreachableMigrationWarning,
@@ -839,6 +839,10 @@ def _no_spied_builds() -> Iterator[None]:
     _Spied.__name__ = "_Spied"
 
 
+def _cleared(fields: dict[str, Any]) -> dict[str, Any]:
+    return {**fields, "value": None}
+
+
 def _remove_lazily(module: types.ModuleType) -> None:
     """Remove ``V`` from *module*, whose ``__getattr__`` then raises
     ``ImportError``, as a lazy import that fails."""
@@ -1081,6 +1085,47 @@ def describe_a_plan_of_a_pydantic_value():
             _remove_lazily(temp_module)
 
             assert JsonPlusSerializer().loads_typed(stored) == {"total": 1}
+
+    def when_an_event_transform_discards_the_field_that_holds_it():
+        def _plan(saver: MemorySaver, *, accept_raw_revive: bool) -> Any:
+            saver.serde = NamespaceAwareSerde(
+                [Migration.transform_fields(target=Holds, transform=_cleared)],
+                events=[Holds],
+            )
+            graph = EventGraph([_on_holds], checkpointer=saver)
+            return graph.event_store.rewrite_store(
+                thread_ids=["t1"], accept_raw_revive=accept_raw_revive
+            ).threads[0]
+
+        def _seeded(module: types.ModuleType) -> MemorySaver:
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(module, old)
+            saver = MemorySaver()
+            saver.serde = NamespaceAwareSerde(events=[Holds])
+            EventGraph([_on_holds], checkpointer=saver).invoke(
+                Holds(value=old(total=1)), config=_cfg("t1")
+            )
+            live = pydantic.create_model("V", amount=(int, ...))
+            _bind(module, live)
+            return saver
+
+        def it_still_refuses_the_thread(temp_module: types.ModuleType):
+            thread = _plan(_seeded(temp_module), accept_raw_revive=False)
+
+            assert thread.status == "refused"
+            assert "V: amount: missing revives raw" in thread.reason
+
+        def with_an_accepted_raw_revive():
+            def it_writes_no_raw_value(temp_module: types.ModuleType):
+                saver = _seeded(temp_module)
+
+                thread = _plan(saver, accept_raw_revive=True)
+
+                saver.serde = NamespaceAwareSerde(events=[Holds])
+                graph = EventGraph([_on_holds], checkpointer=saver)
+                after = graph.event_store.plan_rewrite(thread_ids=["t1"]).threads[0]
+                assert (thread.status, after.status) == ("rewrite", "unchanged")
+                assert after.values == ValueJudgment()
 
     def when_an_error_message_holds_a_stored_value():
         class V(pydantic.BaseModel):
