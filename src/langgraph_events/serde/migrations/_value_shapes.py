@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import (
     StoredFields,
+    ValueScope,
     annotation_types,
     is_root_model,
     is_value_class,
@@ -215,6 +216,8 @@ class Model(Place):
     def problems(self, data: object, path: str) -> list[Problem]:
         if not isinstance(data, dict):
             return _misfit(data, path)
+        if converts_its_fields(self.cls):
+            return []
         return _name_problems(self.cls, data, path) + _nested_problems(
             self.cls, data, path
         )
@@ -645,10 +648,42 @@ def _rows(nodes: typing.Iterable[object]) -> list[list[Any]]:
     ]
 
 
+def converts_its_fields(cls: type) -> bool:
+    """*cls* is a pydantic model with a ``before`` or ``wrap`` model
+    validator, or with a validation alias. Such a class can convert old
+    field names, so the names of a stored shape do not show a misfit."""
+    decorators = getattr(cls, "__pydantic_decorators__", None)
+    if decorators is None:
+        return False
+    model_fields: Mapping[str, Any] = getattr(cls, "model_fields", {})
+    return any(
+        d.info.mode in ("before", "wrap") for d in decorators.model_validators.values()
+    ) or any(info.validation_alias is not None for info in model_fields.values())
+
+
+def converted_places(scope: ValueScope) -> tuple[str, ...]:
+    """Each value class of *scope* that converts its own fields, as
+    ``<module>:<name>``, or as the named record that holds its dump and
+    the path in that dump."""
+    labels = {cls: identity.label for identity, cls in scope.classes.items()}
+    return (
+        *sorted(label for cls, label in labels.items() if converts_its_fields(cls)),
+        *sorted(
+            f"{labels[record]} at {'.'.join(path)}"
+            for cls, places in scope.dumped_in.items()
+            if converts_its_fields(cls)
+            for record, path in places
+        ),
+    )
+
+
 def shape_problems(value: type, stored: dict[str, Any]) -> list[str]:
     """Why LangGraph cannot build *value* from the field names of *stored*
     with no loss. A pydantic dump is judged at each place, because pydantic
-    drops an unknown nested field too."""
+    drops an unknown nested field too. A class that converts its own fields
+    is not judged, at any place."""
+    if converts_its_fields(value):
+        return []
     problems = _name_problems(value, stored, "")
     if is_pydantic_model(value):
         problems += _nested_problems(value, stored, "")

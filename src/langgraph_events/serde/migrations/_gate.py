@@ -29,6 +29,7 @@ from langgraph_events.serde.migrations._revive import (
     value_shape_failure,
 )
 from langgraph_events.serde.migrations._value_shapes import (
+    converted_places,
     unsampled_places,
     unverified_places,
 )
@@ -516,7 +517,9 @@ class GateReport:
     place in a pydantic dump whose stored fields the gate cannot judge.
     ``unsampled`` lists each place of a value class with a transform that
     gives no typed sample value, so the read of a live value is not
-    compared for that class.
+    compared for that class. ``converted`` lists each value class that
+    converts its own stored fields, whose field names the gate does not
+    judge.
     """
 
     findings: tuple[Finding, ...]
@@ -525,6 +528,7 @@ class GateReport:
     held: tuple[MigrationRecord, ...]
     unverified: tuple[str, ...] = ()
     unsampled: tuple[str, ...] = ()
+    converted: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -561,6 +565,12 @@ class GateReport:
             f"so it does not prove that a read of a value that the current "
             f"release writes returns it unchanged"
             for place in self.unsampled
+        )
+        lines.extend(
+            f"  not verified  {place}: a validator or an alias of the class "
+            f"converts the stored fields, so the gate does not judge their names. "
+            f"The rewrite plan judges the real stored data."
+            for place in self.converted
         )
         return "\n".join(lines)
 
@@ -637,6 +647,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         unsampled=unsampled_places(
             code.live_shapes(), code.serde.client_tables.value_transform_table
         ),
+        converted=converted_places(code.serde.value_scope),
     )
 
 

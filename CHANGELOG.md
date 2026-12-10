@@ -31,6 +31,9 @@ Each row is one breaking change.
 
 ### Fixed
 
+- The `revive` rule does not judge the field names of a pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`. Such a class can convert its old fields itself, and pydantic accepts them. Before, `check` failed such a class. Now `check` prints `not verified <class>: a validator or an alias of the class converts the stored fields`. `GateReport.converted` holds these classes. The rewrite plan judges their stored values.
+- An `unrevivable-value` finding for a class with no transform asks to add `@transform_fields`. Before, it asked to fix the transform of the class.
+- A union of an option with a `Literal` tag field and an option whose field of the same name is a plain `str` passes `check`. Before, the `revive` rule failed unchanged code with `no option accepts the tag`.
 - The value shape of a pydantic model now holds the fields of each class at a field whose annotation is a subscripted generic alias, such as `list[Answer[Said, Done]]` for `type Answer[S, D] = ...`. The shape binds each type parameter of the alias to its argument. Before, `check` printed the place as `not verified`, and the gate did not see a changed field of a class that the alias holds.
 - A rewrite stores an event again when a transform changed the type of a value, for example `1` to `True`, as for a value class. Before, an event transform that only retyped a field left the stored bytes, so the transform had to stay in the code.
 - A class with a transform inside a pydantic root model gets its own refusal: `a class with a transform cannot sit inside a pydantic root model`. Before, the message asked to decorate the root model, which a second refusal then refused.

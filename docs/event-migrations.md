@@ -627,6 +627,8 @@ The shape of a place comes from its annotation. `check` places a dataclass, a `T
 - The value class is a pydantic root model. The gate prints its place as `root`.
 - A template would hold more than 2000 fields. The gate then cuts the deepest places.
 
+A pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, can convert old field names itself. The gate does not judge the field names of such a class, at any place. It passes, and prints `not verified <class>: a validator or an alias of the class converts the stored fields`. The rewrite plan judges each stored value of the class with its real constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
+
 Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`. For the same reason, `check` passes and prints nothing in these cases:
 
 - A plain value became a class, for example `x: int` became `x: Inner`.

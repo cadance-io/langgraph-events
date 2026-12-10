@@ -237,10 +237,16 @@ def _payload_failure(
             f"checkpoint' and returns the stored fields, or an older "
             f"langgraph-checkpoint returns None."
         )
+    fix = (
+        f"Make the transform of {live.__qualname__} return the live fields at "
+        f"each place."
+        if (live.__module__, live.__name__) in serde.client_tables.value_transform_table
+        else f"Add @transform_fields to {live.__qualname__}, and return the live "
+        f"fields at each place."
+    )
     return problems, (
         f"After every migration, {label} does not fit: {problems}. {effect} "
-        f"Make the transform of {live.__qualname__} return the live fields at "
-        f"each place. See 'Reshaping the fields of a value class' in "
+        f"{fix} See 'Reshaping the fields of a value class' in "
         f"docs/event-migrations.md."
     )
 

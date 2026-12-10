@@ -1333,7 +1333,46 @@ def _recorded(path: Path, name: str, shape: dict[str, Any]) -> None:
     path.write_text(json.dumps(raw))
 
 
+class _ConvertedByValidator(pydantic.BaseModel):
+    total: int
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _old_count(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "count" in data:
+            data = {"total": data["count"]}
+        return data
+
+
+class _ConvertedByAlias(pydantic.BaseModel):
+    total: int = pydantic.Field(
+        validation_alias=pydantic.AliasChoices("total", "count")
+    )
+
+
 def describe_the_gate_on_value_fields():
+    def when_the_class_converts_its_own_old_fields():
+        @pytest.mark.parametrize("cls", [_ConvertedByValidator, _ConvertedByAlias])
+        def it_names_the_class_as_not_verified(
+            tmp_path: Path, temp_module: types.ModuleType, cls: type
+        ):
+            _bind(temp_module, cls)
+
+            report = _check_value(tmp_path, cls, {"count": None})
+
+            label = f"{temp_module.__name__}:{cls.__name__}"
+            assert _error(report) == ""
+            assert report.converted == (label,)
+            assert (
+                f"  not verified  {label}: a validator or an alias of the class "
+                f"converts the stored fields, so the gate does not judge their "
+                f"names. The rewrite plan judges the real stored data."
+            ) in report.render(Invocation("app:target"))
+
+        @pytest.mark.parametrize("cls", [_ConvertedByValidator, _ConvertedByAlias])
+        def it_is_what_pydantic_builds_from_the_old_fields(cls: type):
+            assert cls.model_validate({"count": 3}).total == 3  # type: ignore[attr-defined]
+
     def when_a_field_was_dropped():
         def without_a_transform():
             def it_reports_unrevivable_value(
@@ -1361,6 +1400,8 @@ def describe_the_gate_on_value_fields():
                 ]
                 assert [f.subject for f in findings] == [f"{temp_module.__name__}:Slip"]
                 assert "['count']" in findings[0].error
+                assert "Add @transform_fields to Slip" in findings[0].error
+                assert "Make the transform of" not in findings[0].error
                 assert "LangGraph cannot build Slip from these fields" in (
                     findings[0].error
                 )
