@@ -38,10 +38,13 @@ class WrongRelease:
     running: str
     running_labels: tuple[str, ...]
 
-    def render(self, invocation: Invocation, *, apply: bool) -> str:
+    def render(
+        self, invocation: Invocation, *, apply: bool, accept: Accept | None = None
+    ) -> str:
         """The two fingerprints, the running migrations, then the next command.
 
-        *apply* keeps the caller's ``--apply`` in the command.
+        *apply* keeps the caller's ``--apply`` in the command, and *accept*
+        keeps each of its ``--accept`` words.
         """
         labels = ", ".join(self.running_labels) or "none"
         return "\n".join(
@@ -50,7 +53,8 @@ class WrongRelease:
                 f"migrations {self.running}, not {self.expected}.",
                 f"  running migrations: {labels}",
                 f"  Run the command in the release whose baseline gives "
-                f"{self.expected}: {invocation.rewrite(self.expected, apply=apply)}",
+                f"{self.expected}: "
+                f"{invocation.rewrite(self.expected, apply=apply, accept=accept)}",
             )
         )
 

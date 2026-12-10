@@ -37,6 +37,7 @@ Each row is one breaking change.
 
 ### Fixed
 
+- The `wrong release` output of `rewrite` keeps each `--accept` word in its `Run:` command. Before, the command dropped them. `WrongRelease.render()` takes `accept=`.
 - `baseline update --no-value-change` on a file of version 1 to 5 prints `+ value <class> shape <shape>` for each live shape that it records. Before, it printed no line for these shapes, so the output did not show what the update recorded.
 - `baseline update` prints one line for a changed live shape of a value class: `~ value <class> live <old shape> -> <new shape>`. Before, it also printed `+ value <class> shape <new shape>`, which reads as a new class.
 - A `rewrite --apply` pass line names the refused threads that the pass skips, for example `pass 1 (skips 2 refused threads): ...`. Before, the line said `0 refused` while threads stayed refused.

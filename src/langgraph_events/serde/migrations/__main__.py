@@ -249,7 +249,10 @@ def _rewrite(options: argparse.Namespace) -> int:
     )
     invocation = Invocation(options.target)
     if isinstance(outcome, WrongRelease):
-        print(outcome.render(invocation, apply=options.apply), file=sys.stderr)
+        print(
+            outcome.render(invocation, apply=options.apply, accept=accept),
+            file=sys.stderr,
+        )
         return _WRONG_RELEASE
     print(outcome.render(invocation, options.expect, accept.verdict))
     return 0 if outcome.accepted(accept.verdict) else 1

@@ -852,6 +852,28 @@ def describe_rewrite_command():
                     f"{releases.expect}\n"
                 )
 
+            def with_accept_flags():
+                def it_keeps_each_accept_word_in_the_command(
+                    tmp_path: Path,
+                    monkeypatch: pytest.MonkeyPatch,
+                    capsys: pytest.CaptureFixture[str],
+                ):
+                    releases = _releases(tmp_path)
+                    spec = _install(monkeypatch, releases.previous)
+                    flags = ["--accept", "rewrite", "--accept", "raw-revive"]
+
+                    code = main(["rewrite", spec, "--expect", releases.expect, *flags])
+
+                    assert code == 3
+                    assert (
+                        capsys.readouterr()
+                        .err.splitlines()[-1]
+                        .endswith(
+                            f"{_CLI} rewrite {spec} --expect {releases.expect} "
+                            f"--accept rewrite --accept raw-revive"
+                        )
+                    )
+
 
 def describe_rewrite_drop():
     def when_the_target_drops_a_retired_event():

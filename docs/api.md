@@ -224,7 +224,7 @@ Exported from `langgraph_events.serde` unless a different module is noted.
 | `BackupOutcome` | Class (`…serde.migrations`) | `.fingerprint`, `.kept` (the `BackupRows` the backup held before the run), `.added` (the `BackupRows` the run copied) |
 | `RestoreOutcome` | Class (`…serde.migrations`) | `.fingerprint`, `.restored` (the `BackupRows` the restore put back), `.removed_writes` (the pending writes it deleted) |
 | `BackupRows(checkpoints, writes)` | Class (`…serde.migrations`) | A count of checkpoint rows and of pending-write rows. `str()` gives `1 checkpoint and 2 writes` |
-| `WrongRelease` | Class (`…serde.migrations`) | `.expected`, `.running` (fingerprints), `.running_labels`, `.render(Invocation, *, apply)` |
+| `WrongRelease` | Class (`…serde.migrations`) | `.expected`, `.running` (fingerprints), `.running_labels`, `.render(Invocation, *, apply, accept=None)`. An `Accept` keeps its `--accept` flags in the next command |
 | `assert_migration_gate(target, *, previous=None)` | Function | Runs `check` and raises `GateError` on a finding. Without `previous` the release rule does not run |
 | `GateError` | Exception | `AssertionError` raised by `assert_migration_gate`. `.report` is the `GateReport` |
 | `check(target, *, previous=None) -> GateReport` | Function (`…serde.migrations`) | The one gate. Rules in order: `baseline`, `names`, `coverage`, `revive`, `handlers`, `release`. `previous` is the baseline file of the previous release. See [The rules](migration-gate.md#the-rules) |
