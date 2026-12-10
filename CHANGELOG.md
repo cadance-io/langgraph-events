@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-`baseline update` refuses a committed baseline of version 1 to 5 unless you state that the code changes no value.
+Each row is one breaking change.
 
 | Before | Now | Fix |
 |---|---|---|
 | `baseline update` wrote version 6 over a file of version 1 to 5 with no question. The update recorded the value shapes of the code as the shapes that a release stored. So a value field that the same change changed was never judged | `baseline update` exits 2, and `update_baseline()` raises `ValueFieldsUnrecordedError`. The message names the command with `--no-value-change` and the call `update_baseline(target, no_value_change=True)`. The `baseline-stale` finding names both too | Run `baseline update --no-value-change` on code that moves no value class and changes no value field, or `update_baseline(target, no_value_change=True)`. Commit that baseline before you change a value field |
+| `NamespaceAwareSerde.value_shapes()` and `NamespaceAwareSerde.unverified_value_places()` returned the value shapes of the serde and each place that the gate cannot judge | Both methods are removed. No code of the library called them | Read `GateReport.unverified` from `check()`. The baseline file holds the shapes under `values` |
 
 ### Added
 

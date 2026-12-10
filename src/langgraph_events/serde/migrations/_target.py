@@ -312,7 +312,7 @@ class Snapshot:
             self._live_shapes[value] = LiveShape.of(value)
         return self._live_shapes[value]
 
-    def value_shapes(self) -> dict[ValueIdentity, LiveShape]:
+    def live_shapes(self) -> dict[ValueIdentity, LiveShape]:
         """The live shape of each value class that the serde reaches."""
         return {
             identity: self.live_shape(cls)

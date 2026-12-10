@@ -629,9 +629,9 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         held=tuple(
             r for r in want.records if r.hold is not None and r.key not in expired
         ),
-        unverified=unverified_places(code.value_shapes()),
+        unverified=unverified_places(code.live_shapes()),
         unsampled=unsampled_places(
-            code.value_shapes(), code.serde.client_tables.value_transform_table
+            code.live_shapes(), code.serde.client_tables.value_transform_table
         ),
     )
 
