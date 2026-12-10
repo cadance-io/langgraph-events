@@ -71,6 +71,16 @@ Run all tooling through `uv`. Do not call bare `python` or `pytest`.
 
 ## Release
 
+Before a release, each PR in `[Unreleased]` must have two reviews. Fix each finding, or record it in the PR:
+
+1. **A pstack review.** Run the `pstack:thermos` skill on the PR diff. It runs the correctness review and
+   the code-quality review.
+2. **A DX review.** A fresh agent reads only the docs and `CHANGELOG.md`. It builds a scratch client
+   project from them and follows the changed path. It judges the names, the error messages, the upgrade
+   path and the docs.
+
+Do not run the release script before both reviews are done.
+
 Run `uv run scripts/release.py {major|minor|patch|X.Y.Z}`. Add `--dry-run` to preview.
 
 WARNING: Do not hand-edit a version string. The script owns every one of them.
