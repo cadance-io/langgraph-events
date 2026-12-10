@@ -11,6 +11,7 @@ import annotationlib
 import contextlib
 import dataclasses
 import enum
+import struct
 import sys
 import typing
 from collections import Counter
@@ -881,7 +882,9 @@ _SET_NAMES = frozenset({("builtins", "set"), ("builtins", "frozenset")})
 def same_stored_value(left: bytes, right: bytes) -> bool:
     """The packed *left* and *right* store the same values with the same
     types. The order of dict keys and of set members does not count. ``1``,
-    ``True`` and ``1.0`` differ. An event and a value use this one rule."""
+    ``True`` and ``1.0`` differ. A float compares by its stored bits, so a
+    NaN is the same as itself, and ``-0.0`` differs from ``0.0``. An event
+    and a value use this one rule."""
     return _canonical(left) == _canonical(right)
 
 
@@ -919,6 +922,8 @@ def _form(node: object) -> tuple[object, ...]:
         return ("map", tuple(sorted((_form(k), _form(v)) for k, v in node.items())))
     if isinstance(node, list):
         return ("array", tuple(_form(item) for item in node))
+    if isinstance(node, float):
+        return ("float", struct.pack(">d", node))
     return (type(node).__name__, node)
 
 

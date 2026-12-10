@@ -50,7 +50,7 @@ from langgraph_events.serde.migrations._baseline import Baseline
 from langgraph_events.serde.migrations._value_shapes import LiveShape, ValueShape
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -345,6 +345,38 @@ def describe_an_unchanged_value():
             assert _untouched(("msgpack", first))
             assert _untouched(("msgpack", second))
 
+    def when_the_transform_reorders_a_dict_that_holds_nan():
+        def it_is_untouched():
+            def reorder(value: dict[str, float]) -> dict[str, float]:
+                return dict(reversed(value.items()))
+
+            stored = {"nan": float("nan"), "one": 1.0}
+
+            assert not _retyped_read_is_touched(reorder, stored)
+
+    def when_a_float_keeps_its_value_but_changes_its_bits():
+        def it_is_touched():
+            assert -0.0 == 0.0
+
+            assert _retyped_read_is_touched(lambda value: -value, 0.0)
+
+
+def _retyped_read_is_touched(retype: Callable[[Any], Any], stored: object) -> bool:
+    """A read of a stored ``Retyped(stored)``, under a transform that applies
+    *retype* to its value, counts as touched."""
+
+    def apply(fields: dict[str, Any]) -> dict[str, Any]:
+        return {"value": retype(fields["value"])}
+
+    serde = NamespaceAwareSerde(
+        [Migration.transform_fields(target=Retyped, transform=apply)],
+        events=[Asked],
+        values=[Retyped],
+    )
+    with serde.record_reads() as reads:
+        serde.loads_typed(serde.dumps_typed(Retyped(stored)))
+    return any(read.touched for read in reads)
+
 
 @on(Asked)
 def _on_asked(event: Asked) -> None:
@@ -629,6 +661,28 @@ def describe_an_event_transform_that_only_retypes_a_field():
 
         assert flag is True
         assert any(read.touched for read in reads)
+
+
+class Scored(IntegrationEvent):
+    score: float = 0.0
+
+
+@on(Scored)
+def _on_scored(event: Scored) -> None:
+    return None
+
+
+def describe_an_event_that_holds_nan():
+    def when_no_migration_applies():
+        def it_plans_unchanged():
+            saver = MemorySaver()
+            saver.serde = NamespaceAwareSerde(events=[Scored])
+            graph = EventGraph([_on_scored], checkpointer=saver)
+            graph.invoke(Scored(score=float("nan")), config=_cfg("t1"))
+
+            report = graph.event_store.plan_rewrite(thread_ids=["t1"])
+
+            assert [t.status for t in report.threads] == ["unchanged"]
 
 
 def describe_an_event_migration_on_a_value_class():
