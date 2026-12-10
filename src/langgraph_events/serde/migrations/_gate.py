@@ -694,7 +694,7 @@ def update_baseline(
     path = target.baseline
     if path.exists() and path.read_text() == updated.text:
         return changes
-    layout_only = not changes and path.exists()
+    layout_only = committed == updated and path.exists()
     path.write_text(updated.text)
     return (_LAYOUT_CHANGE,) if layout_only else changes
 

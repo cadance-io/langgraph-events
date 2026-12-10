@@ -428,6 +428,13 @@ class Baseline:
                         f"~ event {identity.label} live "
                         f"{_listed(mine_live)} -> {_listed(their_live)}"
                     )
+            mine_values, their_values = self.code.value_live, other.code.value_live
+            lines.extend(
+                f"~ value {identity.label} live {mine_values[identity].text} -> "
+                f"{their_values[identity].text}"
+                for identity in sorted(mine_values.keys() & their_values.keys())
+                if mine_values[identity] != their_values[identity]
+            )
         for handler in sorted(self.handlers - other.handlers):
             lines.append(f"- handler {handler}")
         for handler in sorted(other.handlers - self.handlers):

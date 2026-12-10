@@ -32,6 +32,7 @@ Each row is one breaking change.
 ### Fixed
 
 - The `revive` rule does not judge the field names of a pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`. Such a class can convert its old fields itself, and pydantic accepts them. Before, `check` failed such a class. Now `check` prints `not verified <class>: a validator or an alias of the class converts the stored fields`. `GateReport.converted` holds these classes. The rewrite plan judges their stored values.
+- `baseline update` prints `~ value <class> live <old shape> -> <new shape>` when only the live shape of a value class changed, and `check` names it under `baseline-stale`. Before, the update said `the same content, in the layout that the update writes`, and the `baseline-stale` finding listed no difference.
 - `baseline update --no-value-change` exits 2 when the update adds a value transform or a value move, and `update_baseline(target, no_value_change=True)` raises `ValueError`. Such a migration proves that the code changes a value. Before, the update recorded the changed shapes as shapes that a release stored, so the gate did not judge the change.
 - An `unrevivable-value` finding for a class with no transform asks to add `@transform_fields`. Before, it asked to fix the transform of the class.
 - A union of an option with a `Literal` tag field and an option whose field of the same name is a plain `str` passes `check`. Before, the `revive` rule failed unchanged code with `no option accepts the tag`.

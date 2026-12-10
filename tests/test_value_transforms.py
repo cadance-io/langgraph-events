@@ -1324,6 +1324,14 @@ def describe_the_gate():
             ]
 
 
+def _values_target(path: Path, value: type) -> MigrationTarget:
+    def graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+        saver.serde = NamespaceAwareSerde(events=[Holds], values=[value])
+        return EventGraph([_on_holds], checkpointer=saver)
+
+    return MigrationTarget(graph=graph, baseline=path)
+
+
 def _recorded(path: Path, name: str, shape: dict[str, Any]) -> None:
     """The baseline of an earlier release, which stored *shape*."""
     raw = json.loads(path.read_text())
@@ -1605,6 +1613,26 @@ def describe_the_gate_on_value_fields():
             report = _check_value(tmp_path, Count, {"n": None})
 
             assert "Count must return its input unchanged" in _error(report)
+
+    def when_the_live_shape_returns_to_an_earlier_shape():
+        def it_names_the_live_shape_change(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            path = tmp_path / "b.json"
+            for fields in ({"a": (int, ...)}, {"a": (int, ...), "b": (int, 0)}):
+                _bind(temp_module, pydantic.create_model("V", **fields))
+                update_baseline(_values_target(path, temp_module.V))
+            _bind(temp_module, pydantic.create_model("V", a=(int, ...)))
+            target = _values_target(path, temp_module.V)
+
+            changes = update_baseline(target)
+
+            assert changes == (
+                f'~ value {temp_module.__name__}:V live {{"a": null, "b": null}} '
+                f'-> {{"a": null}}',
+            )
+            stale = check(target).render(Invocation("app:target"))
+            assert "baseline-stale" not in stale
 
     def when_the_baseline_is_version_5():
         def it_reports_a_stale_baseline(tmp_path: Path):
