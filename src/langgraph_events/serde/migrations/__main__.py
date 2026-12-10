@@ -47,6 +47,7 @@ _SUBCOMMANDS = (
 )
 _WRONG_RELEASE = 3
 _TARGET_HELP = "the module:attr of the MigrationTarget"
+_PREVIOUS_HELP = "the baseline file of the release that runs in production"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -83,14 +84,18 @@ def _parser() -> argparse.ArgumentParser:
 
     check_ = commands.add_parser("check", help="run the migration gate")
     check_.add_argument("target", help=_TARGET_HELP)
-    check_.add_argument("--previous", type=Path)
+    check_.add_argument(
+        "--previous",
+        type=Path,
+        help=f"{_PREVIOUS_HELP}. Without it, the release rule does not run",
+    )
     check_.set_defaults(run=_check)
 
     baseline = commands.add_parser("baseline", help="write the baseline")
     actions = baseline.add_subparsers(required=True, metavar="action")
     update = actions.add_parser("update", help="write the baseline the code needs")
     update.add_argument("target", help=_TARGET_HELP)
-    update.add_argument("--previous", type=Path)
+    update.add_argument("--previous", type=Path, help=_PREVIOUS_HELP)
     update.add_argument(
         "--no-value-change",
         action="store_true",
@@ -102,7 +107,7 @@ def _parser() -> argparse.ArgumentParser:
     hold.add_argument("target", help=_TARGET_HELP)
     hold.add_argument("label")
     hold.add_argument("--reason", required=True)
-    hold.add_argument("--previous", type=Path, required=True)
+    hold.add_argument("--previous", type=Path, required=True, help=_PREVIOUS_HELP)
     hold.set_defaults(run=_hold)
 
     fingerprint = commands.add_parser(
