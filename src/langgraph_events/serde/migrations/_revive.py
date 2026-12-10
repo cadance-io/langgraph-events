@@ -220,12 +220,20 @@ def _payload_failure(
         return None
     problems = ". ".join(p.text for p in misfits)
     converting = next(
-        (p.owner for p in misfits if p.owner and converts_its_fields(p.owner)), None
+        (
+            p.owner
+            for p in misfits
+            if p.kind == "fields" and p.owner and converts_its_fields(p.owner)
+        ),
+        None,
     )
     if converting is not None:
+        converts = ". ".join(
+            p.text for p in misfits if p.kind == "fields" and p.owner is converting
+        )
         effect = (
             f"{converting.__qualname__} has a validator or an alias that can "
-            f"convert these fields. The gate cannot run a validator."
+            f"convert these fields: {converts}. The gate cannot run a validator."
         )
     elif is_pydantic_model(live):
         effect = (

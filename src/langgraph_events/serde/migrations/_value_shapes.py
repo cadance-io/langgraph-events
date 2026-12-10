@@ -80,10 +80,12 @@ def _below(path: str, name: str) -> str:
 class Problem(NamedTuple):
     """Why stored data does not fit one place. A ``container`` problem
     says that the place holds the wrong kind of container. A ``fields``
-    problem names the fields of a class. *owner* is the innermost class
-    whose fields hold the place, once a class judges the problem."""
+    problem names stored fields, or a stored tag, that a class does not
+    accept. A ``missing`` problem names required fields of a class that
+    are not stored. *owner* is the innermost class whose fields hold the
+    place, once a class judges the problem."""
 
-    kind: Literal["container", "fields"]
+    kind: Literal["container", "fields", "missing"]
     text: str
     owner: type | None = None
 
@@ -288,7 +290,7 @@ class OneOf(Place):
 
 
 def _names_fields(problems: list[Problem]) -> bool:
-    return all(problem.kind == "fields" for problem in problems)
+    return all(problem.kind != "container" for problem in problems)
 
 
 def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Place:
@@ -551,15 +553,28 @@ def _name_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem
     where = f"{cls.__qualname__} at {path}" if path else cls.__qualname__
     extra = sorted(stored.keys() - fields.accepted)
     missing = sorted(fields.required - stored.keys())
-    texts = [
-        *([f"{where} does not accept the stored fields {extra}"] if extra else []),
+    return [
         *(
-            [f"{where} requires the fields {missing}, which are not stored"]
+            [
+                Problem(
+                    "fields", f"{where} does not accept the stored fields {extra}", cls
+                )
+            ]
+            if extra
+            else []
+        ),
+        *(
+            [
+                Problem(
+                    "missing",
+                    f"{where} requires the fields {missing}, which are not stored",
+                    cls,
+                )
+            ]
             if missing
             else []
         ),
     ]
-    return [Problem("fields", text, cls) for text in texts]
 
 
 def _nested_problems(cls: type, stored: dict[str, Any], path: str) -> list[Problem]:

@@ -632,8 +632,10 @@ A pydantic class with a `before` or `wrap` model validator, or with a `validatio
 | The stored names | `check` |
 |---|---|
 | fit the live class | passes and prints nothing |
-| do not fit, and the class has no transform | fails with `unrevivable-value`. The finding says `<class> has a validator or an alias that can convert these fields. The gate cannot run a validator.`, and asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data |
+| do not fit, and the class has no transform | fails with `unrevivable-value`. The finding says `<class> has a validator or an alias that can convert these fields: <problems>. The gate cannot run a validator.`, and asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data |
 | fit after the transform of the class | passes |
+
+The `<problems>` name only the stored fields that the class does not accept. A finding whose only problem is a required field that is not stored gets no such sentence, because a validator cannot convert a field that nobody stores.
 
 Pydantic ignores an unknown field by default. So a stored field that the validator does not convert, and that the class does not accept, also fails `check`. The rewrite plan judges each real stored value of the class with its constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 

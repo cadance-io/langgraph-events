@@ -1738,9 +1738,9 @@ class _ConvertedByAlias(pydantic.BaseModel):
 
 
 _CONVERSION = (
-    "has a validator or an alias that can convert these fields. The gate cannot "
-    "run a validator. Add @transform_fields to {name} that converts them, so the "
-    "rewrite migrates the stored data."
+    "has a validator or an alias that can convert these fields: {problem}. The "
+    "gate cannot run a validator. Add @transform_fields to {name} that converts "
+    "them, so the rewrite migrates the stored data."
 )
 
 
@@ -1755,7 +1755,10 @@ def describe_the_gate_on_value_fields():
             report = _check_value(tmp_path, cls, {"count": None})
 
             name = cls.__qualname__
-            assert f"{name} {_CONVERSION.format(name=name)}" in _error(report)
+            problem = f"{name} does not accept the stored fields ['count']"
+            assert f"{name} {_CONVERSION.format(name=name, problem=problem)}" in (
+                _error(report)
+            )
             assert "Make the transform of" not in _error(report)
 
         @pytest.mark.parametrize("cls", [_ConvertedByValidator, _ConvertedByAlias])
@@ -1790,9 +1793,34 @@ def describe_the_gate_on_value_fields():
 
                 report = _check_value(tmp_path, Holder, {"item": {"count": None}})
 
-                assert (
-                    f"_ConvertedByValidator {_CONVERSION.format(name='Holder')}"
-                ) in _error(report)
+                problem = (
+                    "_ConvertedByValidator at item does not accept the stored "
+                    "fields ['count']"
+                )
+                conversion = _CONVERSION.format(name="Holder", problem=problem)
+                assert f"_ConvertedByValidator {conversion}" in _error(report)
+
+            def with_a_class_that_does_not_convert_beside_it():
+                def it_names_only_the_problems_of_the_class_that_converts(
+                    tmp_path: Path, temp_module: types.ModuleType
+                ):
+                    class Other(pydantic.BaseModel):
+                        new: int | None
+
+                    class Holder(pydantic.BaseModel):
+                        item: _ConvertedByValidator
+                        other: Other
+
+                    _bind(temp_module, _ConvertedByValidator, Other, Holder)
+                    stored = {"item": {"count": None}, "other": {"old": None}}
+
+                    report = _check_value(tmp_path, Holder, stored)
+
+                    converts = _error(report).split("can convert these fields: ")[1]
+                    assert converts.startswith(
+                        "_ConvertedByValidator at item does not accept the stored "
+                        "fields ['count']. The gate cannot run a validator."
+                    )
 
         def when_the_stored_names_fit():
             def it_prints_nothing(tmp_path: Path, temp_module: types.ModuleType):
@@ -1838,6 +1866,26 @@ def describe_the_gate_on_value_fields():
                 report = _check_value(tmp_path, Labelled, {"count": None})
 
                 assert "requires the fields ['label', 'total']" in _error(report)
+
+        def when_only_a_new_required_field_is_not_stored():
+            def it_does_not_say_that_the_class_can_convert_it(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                class Located(pydantic.BaseModel):
+                    total: int | None
+                    country: str
+
+                    @pydantic.model_validator(mode="before")
+                    @classmethod
+                    def _old_count(cls, data: Any) -> Any:
+                        return _count_to_total(data)
+
+                _bind(temp_module, Located)
+
+                report = _check_value(tmp_path, Located, {"total": None})
+
+                assert "requires the fields ['country']" in _error(report)
+                assert "validator or an alias" not in _error(report)
 
     def when_a_field_was_dropped():
         def without_a_transform():
