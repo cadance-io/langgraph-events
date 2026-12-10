@@ -1044,6 +1044,31 @@ class Plainer(pydantic.BaseModel):
     note: str = ""
 
 
+class Said(pydantic.BaseModel):
+    kind: Literal["said"] = "said"
+    text: str
+
+
+class Done(pydantic.BaseModel):
+    kind: Literal["done"] = "done"
+    count: int
+
+
+type Answer[S: (Said, Plainer), D: (Done, Plainer)] = Annotated[
+    Annotated[S, pydantic.Tag("said")] | Annotated[D, pydantic.Tag("done")],
+    pydantic.Discriminator(lambda v: v.get("kind") if isinstance(v, dict) else v.kind),
+]
+type Boxed[T: (Inner, Plainer)] = T
+
+
+class Answers[S: (Said, Plainer), D: (Done, Plainer)](pydantic.BaseModel):
+    given: list[Answer[S, D]] = []
+
+
+class Bound(Answers[Said, Done]):
+    boxed: Boxed[Inner]
+
+
 def describe_the_gate_on_a_pydantic_dump():
     def when_a_class_that_only_the_dump_holds_changed():
         def it_reports_the_place(tmp_path: Path, temp_module: types.ModuleType):
@@ -1152,6 +1177,14 @@ def describe_the_gate_on_a_pydantic_dump():
             assert report.unverified == (f"{temp_module.__name__}:Outer at pair",)
             assert "not verified" in report.render(Invocation("app:target"))
 
+        def when_two_options_of_a_union_hold_it():
+            def it_names_the_place_once():
+                first = pydantic.create_model("First", pair=(Pair, ...))
+                second = pydantic.create_model("Second", pair=(Pair, ...))
+                holder = pydantic.create_model("Holder", held=(first | second, ...))
+
+                assert ValueShape.of(holder)[1] == ("held.pair",)
+
     def when_a_wide_model_is_too_large():
         def it_names_each_place_it_cut(tmp_path: Path, temp_module: types.ModuleType):
             wide = pydantic.create_model(
@@ -1242,3 +1275,29 @@ def describe_the_gate_on_a_pydantic_dump():
 
             assert report.passed
             assert report.unverified == (f"{temp_module.__name__}:Totals at root",)
+
+    def when_a_field_holds_a_subscripted_generic_alias():
+        def it_holds_the_fields_of_each_class_the_alias_binds():
+            shape, unverified = ValueShape.of(Bound)
+
+            options = [{"kind": "said", "text": None}, {"kind": "done", "count": None}]
+            assert shape.template == {
+                "boxed": {"amount": None},
+                "given": [{"|": options}],
+            }
+            assert unverified == ()
+
+        def it_reports_a_changed_inner_class(
+            tmp_path: Path, temp_module: types.ModuleType
+        ):
+            _bind(temp_module, Bound)
+            old = {
+                "boxed": {"amount": None},
+                "given": [{"kind": "said", "words": None}],
+            }
+
+            report = _check_value(tmp_path, Bound, old)
+
+            assert "Said at given[] does not accept the stored fields ['words']" in (
+                _error(report)
+            )

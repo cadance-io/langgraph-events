@@ -229,12 +229,12 @@ def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Plac
     origin = typing.get_origin(annotation)
     args = typing.get_args(annotation)
     place: Place = Leaf()
-    if isinstance(annotation, typing.TypeAliasType) and annotation not in aliases:
-        with contextlib.suppress(NameError, TypeError, AttributeError):
-            value = annotationlib.call_evaluate_function(
-                annotation.evaluate_value, annotationlib.Format.FORWARDREF
-            )
-            return _place(value, aliases | {annotation})
+    alias = annotation if isinstance(annotation, typing.TypeAliasType) else origin
+    if isinstance(alias, typing.TypeAliasType) and alias not in aliases:
+        with contextlib.suppress(
+            NameError, TypeError, AttributeError, KeyError, ValueError
+        ):
+            return _place(_alias_value(alias, args), aliases | {alias})
     elif origin is typing.Annotated:
         return _place(args[0], aliases)
     elif origin is typing.Union:
@@ -250,6 +250,26 @@ def _place(annotation: object, aliases: frozenset[object] = frozenset()) -> Plac
     elif _holds_fields(annotation):
         place = Model(typing.cast("type", annotation))
     return place if _leads_to_fields(place) else _leaf(annotation)
+
+
+def _alias_value(alias: typing.TypeAliasType, args: tuple[object, ...]) -> object:
+    """The value of *alias*, with each type parameter bound to its argument
+    in *args*. A bare alias has no argument.
+
+    Raises:
+        KeyError: when the value holds a parameter that *args* does not bind.
+        ValueError: when *args* does not bind each parameter of *alias*.
+    """
+    value: Any = annotationlib.call_evaluate_function(
+        alias.evaluate_value, annotationlib.Format.FORWARDREF
+    )
+    if not args:
+        return value
+    bound = dict(zip(alias.__type_params__, args, strict=True))
+    if value in bound:
+        return bound[value]
+    params = getattr(value, "__parameters__", ())
+    return value[tuple(bound[p] for p in params)] if params else value
 
 
 def _leads_to_fields(place: Place) -> bool:
@@ -344,7 +364,8 @@ class ValueShape:
     def of(cls, value: type) -> tuple[ValueShape, tuple[str, ...]]:
         """The shape that the code stores for *value*, and each place whose
         fields it does not hold: a form that this module does not place, or
-        a place below the size limit of a template. A pydantic root model
+        a place below the size limit of a template. Each place is named
+        once, also when two options of a union hold it. A pydantic root model
         stores its root, with no field names, so its shape holds no field
         and its root is not verified."""
         if _is_root_model(value):
@@ -356,7 +377,9 @@ class ValueShape:
         for depth in (64, *range(8, -1, -1)):
             build = _Build(depth)
             with contextlib.suppress(_TooLargeError):
-                return cls.read(build.fields(value)), tuple(build.unverified)
+                return cls.read(build.fields(value)), tuple(
+                    dict.fromkeys(build.unverified)
+                )
         raise AssertionError("a build of depth zero has no size limit")
 
     @property
