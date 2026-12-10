@@ -20,7 +20,7 @@ from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import ExtRead
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde, StoredRead
     from langgraph_events.serde._values import ValueRead
@@ -165,36 +165,44 @@ def judge_values(
                 unjudged.append(loss)
             else:
                 lost.extend(loss)
-            raw.extend(r for v in read.records if (r := _raw_revive(v, fallback)))
+            raw.extend(_raw_revives(read, fallback))
             index -= len(read.records)
         elif isinstance(read, EventRead) and read.resolved in drop_identities:
             index -= read.nested
     return ValueJudgment(tuple(lost), tuple(unjudged), tuple(raw))
 
 
-def _raw_revive(
-    read: ValueRead, fallback: Callable[[int, bytes], Any]
-) -> RevivedRaw | None:
-    """How LangGraph revives the pydantic record of *read*, as in
-    ``langgraph.checkpoint.serde.jsonplus._create_msgpack_ext_hook``:
-    ``cls(**tup[2])``, and on any ``Exception`` ``cls.model_construct``.
-    ``None`` when the call accepts the fields. ``None`` also when LangGraph
-    does not return an instance of the class, for example for an unbound
-    name or a class that the allowlist blocks: ``_lost`` judges that raw
-    data. A stored name never triggers an import."""
-    record = read.record
-    if record.code not in (EXT_PYDANTIC_V1, EXT_PYDANTIC_V2):
-        return None
-    cls = getattr(sys.modules.get(record.module), record.name, None)
-    if not is_pydantic_model(cls):
-        return None
-    tup = ormsgpack.unpackb(
-        record.pack(), ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    cause = constructor_error(cls, tup[2])
-    if cause is None or not isinstance(fallback(record.code, record.pack()), cls):
-        return None
-    return RevivedRaw(Identity(*record.identity).label, cause)
+def _raw_revives(
+    ext: ExtRead, fallback: Callable[[int, bytes], Any]
+) -> Iterator[RevivedRaw]:
+    """Each pydantic value of *ext* that LangGraph builds with no validation.
+
+    LangGraph's own revive of a record decides first: the value that the
+    read returned for the outer record, and a call of *fallback* for each
+    record inside it. A class that it does not build, for example an
+    unbound name or a class that the allowlist blocks, gives raw data, and
+    ``_lost`` judges that. So no validator of such a class runs. For a
+    built class, the call ``cls(**tup[2])`` of
+    ``langgraph.checkpoint.serde.jsonplus._create_msgpack_ext_hook`` gives
+    the cause: on any ``Exception`` LangGraph builds the value with
+    ``model_construct``."""
+    for read in ext.records:
+        record = read.record
+        if record.code not in (EXT_PYDANTIC_V1, EXT_PYDANTIC_V2):
+            continue
+        revived = (
+            ext.value
+            if read is ext.records[-1]
+            else fallback(record.code, record.pack())
+        )
+        if not is_pydantic_model(type(revived)):
+            continue
+        tup = ormsgpack.unpackb(
+            record.pack(), ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
+        )
+        cause = constructor_error(type(revived), tup[2])
+        if cause is not None:
+            yield RevivedRaw(Identity(*record.identity).label, cause)
 
 
 def _lost(

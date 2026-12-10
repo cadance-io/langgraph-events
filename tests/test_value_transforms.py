@@ -817,6 +817,39 @@ class _Formatted(pydantic.BaseModel):
         return f"{amount:,}"
 
 
+_SPIED: list[int] = []
+
+
+class _Spied(pydantic.BaseModel):
+    """A class that records each run of its validator."""
+
+    total: int
+
+    @pydantic.field_validator("total", mode="before")
+    @classmethod
+    def _spy(cls, total: int) -> int:
+        _SPIED.append(total)
+        return total
+
+
+@pytest.fixture(autouse=True)
+def _no_spied_builds() -> Iterator[None]:
+    _SPIED.clear()
+    yield
+    _Spied.__name__ = "_Spied"
+
+
+def _remove_lazily(module: types.ModuleType) -> None:
+    """Remove ``V`` from *module*, whose ``__getattr__`` then raises
+    ``ImportError``, as a lazy import that fails."""
+    del module.V
+
+    def __getattr__(name: str) -> object:  # noqa: N807
+        raise ImportError(name)
+
+    module.__getattr__ = __getattr__  # type: ignore[method-assign]
+
+
 def describe_a_plan_of_a_pydantic_value():
     def when_valid_data_revives_raw_by_the_design_of_its_class():
         _cases = pytest.mark.parametrize(
@@ -995,6 +1028,59 @@ def describe_a_plan_of_a_pydantic_value():
 
             label = f"{temp_module.__name__}:V"
             assert (thread.values.raw, thread.values.lost) == ((), (label,))
+
+        def it_runs_no_validator_of_the_blocked_class(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+
+            _plan_value(temp_module, old(total=1), _Spied, allowed=None)
+
+            assert _SPIED == []
+
+        def it_is_a_class_that_langgraph_does_not_build(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+            stored = JsonPlusSerializer().dumps_typed(old(total=1))
+            _Spied.__name__ = "V"
+            _bind(temp_module, _Spied)
+
+            read = JsonPlusSerializer(allowed_msgpack_modules=None).loads_typed(stored)
+
+            assert (read, _SPIED) == ({"total": 1}, [])
+
+    def when_the_value_fits_its_class():
+        def it_builds_the_value_once_more_than_a_read(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+
+            _plan_value(temp_module, old(total=1), _Spied)
+
+            # One build for the read of the store, one for the judgment.
+            assert _SPIED == [1, 1]
+
+    def when_a_module_getattr_raises_for_the_stored_name():
+        def it_names_the_raw_data(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+
+            saver = MemorySaver()
+            saver.serde = NamespaceAwareSerde(events=[Holds])
+            graph = EventGraph([_on_holds], checkpointer=saver)
+            graph.invoke(Holds(value=old(total=1)), config=_cfg("t1"))
+            _remove_lazily(temp_module)
+
+            thread = graph.event_store.plan_rewrite(thread_ids=["t1"]).threads[0]
+
+            label = f"{temp_module.__name__}:V"
+            assert (thread.status, thread.values.lost) == ("unchanged", (label,))
+
+        def it_is_raw_data_for_langgraph(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+            stored = JsonPlusSerializer().dumps_typed(old(total=1))
+            _remove_lazily(temp_module)
+
+            assert JsonPlusSerializer().loads_typed(stored) == {"total": 1}
 
     def when_an_error_message_holds_a_stored_value():
         class V(pydantic.BaseModel):
