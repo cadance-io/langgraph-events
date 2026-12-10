@@ -127,10 +127,13 @@ class UnrevivedIdentity(NamedTuple):
     @staticmethod
     def causes(placeholders: Iterable[UnrevivedIdentity]) -> str:
         """Each distinct ``cause`` of *placeholders* as one sentence, in
-        read order."""
+        read order. A sentence holds the first line of the cause, cut to 200
+        characters, because a cause can hold stored data and the text goes
+        to a deploy log."""
+        lines = (p.cause.partition("\n")[0] for p in placeholders)
+        cut = (line if len(line) <= 200 else f"{line[:197]}..." for line in lines)
         return " ".join(
-            f"{cause.rstrip('.')}."
-            for cause in dict.fromkeys(p.cause for p in placeholders)
+            line if line.endswith(".") else f"{line}." for line in dict.fromkeys(cut)
         )
 
 

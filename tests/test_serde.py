@@ -4296,3 +4296,17 @@ def describe_pending_reducer_write():
             )
 
             assert JsonPlusSerializer().loads_typed(stored) is None
+
+
+def describe_UnrevivedIdentity():
+    def describe_causes():
+        def when_a_cause_spans_lines_or_is_long():
+            def it_gives_the_first_line_cut_to_200_characters():
+                placeholders = [
+                    UnrevivedIdentity("m", "A", "KeyError: 'k'\nthe stored fields"),
+                    UnrevivedIdentity("m", "B", "x" * 300),
+                ]
+
+                causes = UnrevivedIdentity.causes(placeholders)
+
+                assert causes == f"KeyError: 'k'. {'x' * 197}..."

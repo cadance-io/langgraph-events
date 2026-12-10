@@ -15,6 +15,7 @@ Each row is one breaking change.
 |---|---|---|
 | `baseline update` wrote version 6 over a file of version 1 to 5 with no question. The update recorded the value shapes of the code as the shapes that a release stored. So a value field that the same change changed was never judged | `baseline update` exits 2, and `update_baseline()` raises `ValueFieldsUnrecordedError`. The message names the command with `--no-value-change` and the call `update_baseline(target, no_value_change=True)`. The `baseline-stale` finding names both too | Run `baseline update --no-value-change` on code that moves no value class and changes no value field, or `update_baseline(target, no_value_change=True)`. Commit that baseline before you change a value field |
 | `NamespaceAwareSerde.value_shapes()` and `NamespaceAwareSerde.unverified_value_places()` returned the value shapes of the serde and each place that the gate cannot judge | Both methods are removed. No code of the library called them | Read `GateReport.unverified` from `check()`. The baseline file holds the shapes under `values` |
+| `UnrevivedIdentity` held `module` and `qualname` | It also holds a required `cause`, the error of the read. A call with two arguments or an unpacking into two names raises | Pass the cause, and unpack three names. A reason that names the causes gives the first line of each, cut to 200 characters |
 
 ### Added
 
