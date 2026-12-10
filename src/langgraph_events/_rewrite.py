@@ -847,9 +847,9 @@ def _invalid_model(
     on a validation error with ``model_construct``, which validates nothing.
     So a rewrite must not store an invalid model: once the migration that
     built it leaves the code, every read accepts it with no warning. A model
-    that the store already held is not checked: a valid model can fail the
-    rebuild from its dump, for example through an alias, and the rewrite
-    stores it unchanged. *path* is the event field that holds *value*.
+    that the store already held is not checked here. The plan judges it
+    first, with ``judge_values``. *path* is the event field that holds
+    *value*.
     *inside* is ``True`` below a value whose ``id()`` is in *built*.
     """
     inside = inside or id(value) in built
