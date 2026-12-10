@@ -27,7 +27,7 @@ from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from test_rewrite_store import _settled_drop_pair
 
-from langgraph_events import EventGraph, RewriteReport, ThreadRewrite
+from langgraph_events import EventGraph, RewriteReport, ThreadRewrite, ValueJudgment
 from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.serde.migrations import (
     BackupOutcome,
@@ -541,12 +541,18 @@ def describe_LiveSetOutcome():
         def when_a_pass_and_the_last_plan_name_damaged_values():
             def it_prints_each_distinct_line_once():
                 first = (
-                    ThreadRewrite("t1", "rewrite", lost_values=("m:A", "m:B")),
-                    ThreadRewrite("t2", "rewrite", lost_values=("m:C",)),
+                    ThreadRewrite(
+                        "t1", "rewrite", values=ValueJudgment(lost=("m:A", "m:B"))
+                    ),
+                    ThreadRewrite("t2", "rewrite", values=ValueJudgment(lost=("m:C",))),
                 )
                 last = (
-                    ThreadRewrite("t1", "unchanged", lost_values=("m:A",)),
-                    ThreadRewrite("t2", "unchanged", lost_values=("m:C",)),
+                    ThreadRewrite(
+                        "t1", "unchanged", values=ValueJudgment(lost=("m:A",))
+                    ),
+                    ThreadRewrite(
+                        "t2", "unchanged", values=ValueJudgment(lost=("m:C",))
+                    ),
                 )
                 outcome = LiveSetOutcome(
                     (RewriteReport(True, first),), RewriteReport(False, last)

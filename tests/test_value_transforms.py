@@ -556,7 +556,7 @@ def describe_the_rewrite():
             report = store.plan_rewrite(thread_ids=["t1"])
 
             assert report.threads[0].status == "refused"
-            assert [str(raw) for raw in report.threads[0].raw_revives] == [
+            assert [str(raw) for raw in report.threads[0].values.raw] == [
                 f"{_HERE}:Inner: amount: missing"
             ]
             assert (
@@ -571,7 +571,7 @@ def describe_the_rewrite():
 
             report = store.plan_rewrite(thread_ids=["t1"])
 
-            assert [(t.status, t.raw_revives) for t in report.threads] == [
+            assert [(t.status, t.values.raw) for t in report.threads] == [
                 ("unchanged", ())
             ]
 
@@ -940,7 +940,7 @@ def describe_a_plan_of_a_pydantic_value():
 
             thread = _plan_value(temp_module, live(amount=stored))
 
-            assert (thread.status, thread.raw_revives) == ("unchanged", ())
+            assert (thread.status, thread.values.raw) == ("unchanged", ())
 
     def when_a_before_validator_converts_the_old_fields():
         class V(pydantic.BaseModel):
@@ -967,7 +967,7 @@ def describe_a_plan_of_a_pydantic_value():
 
             thread = _plan_value(temp_module, V(count=3), Live)
 
-            assert (thread.status, thread.raw_revives) == ("unchanged", ())
+            assert (thread.status, thread.values.raw) == ("unchanged", ())
 
     def when_no_sample_covers_a_field_of_the_live_class():
         @pytest.mark.parametrize(
@@ -994,7 +994,7 @@ def describe_a_plan_of_a_pydantic_value():
             thread = _plan_value(temp_module, old(total=1), live, allowed=None)
 
             label = f"{temp_module.__name__}:V"
-            assert (thread.raw_revives, thread.lost_values) == ((), (label,))
+            assert (thread.values.raw, thread.values.lost) == ((), (label,))
 
     def when_an_error_message_holds_a_stored_value():
         class V(pydantic.BaseModel):

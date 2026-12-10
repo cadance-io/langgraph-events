@@ -20,7 +20,7 @@ from langgraph_events.serde._stored import is_pydantic_model
 from langgraph_events.serde._values import ExtRead
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from langgraph_events.serde._jsonplus import NamespaceAwareSerde, StoredRead
     from langgraph_events.serde._values import ValueRead
@@ -107,13 +107,40 @@ class UnjudgedLoss:
 
 @dataclass(frozen=True)
 class ValueJudgment:
-    """What the plan finds in the stored values of one decoded value."""
+    """What a rewrite plan finds in the stored values of a thread."""
 
     lost: tuple[str, ...] = ()
     """Each class label that a write removes or changes, and that does not
     revive alone."""
     unjudged: tuple[UnjudgedLoss, ...] = ()
+    """Each value whose loss no rule can judge."""
     raw: tuple[RevivedRaw, ...] = ()
+    """Each pydantic value that LangGraph builds with no validation."""
+
+    @classmethod
+    def merged(cls, judgments: Iterable[ValueJudgment]) -> ValueJudgment:
+        """The facts of each of *judgments*, each once, in read order."""
+        judgments = tuple(judgments)
+        return cls(
+            tuple(dict.fromkeys(x for j in judgments for x in j.lost)),
+            tuple(dict.fromkeys(x for j in judgments for x in j.unjudged)),
+            tuple(dict.fromkeys(x for j in judgments for x in j.raw)),
+        )
+
+    def lines(self, thread_id: str, *, refused: bool) -> tuple[str, ...]:
+        """The report lines of thread *thread_id*. A *refused* thread names
+        no lost or accepted raw value, because its reason states the
+        refusal. Each value that no rule judged is always named."""
+        lines = [f"  {thread_id}: not verified: {loss}" for loss in self.unjudged]
+        if refused:
+            return tuple(lines)
+        lines.extend(f"  {thread_id}: revives raw, accepted: {r}" for r in self.raw)
+        if self.lost:
+            lines.append(
+                f"  {thread_id}: reads as raw data: {', '.join(self.lost)}. To "
+                f"remove it, follow 'Removing a damaged value on purpose'."
+            )
+        return tuple(lines)
 
 
 def judge_values(

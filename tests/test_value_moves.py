@@ -44,6 +44,7 @@ from langgraph_events import (
     RewriteReport,
     ScalarReducer,
     ThreadRewrite,
+    ValueJudgment,
     on,
 )
 from langgraph_events.serde import (
@@ -810,7 +811,7 @@ def describe_rewrite_live_set():
             report = store.plan_rewrite(thread_ids=["t1"])
 
             assert [t.status for t in report.threads] == ["unchanged"]
-            assert report.threads[0].lost_values == (f"{_HERE}:Priority",)
+            assert report.threads[0].values.lost == (f"{_HERE}:Priority",)
 
         def when_a_subclass_instance_revives_beside_it():
             def it_names_only_the_lost_class(tmp_path: Path):
@@ -826,7 +827,7 @@ def describe_rewrite_live_set():
 
                 report = store.plan_rewrite(thread_ids=["t1"])
 
-                assert report.threads[0].lost_values == (f"{_HERE}:Base",)
+                assert report.threads[0].values.lost == (f"{_HERE}:Base",)
 
     def when_a_stored_identity_is_a_re_export():
         def _lost(saver_path: Path, record: Any) -> Any:
@@ -834,7 +835,7 @@ def describe_rewrite_live_set():
             _current_graph(saver).invoke(Started(), config=_cfg("t1"))
             _store_blob(saver, "t1", "ref", [record])
             store = _target(saver, saver_path / "b.json").build(saver).store
-            return store.plan_rewrite(thread_ids=["t1"]).threads[0].lost_values
+            return store.plan_rewrite(thread_ids=["t1"]).threads[0].values.lost
 
         def it_counts_the_exact_class_as_revived(
             tmp_path: Path, temp_module: types.ModuleType
@@ -871,7 +872,7 @@ def describe_rewrite_live_set():
 
                 thread = store.plan_rewrite(thread_ids=["t1"]).threads[0]
 
-                assert thread.lost_values == ()
+                assert thread.values.lost == ()
                 assert thread.value_lines == (
                     f"  t1: not verified: {temp_module.__name__}:Shape: a write "
                     f"of the revived value raises TypeError",
@@ -1477,7 +1478,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
         def it_plans_a_healthy_value(tmp_path: Path):
             thread = _value_thread(tmp_path, _ext(0, _HERE, "Priority", "low"))
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
         def it_plans_a_declared_move(tmp_path: Path):
             thread = _value_thread(tmp_path, _ext(1, _GONE, "Ref", [1, _moved()]))
@@ -1514,7 +1515,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
 
             thread = _value_thread(tmp_path, record)
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
         def it_does_not_flag_a_framework_re_export(tmp_path: Path):
             from ag_ui.core import Context
@@ -1526,7 +1527,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
 
             thread = _value_thread(tmp_path, record)
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
         def it_plans_a_nested_enum_that_its_model_restores(tmp_path: Path):
             record = _dumped(Card(priority=Priority.HIGH, ref_id=1))
@@ -1535,7 +1536,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
 
             thread = store.plan_rewrite(thread_ids=["t1"]).threads[0]
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_the_new_bytes_do_not_revive():
         def it_refuses_a_re_export_only_allowlist(
@@ -1635,7 +1636,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
             )
 
             assert thread.status == "rewrite"
-            assert thread.lost_values == (f"{_DEAD_MODULE}:Tone",)
+            assert thread.values.lost == (f"{_DEAD_MODULE}:Tone",)
 
     def when_a_lost_value_reads_as_none_beside_a_none_channel():
         def it_refuses_the_write(tmp_path: Path):
@@ -1915,7 +1916,7 @@ def describe_a_rewrite_that_would_remove_a_stored_class():
             thread = _log_store(saver, tmp_path).plan_rewrite(thread_ids=["t1"])
 
             assert thread.threads[0].status == "unchanged"
-            assert thread.threads[0].lost_values == (f"{_HERE}:Priority",)
+            assert thread.threads[0].values.lost == (f"{_HERE}:Priority",)
 
 
 class Painted(IntegrationEvent):
@@ -2005,7 +2006,7 @@ def describe_removing_a_damaged_value_on_purpose():
             values = tup.checkpoint["channel_values"]
             painted = next(e for e in values["events"] if isinstance(e, Painted))
             assert written.status == "rewrite"
-            assert (planned.status, planned.lost_values) == ("unchanged", ())
+            assert (planned.status, planned.values.lost) == ("unchanged", ())
             assert (painted.color, painted.note) == (None, "keep")
             assert values["latest_color"] == [None]
 
@@ -2135,7 +2136,7 @@ def describe_the_loss_test():
         def it_plans_a_rewrite(tmp_path: Path, build: Any):
             thread = _value_thread(tmp_path, _dumped(build()))
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_a_class_outside_the_client_does_not_revive():
         @pytest.mark.parametrize(
@@ -2159,7 +2160,7 @@ def describe_the_loss_test():
 
             thread = _value_thread(tmp_path, record)
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_a_class_defaults_a_deleted_member():
         @pytest.mark.parametrize(
@@ -2179,7 +2180,7 @@ def describe_the_loss_test():
         def it_refuses_the_thread(tmp_path: Path, record: ormsgpack.Ext):
             thread = _value_thread(tmp_path, record)
 
-            assert (thread.status, thread.lost_values) == (
+            assert (thread.status, thread.values.lost) == (
                 "refused",
                 (f"{_HERE}:Priority",),
             )
@@ -2212,7 +2213,7 @@ def describe_the_loss_test():
                 report = _log_store(saver, tmp_path).rewrite_store(thread_ids=["t1"])
 
                 thread = report.threads[0]
-                assert (thread.status, thread.lost_values) == (
+                assert (thread.status, thread.values.lost) == (
                     "refused",
                     (f"{temp_module.__name__}:Priority",),
                 )
@@ -2222,7 +2223,7 @@ def describe_the_loss_test():
         def it_plans_a_rewrite(tmp_path: Path):
             thread = _value_thread(tmp_path, _named(0, _HERE, "SelfHealing", "gone"))
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_a_framework_value_is_healthy():
         @pytest.mark.parametrize(
@@ -2256,7 +2257,7 @@ def describe_the_loss_test():
         def it_names_no_lost_value(tmp_path: Path, value: object):
             thread = _value_thread(tmp_path, _dumped(value))
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_langgraph_wrote_a_client_event_in_constructor_form():
         def it_plans_a_rewrite(tmp_path: Path):
@@ -2270,7 +2271,7 @@ def describe_the_loss_test():
                 _log_store(saver, tmp_path).plan_rewrite(thread_ids=["t1"]).threads[0]
             )
 
-            assert (thread.status, thread.lost_values) == ("rewrite", ())
+            assert (thread.status, thread.values.lost) == ("rewrite", ())
 
     def when_the_report_renders_a_refused_thread():
         def it_states_the_loss_once(tmp_path: Path):
@@ -2283,7 +2284,10 @@ def describe_the_loss_test():
 
         def it_prints_no_raw_data_line_for_a_name_outside_the_reason():
             thread = ThreadRewrite(
-                "t1", "refused", reason="history refused", lost_values=("m:Gone",)
+                "t1",
+                "refused",
+                reason="history refused",
+                values=ValueJudgment(lost=("m:Gone",)),
             )
 
             rendered = str(RewriteReport(applied=False, threads=(thread,)))
@@ -2392,7 +2396,7 @@ def describe_a_deleted_value_class():
                 final.build(saver)
                 .store.plan_rewrite(thread_ids=["t1"])
                 .threads[0]
-                .lost_values
+                .values.lost
                 == ()
             )
 

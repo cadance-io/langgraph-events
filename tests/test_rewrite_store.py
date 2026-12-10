@@ -42,6 +42,7 @@ from langgraph_events import (
     RewriteReport,
     SourceDropped,
     ThreadRewrite,
+    ValueJudgment,
     on,
 )
 from langgraph_events.serde import NamespaceAwareSerde, backfill, migrate_from
@@ -1512,6 +1513,15 @@ def describe_rewrite_store_refusals():
                 ("t-typo", "refused"),
             ]
             assert report.threads[1].reason == "no checkpoint for this thread id"
+
+        def it_does_not_judge_its_values():
+            saver = MemorySaver()
+            graph, _config, _old, _new = _renamed_history_pair(saver, "t1")
+
+            report = graph.event_store.plan_rewrite(thread_ids=["t1", "t-typo"])
+
+            assert report.threads[0].values == ValueJudgment()
+            assert report.threads[1].values is None
 
         async def it_reports_the_id_through_the_async_saver():
             saver = _AsyncOnlySaver()
