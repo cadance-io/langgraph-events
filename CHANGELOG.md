@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+A plan refuses a thread whose latest checkpoint holds a pydantic model, inside an event, that
+does not fit its class. Before, the plan checked only a model that a migration built.
+
+| Before | Now | Fix |
+|---|---|---|
+| LangGraph's reader revives a stored model whose fields do not fit its class with `model_construct`, which validates nothing. The plan read such a thread as `unchanged`, so `plan`, `rewrite` and the deploy step passed, and the app failed later on a missing field or a raw `dict` | `plan_rewrite()`, `rewrite_store()` and the `rewrite` command refuse the thread with `channel '<channel>' holds an invalid <model> in <event>.<field>: <error>. LangGraph revived the stored model with model_construct, ...`. The error names a missing required field, or the field value that is not of its declared type. A store that passed before can now exit 1 | Make the model class accept the stored fields, for example with a `model_validator(mode="before")` that maps the stored fields to the new shape, then rerun. A model that a migration built keeps its check |
+
+The check runs no validator, so a valid model that does not rebuild from its own dump, for
+example through a field alias, passes. It costs one `model_dump()` per model inside an event
+of each latest checkpoint, about 2 microseconds for a small model, with no store read.
+
 ## [0.58.0] - 2026-12-09
 
 ### Breaking

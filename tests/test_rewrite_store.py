@@ -109,6 +109,16 @@ class _NeedsContext(BaseModel):
         return value
 
 
+class _Detail(BaseModel):
+    kind: str
+
+
+class _Shaped(BaseModel):
+    """The live shape of a stored field model."""
+
+    detail: _Detail
+
+
 class _Again(IntegrationEvent):
     pass
 
@@ -1202,6 +1212,93 @@ def describe_rewrite_store_refusals():
             report = graph.event_store.rewrite_store(thread_ids=["t1"])
 
             assert [(t.status, t.reason) for t in report.threads] == [("rewrite", "")]
+
+    def when_the_store_holds_a_model_that_no_longer_fits_its_class():
+        # LangGraph revives such a model with ``model_construct``. No
+        # migration touches the thread, so the plan reads it with no rewrite.
+        def _stored(saver: MemorySaver, held: BaseModel) -> tuple[EventGraph, type]:
+            class _Holds(IntegrationEvent):
+                held: object = None
+
+            @on(Started)
+            def make(event: Started) -> _Holds:
+                return _Holds(held=held)
+
+            saver.serde = NamespaceAwareSerde(events=(Started, _Holds))
+            EventGraph([make], checkpointer=saver).invoke(
+                Started(data="x"), config=_cfg("t1")
+            )
+            return EventGraph([_completes], checkpointer=saver), _Holds
+
+        remedy = (
+            "LangGraph revived the stored model with model_construct, which "
+            "validates nothing, because the stored fields do not fit its class. "
+            "Make the class accept the stored fields, for example with a "
+            'model_validator(mode="before"), then rerun'
+        )
+
+        def with_a_required_field_the_store_does_not_hold():
+            def it_refuses_the_thread_and_names_the_field():
+                class _Shaped(BaseModel):  # the stored shape, before the move
+                    kind: str
+
+                saver = MemorySaver()
+                graph, holds = _stored(saver, _Shaped(kind="a"))
+
+                thread = _only(graph.event_store.plan_rewrite(thread_ids=["t1"]))
+
+                assert thread.reason == (
+                    f"channel 'events' holds an invalid _Shaped in "
+                    f"{holds.__qualname__}.held: required field 'detail' is "
+                    f"missing. {remedy}"
+                )
+
+        def with_a_field_that_holds_raw_data():
+            def it_refuses_the_thread_and_names_the_field():
+                class _Shaped(BaseModel):  # the stored shape, a plain dict
+                    detail: dict[str, str]
+
+                saver = MemorySaver()
+                graph, holds = _stored(saver, _Shaped(detail={"name": "a"}))
+
+                thread = _only(graph.event_store.plan_rewrite(thread_ids=["t1"]))
+
+                assert thread.reason.startswith(
+                    f"channel 'events' holds an invalid _Shaped in "
+                    f"{holds.__qualname__}.held: Pydantic serializer warnings: "
+                    f"PydanticSerializationUnexpectedValue(Expected `_Detail`"
+                )
+                assert thread.reason.endswith(f"]). {remedy}")
+
+    def when_the_store_holds_a_valid_model():
+        @pytest.mark.parametrize(
+            "model",
+            [
+                _Shaped(detail=_Detail(kind="a")),
+                _Aliased(X=1),
+                _ForbidComputed(a=1),
+                _Serialized(when=1),
+                _NeedsContext.model_validate({"a": 1}, context={"k": 1}),
+            ],
+            ids=type,
+        )
+        def it_plans_unchanged(model: BaseModel):
+            saver = MemorySaver()
+
+            class _Holds(IntegrationEvent):
+                held: object = None
+
+            @on(Started)
+            def make(event: Started) -> _Holds:
+                return _Holds(held=model)
+
+            saver.serde = NamespaceAwareSerde(events=(Started, _Holds))
+            graph = EventGraph([make], checkpointer=saver)
+            graph.invoke(Started(data="x"), config=_cfg("t1"))
+
+            [thread] = graph.event_store.plan_rewrite(thread_ids=["t1"]).threads
+
+            assert (thread.status, thread.reason) == ("unchanged", "")
 
     def when_a_class_stage_transform_does_not_settle():
         def it_refuses_the_thread_before_the_write():

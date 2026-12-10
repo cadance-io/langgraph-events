@@ -13,12 +13,15 @@ checkpoint the graph will store. It never touches a store.
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import BaseModel
+from pydantic_core import PydanticSerializationError
+
 from langgraph_events._causes import dropped, resolve
 from langgraph_events._event import Event, Resumed
 from langgraph_events._identity import Identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointTuple
 
@@ -333,7 +336,15 @@ def plan_thread(
         return ThreadRewrite(thread_id, "refused", pairs, dropped, reason, lost_values)
 
     pending = list(tup.pending_writes or ())
-    reason = _history_refusal(unresolved, values, pending)
+    built = frozenset(
+        id(value)
+        for read in reads
+        if not isinstance(read, ValueRead)
+        for value in read.built
+    )
+    reason = _history_refusal(unresolved, values, pending) or _stored_model_refusal(
+        values, built
+    )
     if reason is not None:
         return refused(reason)
     lost_values = _lost_names(reads, drop_identities)
@@ -347,12 +358,6 @@ def plan_thread(
     interrupt_writes = tuple(w for w in pending if w[1] == _INTERRUPT_CHANNEL)
     new_values, changed = _drop_from_log(values, drop)
     checkpoint = _copy_checkpoint(tup.checkpoint, new_values)
-    built = frozenset(
-        id(value)
-        for read in reads
-        if not isinstance(read, ValueRead)
-        for value in read.built
-    )
     moved = frozenset(
         id(value)
         for value, records in decoded
@@ -396,6 +401,48 @@ def _history_refusal(
             f"tombstone first"
         )
     return _entries_not_events(values) or _writes_not_events(pending)
+
+
+def _stored_model_refusal(values: dict[str, Any], built: frozenset[int]) -> str | None:
+    """Why a pydantic model that the store held, inside an event of
+    *values*, does not fit its class, or ``None``. A model that a migration
+    built is checked later, against the value that the rewrite stores."""
+    for channel, value in values.items():
+        for model, path, inside in _event_models(value, "", built, inside=False):
+            problem = None if inside else _unfit_model(model)
+            if problem is not None:
+                return (
+                    f"channel {channel!r} holds an invalid {type(model).__name__} "
+                    f"in {path}: {problem}. LangGraph revived the stored model "
+                    f"with model_construct, which validates nothing, because the "
+                    f"stored fields do not fit its class. Make the class accept "
+                    f"the stored fields, for example with a "
+                    f'model_validator(mode="before"), then rerun'
+                )
+    return None
+
+
+def _unfit_model(model: object) -> str | None:
+    """Why the fields of *model* do not fit its class, or ``None``.
+
+    LangGraph's reader calls ``model_construct`` when the constructor
+    refuses the stored fields. That call drops each stored field that the
+    class does not declare, leaves out each required field that the store
+    does not hold, and keeps each field value as stored, for example as a
+    ``dict``. So this reads the fields of the model, and runs no validator.
+    A valid model that does not rebuild from its own dump, for example
+    through a field alias, fits.
+    """
+    if not isinstance(model, BaseModel):
+        return None
+    for name, info in type(model).model_fields.items():
+        if info.is_required() and name not in model.__dict__:
+            return f"required field {name!r} is missing"
+    try:
+        model.model_dump(warnings="error")
+    except PydanticSerializationError as exc:
+        return " ".join(str(exc).split())
+    return None
 
 
 def _entries_not_events(values: dict[str, Any]) -> str | None:
@@ -806,22 +853,35 @@ def _invalid_model(
     on a validation error with ``model_construct``, which validates nothing.
     So a rewrite must not store an invalid model: once the migration that
     built it leaves the code, every read accepts it with no warning. A model
-    that the store already held is not checked: a valid model can fail the
-    rebuild from its dump, for example through an alias, and the rewrite
-    stores it unchanged. *path* is the event field that holds *value*.
-    *inside* is ``True`` below a value whose ``id()`` is in *built*.
+    that the store already held is checked by :func:`_unfit_model` on
+    every thread instead: a valid model can fail the rebuild from its dump, for example
+    through an alias, and the rewrite stores it unchanged.
     """
+    for model, model_path, model_inside in _event_models(
+        value, path, built, inside=inside
+    ):
+        if not model_inside:
+            continue
+        try:
+            type(model)(**model.model_dump())  # type: ignore[attr-defined]
+        except (ValueError, TypeError) as exc:
+            error = " ".join(str(exc).split())
+            return f"{type(model).__name__} in {model_path}: {error}"
+    return None
+
+
+def _event_models(
+    value: object, path: str, built: frozenset[int], *, inside: bool
+) -> Iterator[tuple[object, str, bool]]:
+    """Each pydantic model inside an event of *value*, as ``(model,
+    <event>.<field>, inside)``. *path* is the event field that holds
+    *value*. *inside* is ``True`` below a value whose ``id()`` is in
+    *built*. The walk does not enter a model."""
     inside = inside or id(value) in built
     dump = getattr(value, "model_dump", None)
     if path and not isinstance(value, type) and callable(dump):
-        if not inside:
-            return None
-        try:
-            type(value)(**dump())
-        except (ValueError, TypeError) as exc:
-            error = " ".join(str(exc).split())
-            return f"{type(value).__name__} in {path}: {error}"
-        return None
+        yield value, path, inside
+        return
     if isinstance(value, Event) and is_dataclass(value):
         children: Iterable[tuple[object, str]] = (
             (getattr(value, f.name), f"{type(value).__qualname__}.{f.name}")
@@ -832,9 +892,6 @@ def _invalid_model(
     elif isinstance(value, (list, tuple, set, frozenset)):
         children = ((item, path) for item in value)
     else:
-        return None
+        return
     for child, child_path in children:
-        problem = _invalid_model(child, child_path, built, inside=inside)
-        if problem is not None:
-            return problem
-    return None
+        yield from _event_models(child, child_path, built, inside=inside)
