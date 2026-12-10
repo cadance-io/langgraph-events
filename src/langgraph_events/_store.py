@@ -51,7 +51,7 @@ def _no_checkpoint(thread_id: str) -> ThreadRewrite:
     """A ``thread_ids`` entry the store does not hold. Reported, so a typo
     in an exported id list cannot vanish from the report."""
     return ThreadRewrite(
-        thread_id, "refused", reason="no checkpoint for this thread id"
+        thread_id, "refused", reason="no checkpoint for this thread id", values=None
     )
 
 

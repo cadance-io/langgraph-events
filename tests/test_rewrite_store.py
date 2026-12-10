@@ -1699,6 +1699,17 @@ def describe_rewrite_store_refusals():
 
 
 def describe_rewrite_report():
+    def describe_a_thread():
+        def when_its_values_are_not_given():
+            def it_raises():
+                with pytest.raises(TypeError, match="values"):
+                    ThreadRewrite("t1", "rewrite")  # type: ignore[call-arg]
+
+        def when_values_is_passed_by_position():
+            def it_raises():
+                with pytest.raises(TypeError, match="positional"):
+                    ThreadRewrite("t1", "rewrite", (), {}, "", None)  # type: ignore[call-arg, misc]
+
     def it_is_exported_at_the_top_level():
         saver = MemorySaver()
         graph, _config, _old, _new = _renamed_history_pair(saver, "t1")

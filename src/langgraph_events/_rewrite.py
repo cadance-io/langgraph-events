@@ -61,7 +61,8 @@ class ThreadRewrite:
     identity. ``reason`` says what to do when the status is
     ``"refused"``. ``values`` holds what the plan found in the stored
     values. It is ``None`` when the plan did not judge them: the store
-    holds no checkpoint, or the history refused the thread first.
+    holds no checkpoint, or the history refused the thread first. It is
+    required and keyword-only, so a caller states which of the two holds.
     """
 
     thread_id: str
@@ -69,7 +70,7 @@ class ThreadRewrite:
     migrated: tuple[tuple[str, str], ...] = ()
     dropped: dict[str, int] = field(default_factory=dict)
     reason: str = ""
-    values: ValueJudgment | None = None
+    values: ValueJudgment | None = field(kw_only=True)
 
     @property
     def dropped_label(self) -> str:
@@ -341,7 +342,7 @@ def plan_thread(
     def thread(
         status: RewriteStatus, judgment: ValueJudgment | None, reason: str = ""
     ) -> ThreadRewrite:
-        return ThreadRewrite(thread_id, status, pairs, dropped, reason, judgment)
+        return ThreadRewrite(thread_id, status, pairs, dropped, reason, values=judgment)
 
     pending = list(tup.pending_writes or ())
     reason = _history_refusal(unresolved, values, pending)

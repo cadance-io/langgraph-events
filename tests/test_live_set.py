@@ -646,7 +646,7 @@ def describe_LiveSetOutcome():
 
         def when_the_plans_accept_a_raw_revive():
             def it_keeps_the_accept_in_the_next_command():
-                last = (ThreadRewrite("t1", "rewrite"),)
+                last = (ThreadRewrite("t1", "rewrite", values=ValueJudgment()),)
                 outcome = LiveSetOutcome(
                     (), RewriteReport(False, last), accept_raw_revive=True
                 )
@@ -657,7 +657,9 @@ def describe_LiveSetOutcome():
 
             def with_an_accepted_verdict():
                 def it_names_both_words_in_the_head_and_the_next_command():
-                    report = RewriteReport(False, (ThreadRewrite("t1", "rewrite"),))
+                    report = RewriteReport(
+                        False, (ThreadRewrite("t1", "rewrite", values=ValueJudgment()),)
+                    )
                     outcome = LiveSetOutcome((report,), report, accept_raw_revive=True)
 
                     lines = outcome.render(
