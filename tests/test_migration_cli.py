@@ -32,6 +32,8 @@ from _migration_fixtures import (
     _target,
 )
 from conftest import Started
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import BaseModel, ConfigDict
 
 from langgraph_events import (
     DomainEvent,
@@ -1178,12 +1180,68 @@ def describe_rewrite_accept():
                     f"  Run: {_CLI} rewrite {spec} --apply --expect {releases.expect}",
                 ]
 
+    def when_a_value_revives_raw():
+        def _raw_target(tmp_path: Path) -> MigrationTarget:
+            saver = InMemorySaver()
+            graph = _raw_graph(saver)
+            graph.invoke(HoldsPair(pair=_StrictPair(t=(1, 2))), config=_cfg("t1"))
+            return MigrationTarget(
+                graph=_raw_graph,
+                baseline=tmp_path / "b.json",
+                store=lambda: contextlib.nullcontext(saver),
+                threads=lambda saver: ["t1"],
+            )
+
+        def it_exits_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+            code = _rewrite(_raw_target(tmp_path), monkeypatch, "--accept", "rewrite")
+
+            assert code == 1
+
+        def when_accept_also_names_raw_revive():
+            def it_exits_zero_and_names_the_value(
+                tmp_path: Path,
+                monkeypatch: pytest.MonkeyPatch,
+                capsys: pytest.CaptureFixture[str],
+            ):
+                target = _raw_target(tmp_path)
+                flags = ("--accept", "rewrite", "--accept", "raw-revive")
+
+                code = _rewrite(target, monkeypatch, *flags)
+
+                assert code == 0
+                assert capsys.readouterr().out == (
+                    "lge rewrite: clean (last plan: 1 thread, 0 rewrite, "
+                    "1 unchanged, 0 refused)\n"
+                    f"  t1: revives raw, accepted: {__name__}:_StrictPair: "
+                    f"t: tuple_type\n"
+                )
+
     def when_accept_is_not_a_state():
         def it_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
             code = main(["rewrite", "m:t", "--expect", "x", "--accept", "dirty"])
 
             assert code == 2
             assert "invalid choice: 'dirty'" in capsys.readouterr().err
+
+
+class _StrictPair(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    t: tuple[int, int]
+
+
+class HoldsPair(IntegrationEvent):
+    pair: _StrictPair | None = None
+
+
+@on(HoldsPair)
+def _on_pair(event: HoldsPair) -> None:
+    return None
+
+
+def _raw_graph(saver: BaseCheckpointSaver[Any]) -> EventGraph:
+    saver.serde = NamespaceAwareSerde(events=[HoldsPair])
+    return EventGraph([_on_pair], checkpointer=saver)
 
 
 def describe_backup_command():

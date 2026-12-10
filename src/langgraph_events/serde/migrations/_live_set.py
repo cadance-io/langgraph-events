@@ -80,6 +80,11 @@ class Verdict(enum.Enum):
         return self.value
 
 
+RAW_REVIVE = "raw-revive"
+"""The ``--accept`` word that accepts a pydantic value that LangGraph builds
+with no validation."""
+
+
 def _verdict_of(status: RewriteStatus) -> Verdict:
     if status == "unchanged":
         return Verdict.CLEAN
@@ -91,10 +96,12 @@ class LiveSetOutcome:
     """Every apply pass and the last plan.
 
     Each report holds one ``ThreadRewrite`` per thread.
+    *accept_raw_revive* is the flag that each plan ran with.
     """
 
     passes: tuple[RewriteReport, ...]
     final: RewriteReport
+    accept_raw_revive: bool = False
 
     @property
     def verdict(self) -> Verdict:
@@ -168,7 +175,10 @@ class LiveSetOutcome:
                 lines.append(
                     f"  The store did not settle after {len(self.passes)} {noun}."
                 )
-            lines.append(f"  Run: {invocation.rewrite(expect, apply=True)}")
+            command = invocation.rewrite(
+                expect, apply=True, accept_raw_revive=self.accept_raw_revive
+            )
+            lines.append(f"  Run: {command}")
             if self.final.refused:
                 lines.append(
                     "  The rewrite skips each refused thread. Do the action that "
@@ -184,6 +194,7 @@ def rewrite_live_set(
     apply: bool,
     passes: int = 3,
     log: TextIO | None = None,
+    accept_raw_revive: bool = False,
 ) -> LiveSetOutcome | WrongRelease:
     """Rewrite the latest root checkpoint of every thread in the store of
     *target*, then plan again.
@@ -201,6 +212,8 @@ def rewrite_live_set(
 
     Each plan reports a stored instance of a class in ``drop`` of *target*
     as a rewrite, and each apply pass drops it. See :class:`MigrationTarget`.
+    *accept_raw_revive* goes to each plan and each pass. See
+    :meth:`EventStore.plan_rewrite`.
 
     Raises:
         ValueError: when *passes* is below 1, or when the graph cannot be
@@ -224,8 +237,12 @@ def rewrite_live_set(
     out = sys.stderr if log is None else log
     with target.open_store() as saver:
         store = _same_serde(target.build(saver), running)
-        plan_rewrite = functools.partial(store.plan_rewrite, drop=target.drop)
-        rewrite_store = functools.partial(store.rewrite_store, drop=target.drop)
+        plan_rewrite = functools.partial(
+            store.plan_rewrite, drop=target.drop, accept_raw_revive=accept_raw_revive
+        )
+        rewrite_store = functools.partial(
+            store.rewrite_store, drop=target.drop, accept_raw_revive=accept_raw_revive
+        )
 
         def plan() -> RewriteReport:
             return plan_rewrite(thread_ids=target.thread_ids(saver))
@@ -237,7 +254,7 @@ def rewrite_live_set(
             reports.append(report)
             out.write(f"pass {len(reports)}: {report}\n")
             final = plan()
-    return LiveSetOutcome(tuple(reports), final)
+    return LiveSetOutcome(tuple(reports), final, accept_raw_revive)
 
 
 def _same_serde(live: Snapshot, code: MigrationSet) -> EventStore:

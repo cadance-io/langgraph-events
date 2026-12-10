@@ -91,10 +91,14 @@ class Invocation:
             return f"{command} --previous {shlex.quote(self.previous)}"
         return command
 
-    def rewrite(self, expect: str, *, apply: bool = False) -> str:
-        """The ``rewrite`` command. *apply* asks for ``--apply``."""
+    def rewrite(
+        self, expect: str, *, apply: bool = False, accept_raw_revive: bool = False
+    ) -> str:
+        """The ``rewrite`` command. *apply* asks for ``--apply``.
+        *accept_raw_revive* adds ``--accept raw-revive``."""
         flag = " --apply" if apply else ""
-        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}"
+        accept = " --accept raw-revive" if accept_raw_revive else ""
+        return f"{PROGRAM} rewrite {self.target}{flag} --expect {expect}{accept}"
 
 
 class PreviousRequiredError(ValueError):

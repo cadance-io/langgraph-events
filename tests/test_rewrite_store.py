@@ -1166,7 +1166,8 @@ def describe_rewrite_store_refusals():
 
     def when_a_stored_model_does_not_rebuild_from_its_dump():
         # LangGraph revives such a model with ``model_construct``. No
-        # migration built it, so the rewrite stores what the store holds.
+        # migration built it, so an accepted rewrite stores what the store
+        # holds.
         @pytest.mark.parametrize(
             "model",
             [
@@ -1199,8 +1200,12 @@ def describe_rewrite_store_refusals():
             saver.serde = NamespaceAwareSerde(events=(Started, _New))
             graph = EventGraph([_completes], checkpointer=saver)
 
-            report = graph.event_store.rewrite_store(thread_ids=["t1"])
+            refused = graph.event_store.rewrite_store(thread_ids=["t1"])
+            report = graph.event_store.rewrite_store(
+                thread_ids=["t1"], accept_raw_revive=True
+            )
 
+            assert "revives raw" in refused.threads[0].reason
             assert [(t.status, t.reason) for t in report.threads] == [("rewrite", "")]
 
     def when_a_class_stage_transform_does_not_settle():

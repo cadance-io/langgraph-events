@@ -561,6 +561,17 @@ def describe_LiveSetOutcome():
                     f"  t1: reads as raw data: m:A. {remedy}",
                 ]
 
+        def when_the_plans_accept_a_raw_revive():
+            def it_keeps_the_accept_in_the_next_command():
+                last = (ThreadRewrite("t1", "rewrite"),)
+                outcome = LiveSetOutcome(
+                    (), RewriteReport(False, last), accept_raw_revive=True
+                )
+
+                lines = outcome.render(Invocation("app:target"), "fp").splitlines()
+
+                assert lines[-1].endswith("--apply --expect fp --accept raw-revive")
+
     def describe_accepted():
         def when_the_verdict_is_rewrite():
             def it_accepts_rewrite_and_refused_only(tmp_path: Path):

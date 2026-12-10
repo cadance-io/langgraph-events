@@ -851,8 +851,10 @@ def describe_rewrite_live_set():
 
                 assert _lost(tmp_path, record) == (f"{temp_module.__name__}:Priority",)
 
-        def when_the_read_gives_another_class():
-            def it_stays_lost(tmp_path: Path, temp_module: types.ModuleType):
+        def when_the_read_gives_a_class_that_no_write_can_store():
+            def it_names_the_value_as_not_verified(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
                 class Built:
                     pass
 
@@ -862,8 +864,18 @@ def describe_rewrite_live_set():
 
                 temp_module.Shape = Shape  # type: ignore[attr-defined]
                 record = _ext(2, temp_module.__name__, "Shape", {})
+                saver = MemorySaver()
+                _current_graph(saver).invoke(Started(), config=_cfg("t1"))
+                _store_blob(saver, "t1", "ref", [record])
+                store = _target(saver, tmp_path / "b.json").build(saver).store
 
-                assert _lost(tmp_path, record) == (f"{temp_module.__name__}:Shape",)
+                thread = store.plan_rewrite(thread_ids=["t1"]).threads[0]
+
+                assert thread.lost_values == ()
+                assert thread.value_lines == (
+                    f"  t1: not verified: {temp_module.__name__}:Shape: a write "
+                    f"of the revived value raises TypeError",
+                )
 
         def when_the_name_is_bound_to_a_builtin():
             def it_stays_lost(tmp_path: Path, temp_module: types.ModuleType):

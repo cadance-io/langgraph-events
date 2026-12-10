@@ -790,6 +790,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Report what :meth:`rewrite_store` would do. Writes nothing.
 
@@ -811,6 +812,11 @@ class EventStore:
         checkpoint namespace is read, because an ``EventGraph`` runs only at
         the root of a thread.
 
+        A pydantic value whose class refuses its stored fields refuses its
+        thread, because LangGraph then builds it with no validation. With
+        ``accept_raw_revive=True``, such a value does not refuse its thread,
+        and the report names it.
+
         Raises ``ValueError`` without a
         :class:`~langgraph_events.serde.NamespaceAwareSerde`, under
         ``legacy_write=True``, or for a ``drop`` class the serde cannot
@@ -822,6 +828,7 @@ class EventStore:
             apply=False,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     def rewrite_store(
@@ -829,6 +836,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Rewrite the latest checkpoint of each thread in *thread_ids*
         under the live migration table, and drop the stored events
@@ -865,6 +873,7 @@ class EventStore:
             apply=True,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     def _write_plan(
@@ -916,9 +925,10 @@ class EventStore:
         apply: bool,
         drop: Iterable[type[Event]],
         thread_ids: Iterable[str],
+        accept_raw_revive: bool,
     ) -> RewriteReport:
         ids = _explicit_thread_ids(method, thread_ids)
-        serde, plan = self._prepare_rewrite(method, drop)
+        serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
         for tid in ids:
             cfg = self._thread_config(tid)
@@ -932,7 +942,7 @@ class EventStore:
         return RewriteReport(applied=apply, threads=tuple(results))
 
     def _prepare_rewrite(
-        self, method: str, drop: Iterable[type[Event]]
+        self, method: str, drop: Iterable[type[Event]], accept_raw_revive: bool
     ) -> tuple[NamespaceAwareSerde, _PlanThread]:
         """Shared preconditions of the rewrite walk. Returns the serde
         and the planner bound to this graph's serde, drop classes and
@@ -950,6 +960,7 @@ class EventStore:
             serde=serde,
             drop=validate_drop(serde, drop, method),
             next_version=saver.get_next_version,
+            accept_raw_revive=accept_raw_revive,
         )
         return serde, plan
 
@@ -958,6 +969,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Async version of :meth:`plan_rewrite`. Writes nothing."""
         return await self._arewrite_walk(
@@ -965,6 +977,7 @@ class EventStore:
             apply=False,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     async def arewrite_store(
@@ -972,6 +985,7 @@ class EventStore:
         *,
         drop: Iterable[type[Event]] = (),
         thread_ids: Iterable[str],
+        accept_raw_revive: bool = False,
     ) -> RewriteReport:
         """Async version of :meth:`rewrite_store`."""
         return await self._arewrite_walk(
@@ -979,6 +993,7 @@ class EventStore:
             apply=True,
             drop=drop,
             thread_ids=thread_ids,
+            accept_raw_revive=accept_raw_revive,
         )
 
     async def _arewrite_walk(
@@ -988,11 +1003,12 @@ class EventStore:
         apply: bool,
         drop: Iterable[type[Event]],
         thread_ids: Iterable[str],
+        accept_raw_revive: bool,
     ) -> RewriteReport:
         """Async sibling of :meth:`_rewrite_walk`, via ``aget_tuple``,
         ``aput`` and ``aput_writes``."""
         ids = _explicit_thread_ids(method, thread_ids)
-        serde, plan = self._prepare_rewrite(method, drop)
+        serde, plan = self._prepare_rewrite(method, drop, accept_raw_revive)
         results: list[ThreadRewrite] = []
         for tid in ids:
             cfg = self._thread_config(tid)

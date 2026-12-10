@@ -406,7 +406,6 @@ def _make_ext_hook(
     values: ValueReader,
     unresolved: list[UnrevivedIdentity] | None = None,
     reads: list[StoredRead] | None = None,
-    encode: Callable[[object], tuple[str, bytes]] | None = None,
 ) -> Callable[[int, bytes], Any]:
     """Build an ext-hook that records revival errors into *errors*.
 
@@ -444,7 +443,7 @@ def _make_ext_hook(
     no *reads*, its hook is *fallback* itself.
     """
 
-    read_value = values.hook(fallback, reads, encode)
+    read_value = values.hook(fallback, reads)
 
     def _failed(exc: ValueReadError, remedy: str) -> object:
         if unresolved is not None:
@@ -973,7 +972,6 @@ class NamespaceAwareSerde(JsonPlusSerializer):
                     values=self._value_reader,
                     unresolved=self._unresolved,
                     reads=self._reads,
-                    encode=self.dumps_typed if self._decoded is not None else None,
                 ),
                 option=ormsgpack.OPT_NON_STR_KEYS,
             )

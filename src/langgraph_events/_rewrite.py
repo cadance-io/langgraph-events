@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.base import ChannelVersions, Checkpoint, CheckpointTuple
 
     from langgraph_events._causes import CauseEntry
+    from langgraph_events._revival import RevivedRaw, UnjudgedLoss, ValueJudgment
     from langgraph_events.serde._jsonplus import (
         DecodedValue,
         NamespaceAwareSerde,
@@ -57,10 +58,11 @@ class ThreadRewrite:
     order. ``dropped`` counts the stored events ``drop`` removed, per
     identity. ``reason`` says what to do when the status is
     ``"refused"``. ``lost_values`` names each value class that a
-    re-encode of its stored value removes. ``unfit_values`` names each
-    pydantic value class whose stored fields its class refuses. Such a
-    value refuses its thread. A thread that history refuses is not judged,
-    so both are empty.
+    re-encode of its stored value removes. ``raw_revives`` holds each
+    pydantic value that LangGraph builds with no validation. Such a value
+    refuses its thread, unless the caller accepts it. ``unverified`` holds
+    each stored value whose loss no rule can judge. A thread that history
+    refuses is not judged, so the three are empty.
     """
 
     thread_id: str
@@ -69,7 +71,8 @@ class ThreadRewrite:
     dropped: dict[str, int] = field(default_factory=dict)
     reason: str = ""
     lost_values: tuple[str, ...] = ()
-    unfit_values: tuple[str, ...] = ()
+    raw_revives: tuple[RevivedRaw, ...] = ()
+    unverified: tuple[UnjudgedLoss, ...] = ()
 
     @property
     def dropped_label(self) -> str:
@@ -92,15 +95,25 @@ class ThreadRewrite:
 
     @property
     def value_lines(self) -> tuple[str, ...]:
-        """The report line of the lost values. A refused thread has none,
-        because its ``reason`` states the refusal."""
-        if self.status == "refused" or not self.lost_values:
-            return ()
-        return (
-            f"  {self.thread_id}: reads as raw data: "
-            f"{', '.join(self.lost_values)}. To remove it, follow 'Removing "
-            f"a damaged value on purpose'.",
+        """The report lines of the damaged values. A refused thread names
+        no lost or accepted raw value, because its ``reason`` states the
+        refusal. Each value that no rule judged is always named."""
+        lines = [
+            f"  {self.thread_id}: not verified: {loss}" for loss in self.unverified
+        ]
+        if self.status == "refused":
+            return tuple(lines)
+        lines.extend(
+            f"  {self.thread_id}: revives raw, accepted: {raw}"
+            for raw in self.raw_revives
         )
+        if self.lost_values:
+            lines.append(
+                f"  {self.thread_id}: reads as raw data: "
+                f"{', '.join(self.lost_values)}. To remove it, follow 'Removing "
+                f"a damaged value on purpose'."
+            )
+        return tuple(lines)
 
 
 @dataclass(frozen=True)
@@ -200,47 +213,21 @@ def _migrated_pairs(reads: Sequence[StoredRead]) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _damaged_names(
-    records: Sequence[StoredRead], drop_identities: set[tuple[str, str]]
-) -> tuple[tuple[str, ...], dict[str, str]]:
-    """Each class name that a write removes from *records*, before any
-    migration, and each pydantic class whose stored fields its class
-    refuses, with the first reason. A record inside an event of ``drop``
-    does not count."""
-    from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
-
-    lost: list[tuple[str, str]] = []
-    unfit: list[tuple[str, str]] = []
-    skip = 0
-    for read in reversed(records):
-        if skip:
-            skip -= 1
-        elif isinstance(read, ValueRead):
-            lost.extend(read.lost)
-            unfit.extend(
-                [(Identity(*read.resolved).label, read.unfit)] if read.unfit else []
-            )
-        elif read.resolved in drop_identities:
-            skip = read.nested
-    reasons: dict[str, str] = {}
-    for label, reason in reversed(unfit):
-        reasons.setdefault(label, reason)
-    return tuple(dict.fromkeys(Identity(*i).label for i in lost)), reasons
+def _labels(lost: Iterable[tuple[str, ...]]) -> tuple[str, ...]:
+    """Each label of *lost*, once, in read order."""
+    return tuple(dict.fromkeys(label for labels in lost for label in labels))
 
 
-def _records_of(
-    value: object, decoded: Sequence[DecodedValue]
-) -> list[StoredRead] | None:
-    """The reads of each decode that returned *value*, or ``None`` when the
-    serde did not decode it. ``None`` is one object, so several decodes can
-    return it."""
-    found = [records for result, records in decoded if result is value]
-    return [read for records in found for read in records] if found else None
+def _of_decode[T](value: object, decoded: Sequence[tuple[object, T]]) -> list[T] | None:
+    """What *decoded* holds for each decode that returned *value*, or
+    ``None`` when the serde did not decode it. ``None`` is one object, so
+    several decodes can return it."""
+    found = [item for result, item in decoded if result is value]
+    return found or None
 
 
 def _written_loss(
-    decoded: Sequence[DecodedValue],
-    drop_identities: set[tuple[str, str]],
+    judged: Sequence[tuple[object, ValueJudgment]],
     values: dict[str, Any],
     written_channels: Iterable[str],
     interrupt_writes: Sequence[tuple[str, str, Any]],
@@ -252,17 +239,17 @@ def _written_loss(
     written value that the serde did not decode is refused.
     """
     places = [(f"channel {c!r}", values[c]) for c in written_channels]
-    for value, _records in decoded:
+    for value, _judgment in judged:
         if isinstance(value, dict) and value.get("channel_values") is values:
             places = [("the stored checkpoint", value)]
     pending = [(f"the pending {w[1]} write", w[2]) for w in interrupt_writes]
     for place, value in [*places, *pending]:
-        records = _records_of(value, decoded)
-        if records is None:
+        judgments = _of_decode(value, judged)
+        if judgments is None:
             if isinstance(value, (str, int, float, type(None))):
                 continue
             return f"get_tuple() returned {place} as a copy, so no check can run"
-        labels, _unfit = _damaged_names(records, drop_identities)
+        labels = _labels(j.lost for j in judgments)
         if labels:
             return (
                 f"{', '.join(labels)} in {place} reads back as raw data, so the "
@@ -333,9 +320,12 @@ def plan_thread(
     serde: NamespaceAwareSerde,
     drop: tuple[type[Event], ...],
     next_version: Callable[[Any, None], Any],
+    accept_raw_revive: bool,
 ) -> ThreadRewrite | RewritePlan:
     """Decide what to do with one thread, and build the checkpoint to
-    store when the answer is ``"rewrite"``.
+    store when the answer is ``"rewrite"``. A pydantic value that LangGraph
+    builds with no validation refuses the thread, unless
+    *accept_raw_revive*.
 
     *tup* was read inside ``serde.tolerate_unresolved()`` and
     ``serde.record_reads(decoded)``; *unresolved* and *decoded* are those
@@ -344,45 +334,47 @@ def plan_thread(
     exactly, not the class hierarchy: the rule ``validate_drop`` and the
     byte scan apply.
     """
+    from langgraph_events._revival import judge_values  # noqa: PLC0415
     from langgraph_events.serde._values import ValueRead  # noqa: PLC0415
 
     reads = [record for _value, records in decoded for record in records]
     pairs = _migrated_pairs(reads)
-    lost_values: tuple[str, ...] = ()
-    unfit_values: tuple[str, ...] = ()
+    judgment = ThreadRewrite(thread_id, "refused")
     values: dict[str, Any] = tup.checkpoint["channel_values"]
     dropped = _count_drops(values, drop)
     drop_identities = {(cls.__module__, cls.__qualname__) for cls in drop}
     present = any(read.resolved in drop_identities for read in reads)
 
     def refused(reason: str) -> ThreadRewrite:
-        return ThreadRewrite(
-            thread_id, "refused", pairs, dropped, reason, lost_values, unfit_values
-        )
+        return replace(judgment, migrated=pairs, dropped=dropped, reason=reason)
 
     pending = list(tup.pending_writes or ())
     reason = _history_refusal(unresolved, values, pending)
     if reason is not None:
         return refused(reason)
-    lost_values, unfit = _damaged_names(reads, drop_identities)
-    unfit_values = tuple(unfit)
-    if unfit:
+    judged = [
+        (value, judge_values(records, serde, drop_identities))
+        for value, records in decoded
+    ]
+    judgment = ThreadRewrite(
+        thread_id,
+        "refused",
+        lost_values=_labels(j.lost for _v, j in judged),
+        raw_revives=tuple(dict.fromkeys(r for _v, j in judged for r in j.raw)),
+        unverified=tuple(dict.fromkeys(u for _v, j in judged for u in j.unjudged)),
+    )
+    if judgment.raw_revives and not accept_raw_revive:
         return refused(
-            "; ".join(
-                f"{label} does not fit its live class: {reason}"
-                for label, reason in unfit.items()
-            )
-            + ". LangGraph builds it with no validation, so its fields hold raw "
-            "data. Add or fix @transform_fields on the class, then rerun. See "
+            "; ".join(f"{raw} revives raw" for raw in judgment.raw_revives)
+            + ". LangGraph's constructor refuses the stored fields, so LangGraph "
+            "builds the value with model_construct and no validation. If the "
+            "stored shape is old, add or fix @transform_fields on the class, "
+            "then rerun. If the class revives raw by its own design, fix the "
+            "class, or pass --accept raw-revive (accept_raw_revive=True). See "
             "'Reshaping the fields of a value class' in docs/event-migrations.md"
         )
     if not pairs and not dropped and not present:
-        return ThreadRewrite(
-            thread_id,
-            "unchanged",
-            lost_values=lost_values,
-            unfit_values=unfit_values,
-        )
+        return replace(judgment, status="unchanged")
 
     reason = _pending_refusal(pending, values, drop, decoded)
     if reason is not None:
@@ -412,20 +404,11 @@ def plan_thread(
         moved,
         next_version,
     )
-    reason = reason or _written_loss(
-        decoded, drop_identities, values, new_versions, interrupt_writes
-    )
+    reason = reason or _written_loss(judged, values, new_versions, interrupt_writes)
     if reason is not None:
         return refused(reason)
     return RewritePlan(
-        ThreadRewrite(
-            thread_id,
-            "rewrite",
-            pairs,
-            dropped,
-            lost_values=lost_values,
-            unfit_values=unfit_values,
-        ),
+        replace(judgment, status="rewrite", migrated=pairs, dropped=dropped),
         checkpoint=checkpoint,
         new_versions=new_versions,
         interrupt_writes=interrupt_writes,
@@ -558,8 +541,8 @@ def _pending_refusal(
         if channel == _INTERRUPT_CHANNEL:
             continue
         where = f"thread has a completed task write on task {task_id!r} in"
-        records = _records_of(value, decoded)
-        if records is None:
+        found = _of_decode(value, decoded)
+        if found is None:
             return (
                 f"{where} channel {channel!r} that get_tuple() of the "
                 f"checkpointer returns as another object than the one that its "
@@ -567,6 +550,7 @@ def _pending_refusal(
                 f"read it; {remedy}. To let the rewrite read such a write, make "
                 f"get_tuple() return the write values that the serde decoded"
             )
+        records = [read for reads in found for read in reads]
         problem = _write_problem(channel, value, records, drop, shifts=shifts)
         if problem is not None:
             return f"{where} channel {channel!r} that {problem}; {remedy}"

@@ -27,7 +27,7 @@ import ormsgpack
 import pydantic
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.serde.jsonplus import _option
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer, _option
 
 from langgraph_events import EventGraph, IntegrationEvent, on
 from langgraph_events.serde import (
@@ -555,10 +555,11 @@ def describe_the_rewrite():
             report = store.plan_rewrite(thread_ids=["t1"])
 
             assert report.threads[0].status == "refused"
-            assert report.threads[0].unfit_values == (f"{_HERE}:Inner",)
+            assert [str(raw) for raw in report.threads[0].raw_revives] == [
+                f"{_HERE}:Inner: amount: missing"
+            ]
             assert (
-                f"  t1: refused, {_HERE}:Inner does not fit its live class: "
-                f"amount: Field required."
+                f"  t1: refused, {_HERE}:Inner: amount: missing revives raw. "
             ) in str(report)
 
     def when_the_current_release_wrote_the_value():
@@ -569,7 +570,7 @@ def describe_the_rewrite():
 
             report = store.plan_rewrite(thread_ids=["t1"])
 
-            assert [(t.status, t.unfit_values) for t in report.threads] == [
+            assert [(t.status, t.raw_revives) for t in report.threads] == [
                 ("unchanged", ())
             ]
 
@@ -738,39 +739,244 @@ def describe_an_event_transform_that_only_retypes_a_field():
         assert any(read.touched for read in reads)
 
 
-_BUILDS: list[int] = []
+class Holds(IntegrationEvent):
+    value: Any = None
 
 
-class Counted(pydantic.BaseModel):
-    value: int
-
-    @pydantic.model_validator(mode="after")
-    def _count(self) -> Counted:
-        _BUILDS.append(self.value)
-        return self
-
-
-class Tallied(IntegrationEvent):
-    counted: Counted | None = None
-
-
-@on(Tallied)
-def _on_tallied(event: Tallied) -> None:
+@on(Holds)
+def _on_holds(event: Holds) -> None:
     return None
 
 
+def _plan_value(
+    module: types.ModuleType,
+    stored: pydantic.BaseModel,
+    live: type | None = None,
+    *,
+    accept_raw_revive: bool = False,
+    allowed: Any = True,
+) -> Any:
+    """Store *stored* through a real run, put *live* under its name, and
+    plan the thread with *allowed* as the allowlist."""
+    saver = MemorySaver()
+    saver.serde = NamespaceAwareSerde(events=[Holds])
+    EventGraph([_on_holds], checkpointer=saver).invoke(
+        Holds(value=stored), config=_cfg("t1")
+    )
+    saver.serde = NamespaceAwareSerde(events=[Holds], allowed_msgpack_modules=allowed)
+    graph = EventGraph([_on_holds], checkpointer=saver)
+    if live is not None:
+        live.__name__ = type(stored).__name__
+        _bind(module, live)
+    report = graph.event_store.plan_rewrite(
+        thread_ids=["t1"], accept_raw_revive=accept_raw_revive
+    )
+    return report.threads[0]
+
+
+def _constructed(
+    monkeypatch: pytest.MonkeyPatch, module: types.ModuleType, stored: Any
+) -> list[str]:
+    """The class names that LangGraph's own read builds with
+    ``model_construct`` for the stored *stored*."""
+    built: list[str] = []
+    for cls in {type(stored), getattr(module, type(stored).__name__)}:
+        original = cls.model_construct
+
+        def spy(cls: Any, *args: Any, _original: Any = original, **kw: Any) -> Any:
+            built.append(cls.__name__)
+            return _original(*args, **kw)
+
+        monkeypatch.setattr(cls, "model_construct", classmethod(spy))
+    serde = JsonPlusSerializer()
+    serde.loads_typed(serde.dumps_typed(stored))
+    return built
+
+
+class _StrictTuple(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+
+    t: tuple[int, int]
+
+
+class _Formatted(pydantic.BaseModel):
+    amount: int
+
+    @pydantic.field_serializer("amount")
+    def _commas(self, amount: int) -> str:
+        return f"{amount:,}"
+
+
 def describe_a_plan_of_a_pydantic_value():
-    def it_builds_the_value_once_more_than_the_read():
-        saver = MemorySaver()
-        saver.serde = NamespaceAwareSerde(events=[Tallied])
-        graph = EventGraph([_on_tallied], checkpointer=saver)
-        graph.invoke(Tallied(counted=Counted(value=7)), config=_cfg("t1"))
-        graph.event_store.plan_rewrite(thread_ids=["t1"])
-        _BUILDS.clear()
+    def when_valid_data_revives_raw_by_the_design_of_its_class():
+        _cases = pytest.mark.parametrize(
+            ("stored", "cause"),
+            [
+                (_StrictTuple(t=(1, 2)), "t: tuple_type"),
+                (_Formatted(amount=1000), "amount: int_parsing"),
+            ],
+            ids=type,
+        )
 
-        graph.event_store.plan_rewrite(thread_ids=["t1"])
+        @_cases
+        def it_is_what_langgraph_builds_with_model_construct(
+            temp_module: types.ModuleType,
+            monkeypatch: pytest.MonkeyPatch,
+            stored: pydantic.BaseModel,
+            cause: str,
+        ):
+            _bind(temp_module, type(stored))
 
-        assert _BUILDS == [7, 7]
+            built = _constructed(monkeypatch, temp_module, stored)
+
+            assert built == [type(stored).__name__]
+
+        @_cases
+        def it_refuses_the_thread_and_names_the_cause(
+            temp_module: types.ModuleType, stored: pydantic.BaseModel, cause: str
+        ):
+            _bind(temp_module, type(stored))
+
+            thread = _plan_value(temp_module, stored)
+
+            label = f"{temp_module.__name__}:{type(stored).__name__}"
+            assert thread.status == "refused"
+            assert thread.reason.startswith(f"{label}: {cause} revives raw. ")
+            assert "pass --accept raw-revive" in thread.reason
+
+        def and_the_caller_accepts_a_raw_revive():
+            @_cases
+            def it_plans_the_thread_and_names_the_value(
+                temp_module: types.ModuleType, stored: pydantic.BaseModel, cause: str
+            ):
+                _bind(temp_module, type(stored))
+
+                thread = _plan_value(temp_module, stored, accept_raw_revive=True)
+
+                label = f"{temp_module.__name__}:{type(stored).__name__}"
+                assert thread.status == "unchanged"
+                assert thread.value_lines == (
+                    f"  t1: revives raw, accepted: {label}: {cause}",
+                )
+
+    def when_a_stale_value_breaks_a_constraint():
+        @pytest.mark.parametrize(
+            ("stored", "field", "cause"),
+            [
+                (0, (int, pydantic.Field(gt=0)), "greater_than"),
+                (
+                    "ab",
+                    (str, pydantic.Field(pattern="^[A-Z]+$")),
+                    "string_pattern_mismatch",
+                ),
+                ("a", (str, pydantic.Field(min_length=2)), "string_too_short"),
+            ],
+            ids=["gt", "pattern", "min_length"],
+        )
+        def it_refuses_the_thread(
+            temp_module: types.ModuleType, stored: object, field: Any, cause: str
+        ):
+            old = pydantic.create_model("V", amount=(object, ...))
+            _bind(temp_module, old)
+            live = pydantic.create_model("Live", amount=field)
+
+            thread = _plan_value(temp_module, old(amount=stored), live)
+
+            assert thread.status == "refused"
+            assert f"V: amount: {cause} revives raw" in thread.reason
+
+    def when_a_valid_value_meets_a_constraint():
+        @pytest.mark.parametrize(
+            ("stored", "field"),
+            [
+                (1, (int, pydantic.Field(gt=0))),
+                ("AB", (str, pydantic.Field(pattern="^[A-Z]+$"))),
+            ],
+            ids=["gt", "pattern"],
+        )
+        def it_plans_unchanged(
+            temp_module: types.ModuleType, stored: object, field: Any
+        ):
+            live = pydantic.create_model("V", amount=field)
+            _bind(temp_module, live)
+
+            thread = _plan_value(temp_module, live(amount=stored))
+
+            assert (thread.status, thread.raw_revives) == ("unchanged", ())
+
+    def when_a_before_validator_converts_the_old_fields():
+        class V(pydantic.BaseModel):
+            count: int
+
+        class Live(pydantic.BaseModel):
+            total: int
+
+            @pydantic.model_validator(mode="before")
+            @classmethod
+            def _rename(cls, data: Any) -> Any:
+                return {"total": data["count"]} if "count" in data else data
+
+        def it_is_what_langgraph_builds(temp_module: types.ModuleType):
+            _bind(temp_module, V)
+            stored = JsonPlusSerializer().dumps_typed(V(count=3))
+            Live.__name__ = "V"
+            _bind(temp_module, Live)
+
+            assert JsonPlusSerializer().loads_typed(stored) == Live(total=3)
+
+        def it_plans_unchanged(temp_module: types.ModuleType):
+            _bind(temp_module, V)
+
+            thread = _plan_value(temp_module, V(count=3), Live)
+
+            assert (thread.status, thread.raw_revives) == ("unchanged", ())
+
+    def when_no_sample_covers_a_field_of_the_live_class():
+        @pytest.mark.parametrize(
+            "field",
+            [(Any, None), (pydantic.HttpUrl, "https://example.com")],
+            ids=["Any", "HttpUrl"],
+        )
+        def it_judges_the_stored_fields(temp_module: types.ModuleType, field: Any):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+            live = pydantic.create_model("Live", amount=(int, ...), extra=field)
+
+            thread = _plan_value(temp_module, old(total=1), live)
+
+            assert thread.status == "refused"
+            assert "V: amount: missing revives raw" in thread.reason
+
+    def when_the_allowlist_blocks_a_stale_class():
+        def it_names_the_raw_data_and_no_raw_revive(temp_module: types.ModuleType):
+            old = pydantic.create_model("V", total=(int, ...))
+            _bind(temp_module, old)
+            live = pydantic.create_model("Live", amount=(int, ...))
+
+            thread = _plan_value(temp_module, old(total=1), live, allowed=None)
+
+            label = f"{temp_module.__name__}:V"
+            assert (thread.raw_revives, thread.lost_values) == ((), (label,))
+
+    def when_an_error_message_holds_a_stored_value():
+        class V(pydantic.BaseModel):
+            kind: str
+
+        class Live(pydantic.BaseModel):
+            kind: str
+
+            @pydantic.field_validator("kind")
+            @classmethod
+            def _known(cls, kind: str) -> str:
+                raise ValueError(f"unknown kind {kind}")
+
+        def it_names_the_place_and_the_type_only(temp_module: types.ModuleType):
+            _bind(temp_module, V)
+
+            thread = _plan_value(temp_module, V(kind="secret-tag"), Live)
+
+            assert "V: kind: value_error revives raw" in thread.reason
+            assert "secret-tag" not in thread.reason
 
 
 class Scored(IntegrationEvent):

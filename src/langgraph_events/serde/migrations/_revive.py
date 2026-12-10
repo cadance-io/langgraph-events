@@ -335,7 +335,7 @@ def _received_fields(serde: NamespaceAwareSerde, record: StoredValue) -> Any:  #
     with serde.record_reads() as reads:
         serde.loads_typed(("msgpack", ormsgpack.packb(record.ext(), option=_option)))
     received = [read for read in reads if isinstance(read, ValueRead)][-1]
-    return StoredValue.read(*received.source).fields
+    return received.record.fields
 
 
 def _resolve_failure(

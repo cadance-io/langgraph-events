@@ -25,6 +25,7 @@ from langgraph_events.serde.migrations._gate import (
     update_baseline,
 )
 from langgraph_events.serde.migrations._live_set import (
+    RAW_REVIVE,
     Verdict,
     WrongRelease,
     rewrite_live_set,
@@ -142,9 +143,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     rewrite.add_argument(
         "--accept",
-        choices=[str(verdict) for verdict in Verdict],
-        default=str(Verdict.CLEAN),
-        help="the worst verdict of the last plan that still exits 0 (default: clean)",
+        action="append",
+        choices=[*(str(verdict) for verdict in Verdict), RAW_REVIVE],
+        default=[],
+        help="the worst verdict of the last plan that still exits 0 (default: "
+        "clean). Give it again with raw-revive to accept a pydantic value that "
+        "LangGraph builds with no validation",
     )
     rewrite.set_defaults(run=_rewrite)
 
@@ -224,18 +228,22 @@ def _backup(options: argparse.Namespace) -> int:
 
 
 def _rewrite(options: argparse.Namespace) -> int:
+    words: list[str] = options.accept
     outcome = rewrite_live_set(
         _load(options.target),
         expect=options.expect,
         apply=options.apply,
         passes=options.passes,
         log=sys.stdout,
+        accept_raw_revive=RAW_REVIVE in words,
     )
     invocation = Invocation(options.target)
     if isinstance(outcome, WrongRelease):
         print(outcome.render(invocation, apply=options.apply), file=sys.stderr)
         return _WRONG_RELEASE
-    accept = Verdict(options.accept)
+    accept = max(
+        (Verdict(word) for word in words if word != RAW_REVIVE), default=Verdict.CLEAN
+    )
     print(outcome.render(invocation, options.expect, accept))
     return 0 if outcome.accepted(accept) else 1
 
