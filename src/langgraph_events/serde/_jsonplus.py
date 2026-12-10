@@ -78,7 +78,6 @@ from langgraph_events._identity import Identity  # noqa: E402
 from langgraph_events.serde._framework import FRAMEWORK_MIGRATIONS  # noqa: E402
 from langgraph_events.serde._value_shapes import ValueShape  # noqa: E402
 from langgraph_events.serde._values import (  # noqa: E402
-    FieldCodec,
     ValueRead,
     ValueReader,
     ValueScope,
@@ -368,12 +367,6 @@ def _same_bytes(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return False
 
 
-def _encode_fields(fields: object) -> bytes:
-    """*fields* packed as LangGraph packs the fields of a value. LangGraph
-    writes an event inside a value as a plain dataclass record."""
-    return ormsgpack.packb(fields, default=_msgpack_default, option=_option)
-
-
 def _value_transform_remedy(exc: TransformError) -> str:
     """The second sentence of a failed value transform."""
     op = exc.op
@@ -433,16 +426,7 @@ def _make_ext_hook(
     no *reads*, its hook is *fallback* itself.
     """
 
-    def revive_fields(payload: bytes) -> Any:  # noqa: ANN401 - any stored record
-        # LangGraph wrote the value, events inside it included, so its own
-        # hook reads the fields. Nested values were already reshaped.
-        return ormsgpack.unpackb(
-            payload, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
-        )
-
-    read_value = values.hook(
-        fallback, reads, FieldCodec(revive_fields, _encode_fields), encode
-    )
+    read_value = values.hook(fallback, reads, encode)
 
     def _read_value(code: int, data: bytes) -> object:
         try:

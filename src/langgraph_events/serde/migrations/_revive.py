@@ -21,7 +21,6 @@ import ormsgpack
 from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.checkpoint.serde.jsonplus import (
     EXT_CONSTRUCTOR_KW_ARGS,
-    EXT_PYDANTIC_V2,
     _option,
 )
 
@@ -31,6 +30,7 @@ from langgraph_events.serde._ext_codes import EXT_NAMESPACE_AWARE_EVENT
 from langgraph_events.serde._jsonplus import _UNEXPECTED_KWARG_RE
 from langgraph_events.serde._value_shapes import ValueShape, shape_problems
 from langgraph_events.serde._values import (
+    StoredValue,
     _canonical,
     _is_pydantic_model,
     _is_root_model,
@@ -170,9 +170,11 @@ def value_shape_failure(
         for payload in shape.payloads():
             try:
                 fields = serde._read_value_record(
-                    _value_record(identity, live, payload)
+                    StoredValue.written(identity, live, payload).ext()
                 )
-                again = serde._read_value_record(_value_record(own, live, fields))
+                again = serde._read_value_record(
+                    StoredValue.written(own, live, fields).ext()
+                )
             except Exception as exc:  # report every failure, do not abort the sweep
                 return (
                     f"The read of {label} raised {type(exc).__name__}: {exc}. The "
@@ -200,19 +202,6 @@ def value_shape_failure(
                     f"docs/event-migrations.md"
                 )
     return None
-
-
-def _value_record(
-    identity: ValueIdentity, live: type, fields: dict[str, Any]
-) -> ormsgpack.Ext:
-    """The record that LangGraph stores for a value of *identity*."""
-    payload: list[object] = [*identity, fields]
-    if not _is_pydantic_model(live):
-        return ormsgpack.Ext(
-            EXT_CONSTRUCTOR_KW_ARGS, ormsgpack.packb(payload, option=_option)
-        )
-    payload.append("model_validate_json")
-    return ormsgpack.Ext(EXT_PYDANTIC_V2, ormsgpack.packb(payload, option=_option))
 
 
 def _resolve_failure(

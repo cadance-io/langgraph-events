@@ -24,6 +24,7 @@ from langgraph.checkpoint.serde.jsonplus import (
     EXT_CONSTRUCTOR_SINGLE_ARG,
     EXT_PYDANTIC_V1,
     EXT_PYDANTIC_V2,
+    _msgpack_default,
     _option,
 )
 
@@ -40,7 +41,6 @@ from langgraph_events.serde.migrations._core import (
     TransformError,
     TransformFields,
     ValueIdentity,
-    _CallableError,
     _transform_kwargs,
     _unreachable_migrate_from_siblings,
     live_value_class,
@@ -485,6 +485,79 @@ def _bound(cls: type, where: str) -> ValueIdentity:
         ) from error
 
 
+class StoredValue(NamedTuple):
+    """One named record that LangGraph stores, under the ext *code*.
+
+    Its payload is ``[module, name, fields, *tail]``. *tail* holds what
+    follows the fields, such as the method name of a pydantic record. A
+    record nested in *fields* stays an ``ormsgpack.Ext``.
+    """
+
+    code: int
+    module: str
+    name: str
+    fields: object
+    tail: tuple[object, ...] = ()
+
+    @classmethod
+    def parse(cls, code: int, record: object) -> StoredValue | None:
+        """The named record that the decoded payload *record* of an ext
+        record with *code* holds, or ``None`` for another record."""
+        if (
+            code in _NAMED_RECORD_CODES
+            and isinstance(record, list)
+            and len(record) >= 3
+            and isinstance(record[0], str)
+            and isinstance(record[1], str)
+        ):
+            return cls(code, record[0], record[1], record[2], tuple(record[3:]))
+        return None
+
+    @classmethod
+    def read(cls, code: int, payload: bytes) -> StoredValue:
+        """The named record in the packed *payload* of an ext record.
+
+        Raises:
+            ValueError: when *payload* holds no named record.
+        """
+        stored = cls.parse(
+            code,
+            ormsgpack.unpackb(
+                payload, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+            ),
+        )
+        if stored is None:
+            raise ValueError(f"ext {code} holds no named record")
+        return stored
+
+    @classmethod
+    def written(
+        cls, identity: tuple[str, str], live: type, fields: object
+    ) -> StoredValue:
+        """The record that LangGraph writes for a value of the class *live*
+        under *identity*: a pydantic dump, or constructor keywords."""
+        if _is_pydantic_model(live):
+            return cls(EXT_PYDANTIC_V2, *identity, fields, ("model_validate_json",))
+        return cls(EXT_CONSTRUCTOR_KW_ARGS, *identity, fields)
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.module, self.name
+
+    def pack(self) -> bytes:
+        """The payload of this record."""
+        return ormsgpack.packb(
+            [self.module, self.name, self.fields, *self.tail], option=_option
+        )
+
+    def ext(self) -> ormsgpack.Ext:
+        """This record as the ext record that LangGraph stores."""
+        return ormsgpack.Ext(self.code, self.pack())
+
+    def renamed(self, identity: tuple[str, str]) -> StoredValue:
+        return self._replace(module=identity[0], name=identity[1])
+
+
 class ValueRead(NamedTuple):
     """One named record that a read met in the stored bytes. *source* is its
     ext code and its bytes after the relabel."""
@@ -508,15 +581,17 @@ class ValueRead(NamedTuple):
         before, after = self.reshaped
         return _canonical(before) != _canonical(after)
 
+    @property
+    def body(self) -> bytes:
+        """The stored record without its ``module`` and ``name``."""
+        stored = StoredValue.read(*self.source)
+        return ormsgpack.packb([stored.fields, *stored.tail], option=_option)
 
-class FieldCodec(NamedTuple):
-    """How a value transform reads and writes the fields of one record:
-    as LangGraph does, because LangGraph wrote the value."""
 
-    revive: Callable[[bytes], Any]
-    """The packed record, revived at every depth below the record."""
-    encode: Callable[[object], bytes]
-    """Packed fields, in the form the serde writes."""
+type _Step = Callable[[StoredValue], tuple[StoredValue, tuple[bytes, bytes] | None]]
+"""What a walk of the stored bytes does to one named record: the record
+to store, and the packed fields before and after a transform that changed
+bytes."""
 
 
 @dataclass(frozen=True)
@@ -558,22 +633,29 @@ class ValueReader:
         self,
         fallback: Callable[[int, bytes], Any],
         reads: list[Any] | None,
-        codec: FieldCodec,
         encode: Callable[[object], tuple[str, bytes]] | None = None,
     ) -> Callable[[int, bytes], Any]:
         """The read of one value record. With no move and no read to
         record, this is *fallback* itself, so a read pays nothing.
+
+        A transform receives the fields as LangGraph revives them, through
+        *fallback*, because LangGraph wrote the value.
 
         With *encode*, each outermost record is judged here, before any event
         migration can see its value."""
         if not self.needles and reads is None:
             return fallback
 
+        def migrate(
+            stored: StoredValue,
+        ) -> tuple[StoredValue, tuple[bytes, bytes] | None]:
+            return self._reshaped(self._renamed(stored), fallback)
+
         def read(code: int, data: bytes) -> object:
             if reads is None and not self._may_hold(data):
                 return fallback(code, data)
             met: list[ValueRead] = []
-            relabelled = self._relabel(code, data, met, reshape=codec)
+            relabelled = self._walk(code, data, met, migrate)
             value = fallback(code, relabelled)
             if reads is not None:
                 if encode is not None and met:
@@ -597,9 +679,13 @@ class ValueReader:
 
     def names(self, data: bytes) -> Counter[tuple[str, str]]:
         """The live name of each value record in *data*, counted per name."""
+        return Counter(read.resolved for read in self._scan(data))
+
+    def _scan(self, data: bytes) -> list[ValueRead]:
+        """Each value record in *data*, relabelled. No transform runs."""
         met: list[ValueRead] = []
-        self._relabel(-1, data, met, reshape=None)
-        return Counter(read.resolved for read in met)
+        self._walk(-1, data, met, lambda stored: (self._renamed(stored), None))
+        return met
 
     def _lost(
         self,
@@ -624,15 +710,14 @@ class ValueReader:
             kind, written = encode(value)
             if kind != "msgpack":
                 return tuple(names.values())
-            rewritten: list[ValueRead] = []
-            self._relabel(-1, written, rewritten, reshape=None)
+            rewritten = self._scan(written)
             after = Counter(read.resolved for read in rewritten)
-            kept = {(read.resolved, _stored_body(read)) for read in rewritten}
+            kept = {(read.resolved, read.body) for read in rewritten}
             gone = stored - after
             changed = [
                 (name, read)
                 for name, read in defined
-                if name in gone or (name, _stored_body(read)) not in kept
+                if name in gone or (name, read.body) not in kept
             ]
             if not changed and after == Counter(read.resolved for read in met):
                 return ()
@@ -651,26 +736,18 @@ class ValueReader:
             *(after - second).elements(),
         )
 
-    def _relabel(
-        self,
-        code: int,
-        data: bytes,
-        met: list[ValueRead],
-        *,
-        reshape: FieldCodec | None,
-    ) -> bytes:
-        """*data* with each moved name replaced, and each transformed record
-        reshaped through *reshape*. ``None`` relabels only, for a scan of
-        names. It is the same object when nothing inside it changed, so an
+    def _walk(self, code: int, data: bytes, met: list[ValueRead], step: _Step) -> bytes:
+        """*data* with *step* applied to each named record, at every depth.
+        It is the same object when nothing inside it changed, so an
         unchanged record is never repacked."""
         changed = False
-        failed: list[_CallableError] = []
+        failed: list[TransformError] = []
 
         def nested(inner_code: int, payload: bytes) -> ormsgpack.Ext:
             nonlocal changed
             try:
-                relabelled = self._relabel(inner_code, payload, met, reshape=reshape)
-            except _CallableError as error:
+                relabelled = self._walk(inner_code, payload, met, step)
+            except TransformError as error:
                 # ormsgpack replaces the error of a hook with its own.
                 failed.append(error)
                 raise
@@ -685,54 +762,60 @@ class ValueReader:
             if failed:
                 raise failed[0] from None
             return data
-        identity = _named_record(code, record)
-        resolved = None if identity is None else self.moves.get(identity, identity)
-        if identity is not None and resolved != identity:
-            record[0:2] = resolved
-            changed = True
-        payload = ormsgpack.packb(record, option=_option) if changed else data
-        reshaped = None
-        if reshape is not None and resolved is not None and resolved in self.transforms:
-            reshaped = self._reshape(
-                self.transforms[resolved], payload, record[2], reshape
-            )
-            if reshaped is not None:
-                record[2] = ormsgpack.unpackb(
-                    reshaped[1],
-                    ext_hook=ormsgpack.Ext,
-                    option=ormsgpack.OPT_NON_STR_KEYS,
-                )
-                payload = ormsgpack.packb(record, option=_option)
-        if identity is not None and resolved is not None:
-            met.append(ValueRead(identity, resolved, (code, payload), (), reshaped))
+        stored = StoredValue.parse(code, record)
+        if stored is None:
+            return ormsgpack.packb(record, option=_option) if changed else data
+        after, reshaped = step(stored)
+        if changed or after.identity != stored.identity or reshaped is not None:
+            payload = after.pack()
+        else:
+            payload = data
+        met.append(
+            ValueRead(stored.identity, after.identity, (code, payload), (), reshaped)
+        )
         return payload
 
-    @staticmethod
-    def _reshape(
-        op: TransformFields, payload: bytes, stored: object, codec: FieldCodec
-    ) -> tuple[bytes, bytes] | None:
-        """The packed fields of the record *payload* before and after *op*,
-        or ``None`` when the bytes are the same. *stored* is the packed form
-        of the fields that *payload* holds. LangGraph always receives the
-        fields that *op* returned.
+    def _renamed(self, stored: StoredValue) -> StoredValue:
+        """*stored* under the live name of its move."""
+        return stored.renamed(self.moves.get(stored.identity, stored.identity))
+
+    def _reshaped(
+        self, stored: StoredValue, fallback: Callable[[int, bytes], Any]
+    ) -> tuple[StoredValue, tuple[bytes, bytes] | None]:
+        """*stored* with the fields that its transform returns, and the
+        packed fields before and after the transform. The pair is ``None``
+        when there is no transform, or when the bytes are the same.
+        LangGraph always receives the fields that the transform returned.
 
         Raises:
-            TransformError: when *op* raises, returns a non-dict, or returns
-                a value that does not encode.
+            TransformError: when the transform raises, returns a non-dict, or
+                returns a value that does not encode.
         """
-        fields = codec.revive(payload)[2]
+        op = self.transforms.get(stored.identity)
+        if op is None:
+            return stored, None
+        before = ormsgpack.packb(stored.fields, option=_option)
+        fields = ormsgpack.unpackb(
+            before, ext_hook=fallback, option=ormsgpack.OPT_NON_STR_KEYS
+        )
         if not isinstance(fields, dict):
-            return None
+            return stored, None
         result = _transform_kwargs(op, fields)
         try:
-            after = codec.encode(result)
+            after = ormsgpack.packb(result, default=_msgpack_default, option=_option)
         except (TypeError, ValueError) as error:
             raise TransformError(op, error) from error
-        before = ormsgpack.packb(stored, option=_option)
-        return None if after == before else (before, after)
+        if after == before:
+            return stored, None
+        reshaped = stored._replace(
+            fields=ormsgpack.unpackb(
+                after, ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
+            )
+        )
+        return reshaped, (before, after)
 
 
-_SET_NAMES = (["builtins", "set"], ["builtins", "frozenset"])
+_SET_NAMES = frozenset({("builtins", "set"), ("builtins", "frozenset")})
 
 
 class _ExtForm(str):
@@ -759,13 +842,14 @@ def _ext_form(code: int, data: bytes) -> _ExtForm:
         )
     except ormsgpack.MsgpackDecodeError:
         return _ExtForm(f"ext {code} {data!r}")
+    stored = StoredValue.parse(code, record)
     if (
-        code == EXT_CONSTRUCTOR_SINGLE_ARG
-        and isinstance(record, list)
-        and record[:2] in _SET_NAMES
-        and isinstance(record[2], list)
+        stored is not None
+        and code == EXT_CONSTRUCTOR_SINGLE_ARG
+        and stored.identity in _SET_NAMES
+        and isinstance(stored.fields, list)
     ):
-        return _ExtForm(f"{record[1]} {sorted(_form(item) for item in record[2])}")
+        return _ExtForm(f"{stored.name} {sorted(_form(i) for i in stored.fields)}")
     return _ExtForm(f"ext {code} {_form(record)}")
 
 
@@ -777,14 +861,6 @@ def _form(node: object) -> str:
     if isinstance(node, list):
         return f"array {[_form(item) for item in node]}"
     return f"{type(node).__name__} {node!r}"
-
-
-def _stored_body(read: ValueRead) -> bytes:
-    """The stored record of *read* without its ``module`` and ``name``."""
-    record = ormsgpack.unpackb(
-        read.source[1], ext_hook=ormsgpack.Ext, option=ormsgpack.OPT_NON_STR_KEYS
-    )
-    return ormsgpack.packb(record[2:], option=_option)
 
 
 def _revives_alone(
@@ -820,16 +896,3 @@ def _defining_name(identity: tuple[str, str], value: object) -> tuple[str, str]:
         if found is None:
             return identity
     return (found.__module__, found.__name__) if isinstance(found, type) else identity
-
-
-def _named_record(code: int, record: object) -> tuple[str, str] | None:
-    """The ``(module, name)`` that the LangGraph record *record* stores."""
-    if (
-        code in _NAMED_RECORD_CODES
-        and isinstance(record, list)
-        and len(record) >= 3
-        and isinstance(record[0], str)
-        and isinstance(record[1], str)
-    ):
-        return record[0], record[1]
-    return None
