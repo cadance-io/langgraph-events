@@ -81,8 +81,9 @@ if TYPE_CHECKING:
 
 _NO_VALUES_LINE = (
     "The committed baseline records no value field, so run this update on "
-    "code that moves no value class and changes no value field. "
-    "--no-value-change states that fact."
+    "code that moves no value class and changes no value field, for example "
+    "on the commit before the value change. --no-value-change states that "
+    "fact. In Python, call update_baseline(target, no_value_change=True)."
 )
 
 

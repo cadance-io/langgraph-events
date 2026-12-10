@@ -1343,6 +1343,7 @@ def describe_the_gate_on_value_fields():
                 "Run: python -m langgraph_events.serde.migrations baseline update "
                 "app:target --no-value-change"
             )
+            assert "update_baseline(target, no_value_change=True)" in lines[-2]
 
         def without_the_flag():
             def it_refuses_an_update(tmp_path: Path):
@@ -1355,6 +1356,33 @@ def describe_the_gate_on_value_fields():
 
                 assert raised.value.version == 5
                 assert json.loads(path.read_text())["version"] == 5
+
+    def when_the_baseline_is_an_older_version():
+        @pytest.mark.parametrize(
+            ("version", "raw"),
+            [(1, {"events": []}), (4, {"events": [], "migrations": []})],
+        )
+        def it_refuses_an_update_and_names_both_forms(
+            tmp_path: Path, version: int, raw: dict[str, Any]
+        ):
+            path = tmp_path / "b.json"
+            path.write_text(json.dumps({"version": version, **raw}))
+
+            with pytest.raises(ValueFieldsUnrecordedError) as raised:
+                update_baseline(MigrationTarget(graph=_graph, baseline=path))
+
+            assert raised.value.version == version
+            assert "baseline update <module:attr of the MigrationTarget> " in str(
+                raised.value
+            )
+            assert "update_baseline(target, no_value_change=True)" in str(raised.value)
+            assert "the commit before the value change" in str(raised.value)
+            assert json.loads(path.read_text())["version"] == version
+
+            target = MigrationTarget(graph=_graph, baseline=path)
+            update_baseline(target, no_value_change=True)
+
+            assert json.loads(path.read_text())["version"] == 6
 
     def when_a_shape_is_not_an_object():
         def it_refuses_the_file(tmp_path: Path):

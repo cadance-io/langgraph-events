@@ -136,8 +136,10 @@ class ValueFieldsUnrecordedError(ValueError):
             f"value field. This update records the value fields of the code as "
             f"the fields that a release stored. So the gate never judges a value "
             f"class that this code moves, or a value field that it changes. Run "
-            f"this update on code that changes no value, and state it. Run: "
-            f"{invocation.baseline_update(no_value_change=True)}"
+            f"this update on code that changes no value, for example on the "
+            f"commit before the value change, and state it. Run: "
+            f"{invocation.baseline_update(no_value_change=True)}. In Python, "
+            f"call update_baseline(target, no_value_change=True)."
         )
 
 
@@ -175,7 +177,9 @@ class BaselineStale:
             (
                 "The committed baseline records no value field, so run this "
                 "update on code that moves no value class and changes no value "
-                "field. --no-value-change states that fact.",
+                "field, for example on the commit before the value change. "
+                "--no-value-change states that fact. In Python, call "
+                "update_baseline(target, no_value_change=True).",
             )
             if self.values_unrecorded
             else ()

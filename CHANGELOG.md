@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Before | Now | Fix |
 |---|---|---|
-| `baseline update` wrote version 6 over a file of version 1 to 5 with no question. The update recorded the value shapes of the code as the shapes that a release stored. So a value field that the same change changed was never judged | `baseline update` exits 2, and `update_baseline()` raises `ValueFieldsUnrecordedError`. The message names the command with `--no-value-change`. The `baseline-stale` finding names the same command | Run `baseline update --no-value-change` on code that moves no value class and changes no value field, or `update_baseline(target, no_value_change=True)`. Commit that baseline before you change a value field |
+| `baseline update` wrote version 6 over a file of version 1 to 5 with no question. The update recorded the value shapes of the code as the shapes that a release stored. So a value field that the same change changed was never judged | `baseline update` exits 2, and `update_baseline()` raises `ValueFieldsUnrecordedError`. The message names the command with `--no-value-change` and the call `update_baseline(target, no_value_change=True)`. The `baseline-stale` finding names both too | Run `baseline update --no-value-change` on code that moves no value class and changes no value field, or `update_baseline(target, no_value_change=True)`. Commit that baseline before you change a value field |
 
 ### Added
 
