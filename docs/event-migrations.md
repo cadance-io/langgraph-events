@@ -627,15 +627,15 @@ The shape of a place comes from its annotation. `check` places a dataclass, a `T
 - The value class is a pydantic root model. The gate prints its place as `root`.
 - A template would hold more than 2000 fields. The gate then cuts the deepest places.
 
-A pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, can convert old field names itself. The gate judges the field names of such a class first, as for each other class. When the names fit, the class passes and `check` prints nothing. When the names do not fit, and each class that holds a misfit converts its fields, the gate calls the constructor of the value class on the stored shape, as LangGraph's reader does. At each place where the shape holds `None` and the live sample holds the place, the gate sends the value of the live sample. The result is one of these:
+A pydantic class with a `before` or `wrap` model validator, or with a `validation_alias`, can convert old field names itself. The gate cannot run a validator on a stored value, so the field names decide for such a class too:
 
-| The constructor | `check` |
+| The stored names | `check` |
 |---|---|
-| builds the value | passes and prints nothing |
-| raises, and each error is `missing` or `extra_forbidden` | fails with `unrevivable-value` |
-| raises another error, for example a constraint, a `value_error`, or an error that is not a validation error | passes, and prints `not verified <class>: a validator or an alias converts the stored fields; the gate cannot judge them: <place>: <error type>`, or `...: the constructor raised <error type>` |
+| fit the live class | passes and prints nothing |
+| do not fit, and the class has no transform | fails with `unrevivable-value`. The finding says `<class> has a validator or an alias that can convert these fields. The gate cannot run a validator.`, and asks to add `@transform_fields` that converts them, so the rewrite migrates the stored data |
+| fit after the transform of the class | passes |
 
-The gate sends its own sample values, so a constraint error can come from a sample, not from a stored value. `GateReport.unjudged_conversions` holds each class of the last row. Pydantic ignores an unknown field by default, so a stored field that the validator does not convert, and that the class does not accept, does not fail the constructor. The rewrite plan judges each real stored value of the class with its constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
+Pydantic ignores an unknown field by default. So a stored field that the validator does not convert, and that the class does not accept, also fails `check`. The rewrite plan judges each real stored value of the class with its constructor. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 
 Test the transform on a stored value for each place that `check` prints. A recursive model is judged down to its first child. The rule judges names, not value types, so it does not report a field that changed from `int` to `str`. For the same reason, `check` passes and prints nothing in these cases:
 

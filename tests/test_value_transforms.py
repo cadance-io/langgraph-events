@@ -1394,29 +1394,52 @@ class _ConvertedByAlias(pydantic.BaseModel):
     )
 
 
-_CONVERSION = "a validator or an alias converts the stored fields"
+_CONVERSION = (
+    "has a validator or an alias that can convert these fields. The gate cannot "
+    "run a validator. Add @transform_fields to {name} that converts them, so the "
+    "rewrite migrates the stored data."
+)
 
 
 def describe_the_gate_on_value_fields():
     def when_the_class_converts_its_own_old_fields():
         @pytest.mark.parametrize("cls", [_ConvertedByValidator, _ConvertedByAlias])
-        def it_passes_the_old_shape_and_prints_nothing(
+        def it_reports_unrevivable_value_and_asks_for_a_transform(
             tmp_path: Path, temp_module: types.ModuleType, cls: type
         ):
             _bind(temp_module, cls)
 
             report = _check_value(tmp_path, cls, {"count": None})
 
-            assert report.passed
-            assert report.unjudged_conversions == ()
-            assert "not verified" not in report.render(Invocation("app:target"))
+            name = cls.__qualname__
+            assert f"{name} {_CONVERSION.format(name=name)}" in _error(report)
+            assert "Make the transform of" not in _error(report)
 
         @pytest.mark.parametrize("cls", [_ConvertedByValidator, _ConvertedByAlias])
         def it_is_what_the_constructor_that_langgraph_calls_builds(cls: type):
             assert cls(count=3).total == 3  # type: ignore[attr-defined]
 
-        def when_a_class_above_it_holds_its_old_shape():
+        def with_a_transform_that_converts_them():
             def it_passes(tmp_path: Path, temp_module: types.ModuleType):
+                @transform_fields(_count_to_total)
+                class Counted(pydantic.BaseModel):
+                    total: int | None
+
+                    @pydantic.model_validator(mode="before")
+                    @classmethod
+                    def _old_count(cls, data: Any) -> Any:
+                        return _count_to_total(data)
+
+                _bind(temp_module, Counted)
+
+                report = _check_value(tmp_path, Counted, {"count": None})
+
+                assert report.passed
+
+        def when_a_class_above_it_holds_its_old_shape():
+            def it_names_the_class_that_converts(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
                 class Holder(pydantic.BaseModel):
                     item: _ConvertedByValidator
 
@@ -1424,8 +1447,9 @@ def describe_the_gate_on_value_fields():
 
                 report = _check_value(tmp_path, Holder, {"item": {"count": None}})
 
-                assert report.passed
-                assert report.unjudged_conversions == ()
+                assert (
+                    f"_ConvertedByValidator {_CONVERSION.format(name='Holder')}"
+                ) in _error(report)
 
         def when_the_stored_names_fit():
             def it_prints_nothing(tmp_path: Path, temp_module: types.ModuleType):
@@ -1435,6 +1459,23 @@ def describe_the_gate_on_value_fields():
 
                 assert report.passed
                 assert "not verified" not in report.render(Invocation("app:target"))
+
+        def when_the_stored_shape_holds_a_field_that_it_does_not_read():
+            def it_reports_unrevivable_value(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                _bind(temp_module, _ConvertedByValidator)
+
+                report = _check_value(
+                    tmp_path, _ConvertedByValidator, {"total": None, "note": None}
+                )
+
+                assert "does not accept the stored fields ['note']" in _error(report)
+
+            def it_is_a_field_that_langgraph_drops():
+                built = _ConvertedByValidator(total=1, note=1)  # type: ignore[call-arg]
+
+                assert built.model_dump() == {"total": 1}
 
         def when_the_stored_shape_lost_a_field_that_it_does_not_fill():
             def it_reports_unrevivable_value(
@@ -1454,58 +1495,6 @@ def describe_the_gate_on_value_fields():
                 report = _check_value(tmp_path, Labelled, {"count": None})
 
                 assert "requires the fields ['label', 'total']" in _error(report)
-                assert report.unjudged_conversions == ()
-
-        def when_a_live_sample_breaks_a_constraint():
-            def it_prints_the_class_as_not_verified(
-                tmp_path: Path, temp_module: types.ModuleType
-            ):
-                class Positive(pydantic.BaseModel):
-                    total: int = pydantic.Field(gt=0)
-                    label: str | None
-
-                    @pydantic.model_validator(mode="before")
-                    @classmethod
-                    def _old_name(cls, data: Any) -> Any:
-                        if isinstance(data, dict) and "name" in data:
-                            data = {"total": data["total"], "label": data["name"]}
-                        return data
-
-                _bind(temp_module, Positive)
-
-                report = _check_value(tmp_path, Positive, {"name": None, "total": None})
-
-                label = f"{temp_module.__name__}:Positive"
-                assert report.passed
-                assert (
-                    f"  not verified  {label}: {_CONVERSION}; the gate cannot "
-                    f"judge them: total: greater_than"
-                ) in report.render(Invocation("app:target"))
-
-        def when_the_validator_raises_a_plain_error():
-            def it_prints_the_class_as_not_verified(
-                tmp_path: Path, temp_module: types.ModuleType
-            ):
-                class Upper(pydantic.BaseModel):
-                    label: str
-
-                    @pydantic.model_validator(mode="before")
-                    @classmethod
-                    def _old_name(cls, data: Any) -> Any:
-                        if isinstance(data, dict) and "name" in data:
-                            data = {"label": data["name"].upper()}
-                        return data
-
-                _bind(temp_module, Upper)
-
-                report = _check_value(tmp_path, Upper, {"name": None})
-
-                label = f"{temp_module.__name__}:Upper"
-                assert report.passed
-                assert (
-                    f"  not verified  {label}: {_CONVERSION}; the gate cannot "
-                    f"judge them: the constructor raised AttributeError"
-                ) in report.render(Invocation("app:target"))
 
     def when_a_field_was_dropped():
         def without_a_transform():

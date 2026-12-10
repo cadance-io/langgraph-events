@@ -24,7 +24,6 @@ from langgraph_events.serde.migrations._core import (
     live_value_class,
 )
 from langgraph_events.serde.migrations._revive import (
-    UnjudgedConversion,
     revival_failure,
     value_revival_failure,
     value_shape_verdict,
@@ -517,10 +516,7 @@ class GateReport:
     place in a pydantic dump whose stored fields the gate cannot judge.
     ``unsampled`` lists each place of a value class with a transform that
     gives no typed sample value, so the read of a live value is not
-    compared for that class. ``unjudged_conversions`` lists each value
-    class whose validator or alias converts its stored fields, and whose
-    constructor raised an error on a stored shape that the gate cannot
-    judge.
+    compared for that class.
     """
 
     findings: tuple[Finding, ...]
@@ -529,7 +525,6 @@ class GateReport:
     held: tuple[MigrationRecord, ...]
     unverified: tuple[str, ...] = ()
     unsampled: tuple[str, ...] = ()
-    unjudged_conversions: tuple[UnjudgedConversion, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -567,7 +562,6 @@ class GateReport:
             f"release writes returns it unchanged"
             for place in self.unsampled
         )
-        lines.extend(f"  not verified  {u}" for u in self.unjudged_conversions)
         return "\n".join(lines)
 
 
@@ -615,8 +609,7 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         ValueTransformOutOfScope(i) for i in code.serde.unreached_value_transforms()
     )
     findings.extend(_coverage_and_revival(code, judged))
-    value_findings, unjudged = _value_findings(code, judged)
-    findings.extend(value_findings)
+    findings.extend(_value_findings(code, judged))
     findings.extend(
         HandlerMissing(name)
         for name in sorted(
@@ -644,7 +637,6 @@ def check(target: MigrationTarget, *, previous: Path | None = None) -> GateRepor
         unsampled=unsampled_places(
             code.live_shapes(), code.serde.client_tables.value_transform_table
         ),
-        unjudged_conversions=unjudged,
     )
 
 
@@ -824,15 +816,13 @@ def _coverage_and_revival(
 
 def _value_findings(
     code: Snapshot, judged: Baseline
-) -> tuple[list[UncoveredValue | UnrevivableValue], tuple[UnjudgedConversion, ...]]:
-    """The ``coverage`` and ``revive`` rules for each recorded value, and
-    each value class whose converted fields the gate cannot judge."""
+) -> list[UncoveredValue | UnrevivableValue]:
+    """The ``coverage`` and ``revive`` rules for each recorded value."""
     if isinstance(judged.values, ValuesUnrecorded):
-        return [], ()
+        return []
     moves = code.serde.client_tables.value_move_table
     reached = sorted(code.serde.value_identities())
     findings: list[UncoveredValue | UnrevivableValue] = []
-    unjudged: list[UnjudgedConversion] = []
     for identity, shapes in sorted(
         judged.value_history.items(), key=lambda item: item[0]
     ):
@@ -853,14 +843,10 @@ def _value_findings(
             continue
         if shapes is None:
             continue
-        verdict = value_shape_verdict(code, identity, live, shapes)
-        if verdict.misfit is not None:
-            findings.append(
-                UnrevivableValue(identity, verdict.misfit, live.__qualname__)
-            )
-        if verdict.unjudged is not None:
-            unjudged.append(verdict.unjudged)
-    return findings, tuple(unjudged)
+        misfit = value_shape_verdict(code, identity, live, shapes)
+        if misfit is not None:
+            findings.append(UnrevivableValue(identity, misfit, live.__qualname__))
+    return findings
 
 
 def _survivors(

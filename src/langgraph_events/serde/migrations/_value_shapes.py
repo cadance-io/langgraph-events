@@ -582,28 +582,6 @@ class LiveShape(NamedTuple):
                 )
         raise AssertionError("a build of depth zero has no size limit")
 
-    def filled(self, payload: object) -> object:
-        """*payload* with the value of the first sample at each place where
-        *payload* holds ``None`` and that sample holds the place. With no
-        sample, *payload* is returned unchanged."""
-        return _filled(payload, self.samples[0]) if self.samples else payload
-
-
-def _filled(node: object, sample: object) -> object:
-    if node is None:
-        return sample
-    if isinstance(node, dict) and isinstance(sample, dict):
-        return {
-            key: _filled(value, sample[key]) if key in sample else value
-            for key, value in node.items()
-        }
-    if isinstance(node, list) and isinstance(sample, (list, tuple)):
-        return [
-            _filled(item, sample[i]) if i < len(sample) else item
-            for i, item in enumerate(node)
-        ]
-    return node
-
 
 def _options_in_order(node: object) -> object:
     """*node* with the options of each union in one order."""
@@ -672,8 +650,8 @@ def _rows(nodes: typing.Iterable[object]) -> list[list[Any]]:
 def converts_its_fields(cls: type) -> bool:
     """*cls* is a pydantic model with a ``before`` or ``wrap`` model
     validator, or with a validation alias. Such a class can convert old
-    field names, so a misfit of the names of a stored shape does not prove
-    that its constructor refuses the shape."""
+    field names, which the gate cannot judge, so a misfit names the
+    validator."""
     decorators = getattr(cls, "__pydantic_decorators__", None)
     if decorators is None:
         return False
