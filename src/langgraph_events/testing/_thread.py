@@ -1,8 +1,8 @@
 """One thread of an ``EventGraph`` in a test."""
 
 import uuid
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn, Self
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, Self
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
@@ -11,7 +11,7 @@ from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Iterable, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.types import Interrupt
@@ -45,8 +45,9 @@ class TestThread:
     _active: bool
     _values: dict[str, Any]
     _question: Interrupted | None
+    _refusal: str | None
 
-    def __init__(self, *args: object, **kwargs: object) -> NoReturn:
+    def __init__(self, *args: object, **kwargs: object) -> None:
         raise TypeError(
             "Build a TestThread with `await TestThread.start(graph)`. The start "
             "writes the history, and reads the thread from LangGraph."
@@ -80,7 +81,11 @@ class TestThread:
         """
         history = list(history)
         for event in history:
-            _require_event("each item of history=", event)
+            _require_event(
+                "each item of history=",
+                event,
+                "Put only events of the graph in history=, in the order they happened.",
+            )
         context = graph.topology.require_context(context)
         checkpointer = graph.compiled.checkpointer
         if not isinstance(checkpointer, BaseCheckpointSaver):
@@ -104,6 +109,7 @@ class TestThread:
         thread._config = config
         thread._context = context
         thread._active = False
+        thread._refusal = None
         await thread._read()
         return thread
 
@@ -113,19 +119,18 @@ class TestThread:
         Raises ``RuntimeError`` while a question is open, or while a run of the
         thread is active.
         """
-        _require_event("the value of send()", event)
-        with self._one_run("send()", event):
+        _require_event(
+            "the value of send()",
+            event,
+            "Build an event of the graph, and send one event at a time.",
+        )
+        async with self._run("send()", event):
             if self._question is not None:
                 raise RuntimeError(
                     f"send() got {event!r}, but a question is open: "
                     f"{self._question!r}. Call answer() first."
                 )
-            try:
-                await self._graph.ainvoke(
-                    event, config=self._config, context=self._context
-                )
-            finally:
-                await self._read()
+            await self._graph.ainvoke(event, config=self._config, context=self._context)
 
     async def answer(self, event: Event) -> None:
         """Answer the open question with *event*, and run until the thread
@@ -135,22 +140,29 @@ class TestThread:
         ``RuntimeError`` when no question is open, or while a run of the thread
         is active.
         """
-        _require_event("the value of answer()", event)
-        with self._one_run("answer()", event):
+        _require_event(
+            "the value of answer()",
+            event,
+            "Build an event of the graph, and answer with one event.",
+        )
+        async with self._run("answer()", event):
             if self._question is None:
                 raise RuntimeError(
                     f"answer() got {event!r}, but no question is open. Call send() "
                     f"for a new event."
                 )
-            try:
-                await self._graph.aresume(
-                    event, config=self._config, context=self._context
-                )
-            finally:
-                await self._read()
+            await self._graph.aresume(event, config=self._config, context=self._context)
 
-    @contextmanager
-    def _one_run(self, call: str, event: Event) -> Iterator[None]:
+    @asynccontextmanager
+    async def _run(self, call: str, event: Event) -> AsyncIterator[None]:
+        """Run the body as the one active run of the thread, then read the
+        thread.
+
+        When the body raises, its error reaches the caller, with the refusal
+        of the read as a note.
+        """
+        if self._refusal is not None:
+            raise NotImplementedError(self._refusal)
         if self._active:
             raise RuntimeError(
                 f"{call} got {event!r}, but an earlier send() or answer() of this "
@@ -160,15 +172,32 @@ class TestThread:
         self._active = True
         try:
             yield
+        except BaseException as error:
+            try:
+                await self._read()
+            except NotImplementedError as refusal:
+                error.add_note(str(refusal))
+            raise
+        else:
+            await self._read()
         finally:
             self._active = False
 
     async def _read(self) -> None:
         """Read the thread from LangGraph, and refuse a question that a
-        ``TestThread`` cannot answer."""
+        ``TestThread`` cannot answer.
+
+        After a refusal, the thread keeps its last read, and each later
+        ``send()`` and ``answer()`` raises the same refusal.
+        """
         snapshot = await self._graph.compiled.aget_state(self._config)
+        try:
+            question = _one_question(snapshot.interrupts)
+        except NotImplementedError as refusal:
+            self._refusal = str(refusal)
+            raise
         self._values = snapshot.values
-        self._question = _one_question(snapshot.interrupts)
+        self._question = question
 
     @property
     def open_question(self) -> Interrupted | None:
@@ -226,9 +255,9 @@ def _history_update(graph: EventGraph, history: Sequence[Event]) -> StateDict:
     return {**seeded, "events": history, "_pending": []}
 
 
-def _require_event(what: str, value: object) -> None:
+def _require_event(what: str, value: object, next_step: str) -> None:
     if not isinstance(value, Event):
         raise TypeError(
-            f"{what} must be an Event, got {type(value).__name__}: {value!r}. Build "
-            f"an event of the graph, and send one event at a time."
+            f"{what} must be an Event, got {type(value).__name__}: {value!r}. "
+            f"{next_step}"
         )

@@ -88,7 +88,7 @@ def describe_TestThread():
             graph = graph_of(send_receipt)
 
             with pytest.raises(TypeError, match=r"await TestThread\.start\(graph\)"):
-                TestThread(graph)  # type: ignore[call-arg]
+                TestThread(graph)
 
 
 def describe_the_docs_page():

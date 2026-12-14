@@ -398,6 +398,69 @@ def describe_TestThread():
                 with pytest.raises(NotImplementedError, match="2 questions are open"):
                     await thread.send(OrderPlaced())
 
+            async def it_refuses_a_later_send_before_it_runs():
+                thread = await TestThread.start(_two_questions())
+                with suppress(NotImplementedError):
+                    await thread.send(OrderPlaced())
+
+                with pytest.raises(
+                    NotImplementedError, match="2 questions are open"
+                ) as raised:
+                    await thread.send(PaymentTaken())
+
+                assert raised.value.__context__ is None
+
+            async def it_raises_the_error_of_a_handler_in_the_same_round():
+                @on(OrderPlaced)
+                def ask_address(event: OrderPlaced) -> AddressRequested:
+                    return AddressRequested()
+
+                @on(OrderPlaced)
+                def charge(event: OrderPlaced) -> PaymentTaken:
+                    raise CardDeclinedError("no funds")
+
+                thread = await TestThread.start(
+                    graph_of(ask_approval, ask_address, charge)
+                )
+
+                with pytest.raises(CardDeclinedError, match="no funds") as raised:
+                    await thread.send(OrderPlaced())
+
+                assert any("2 questions are open" in n for n in raised.value.__notes__)
+
+        def when_an_answer_opens_two_questions():
+            async def _answered() -> TestThread:
+                @on(Approved)
+                def ask_address(event: Approved) -> AddressRequested:
+                    return AddressRequested()
+
+                @on(Approved)
+                def ask_count(event: Approved) -> CountRequested:
+                    return CountRequested(sku="a")
+
+                graph = graph_of(ask_approval, ask_address, ask_count)
+                thread = await TestThread.start(graph)
+                await thread.send(OrderPlaced(total=5))
+                with pytest.raises(NotImplementedError, match="2 questions are open"):
+                    await thread.answer(Approved())
+                return thread
+
+            async def it_keeps_the_question_and_the_log_of_one_moment():
+                thread = await _answered()
+
+                assert thread.open_question == ApprovalRequested(total=5)
+                assert names(thread) == ["OrderPlaced"]
+
+            async def it_refuses_a_later_answer_before_it_runs():
+                thread = await _answered()
+
+                with pytest.raises(
+                    NotImplementedError, match="2 questions are open"
+                ) as raised:
+                    await thread.answer(Approved())
+
+                assert raised.value.__context__ is None
+
         def when_a_handler_calls_the_interrupt_of_langgraph():
             async def it_refuses_a_payload_that_is_no_Interrupted():
                 @on(OrderPlaced)

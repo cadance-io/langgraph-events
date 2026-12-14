@@ -472,7 +472,9 @@ def describe_TestThread():
             assert thread.log[0] == NoteAdded(payload=["a", "b"])
 
         async def it_refuses_a_value_that_is_no_event():
-            with pytest.raises(TypeError, match="history="):
+            with pytest.raises(
+                TypeError, match="Put only events of the graph in history="
+            ):
                 await TestThread.start(
                     shop(),
                     history=[OrderPlaced(), "paid"],  # type: ignore[list-item]

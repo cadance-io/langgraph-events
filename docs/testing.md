@@ -113,7 +113,9 @@ async def test_an_approved_order_is_paid():
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
-After `answer()`, the log holds the question, the answer event and a `Resumed`, in this order. The events of the handlers that ran after the answer come next.
+When a handler returns the question as an `Interrupted`, the log after `answer()` holds the question, the answer event and a `Resumed`, in this order. The events of the handlers that ran after the answer come next.
+
+When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
 
 One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
 
@@ -229,6 +231,8 @@ async def test_a_function_is_no_event_value():
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
 
+A merge function (`reducer=`) that changes its left value in place gets each write two times on LangGraph. Return a new value from it.
+
 ## What a TestThread does not cover
 
 Keep some tests on the production checkpointer, or on the stream, for these points:
@@ -255,6 +259,8 @@ A `TestThread` refuses these cases with an error that names the next step:
 - A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
 - A value that is not an `Event`.
 
-After a `NotImplementedError`, `open_question` does not show the questions of that run. Do not use the thread after this error.
+After a `NotImplementedError`, `log` and `open_question` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+
+When a handler raises in the run that opens these questions, the error of the handler reaches the test. The refusal is a note of that error.
 
 When a reducer raises while it merges, `log` and `state` can stay as they were before the `send()` or the `answer()`. No value can show the round that did not merge.
