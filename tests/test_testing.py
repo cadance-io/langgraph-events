@@ -428,6 +428,24 @@ def describe_TestThread():
 
                 assert any("2 questions are open" in n for n in raised.value.__notes__)
 
+            def when_the_read_after_the_error_fails():
+                async def it_raises_the_error_of_the_handler(monkeypatch):
+                    async def lost(*args: object) -> None:
+                        raise ConnectionError("store down")
+
+                    @on(OrderPlaced)
+                    def charge(event: OrderPlaced) -> PaymentTaken:
+                        monkeypatch.setattr(graph.compiled, "aget_state", lost)
+                        raise CardDeclinedError("no funds")
+
+                    graph = graph_of(charge)
+                    thread = await TestThread.start(graph)
+
+                    with pytest.raises(CardDeclinedError, match="no funds") as raised:
+                        await thread.send(OrderPlaced())
+
+                    assert any("store down" in n for n in raised.value.__notes__)
+
         def when_an_answer_opens_two_questions():
             async def _answered() -> TestThread:
                 @on(Approved)

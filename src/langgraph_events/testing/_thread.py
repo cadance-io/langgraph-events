@@ -158,8 +158,8 @@ class TestThread:
         """Run the body as the one active run of the thread, then read the
         thread.
 
-        When the body raises, its error reaches the caller, with the refusal
-        of the read as a note.
+        When the body raises, its error reaches the caller. A refusal or an
+        error of the read is added to it as a note.
         """
         if self._refusal is not None:
             raise NotImplementedError(self._refusal)
@@ -177,6 +177,10 @@ class TestThread:
                 await self._read()
             except NotImplementedError as refusal:
                 error.add_note(str(refusal))
+            except Exception as read_error:
+                error.add_note(
+                    f"The read of the thread after it failed: {read_error!r}"
+                )
             raise
         else:
             await self._read()
