@@ -779,6 +779,20 @@ def describe_TestThread():
                     )
 
         def when_no_raises_declares_the_exception():
+            async def it_keeps_the_cause_of_the_exception_beside_a_sibling():
+                @on(OrderPlaced)
+                def take_payment(event: OrderPlaced) -> PaymentTaken:
+                    raise CardDeclinedError("declined") from KeyError("card")
+
+                async def flow(thread: TestThread) -> None:
+                    with pytest.raises(CardDeclinedError) as raised:
+                        await thread.send(OrderPlaced())
+                    assert isinstance(raised.value.__cause__, KeyError)
+
+                await on_each_engine(
+                    lambda: graph_of(take_payment, reserve_stock), flow
+                )
+
             async def it_raises_and_keeps_the_result_of_a_finished_sibling():
                 finished: list[str] = []
 

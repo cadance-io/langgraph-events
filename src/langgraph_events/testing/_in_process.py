@@ -180,6 +180,7 @@ class InProcessRun:
             await run(names[0])
         else:
             tasks: dict[str, asyncio.Task[None]] = {}
+            error: BaseException | None = None
             try:
                 async with asyncio.TaskGroup() as group:
                     for name in names:
@@ -188,7 +189,10 @@ class InProcessRun:
                 for name, task in tasks.items():
                     if task.cancelling():
                         finished.pop(name, None)
-                raise raised.exceptions[0] from None
+                error = raised.exceptions[0]
+            if error is not None:
+                # Outside the except block, so the error keeps its own cause.
+                raise error
         return [updates[name] for name in sorted(updates)]
 
     async def _run_handler(

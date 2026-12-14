@@ -163,9 +163,9 @@ With a checkpointer, a thread exists only as saved values between two runs. `InP
 - After each round, the loop saves each channel that the round wrote. A channel holds the log or the value of one reducer.
 - What one handler returns is saved as soon as the handler finishes. An answer is saved before the handler runs again.
 
-So a value that the serde cannot save raises before the next round. A note on the error names the handler, the reducer or the call that gave it. The test reads loaded copies.
+So a value that the serde cannot save raises before the next round. A note on the error names what gave it: the handler, `answer()`, `events` for a sent event or `history=`, or `__seed__` for a reducer value of a sent event. The test reads loaded copies.
 
-A change in place has the same effect as on LangGraph. A handler that appends to an injected reducer value changes no later run. A handler that changes a field of its event changes the log, because the end of the round saves the whole log again.
+A change in place has the same effect as on LangGraph. When a handler appends to an injected reducer value, no later run sees the change, unless the same run writes that reducer later. A handler that changes a field of its event changes the log, because the end of the round saves the whole log again.
 
 The check uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
 
@@ -180,6 +180,8 @@ async def test_a_function_is_no_event_value():
     with pytest.raises(TypeError, match="not msgpack serializable"):
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
+
+The check saves the whole log after each round, so its time grows with the length of the log. With 1000 events in the log, one `send()` takes about 25 ms.
 
 `InProcess(save_check=False)` gives up this rule. The thread then keeps the live objects, and a test loses three checks:
 
@@ -199,6 +201,7 @@ Keep some tests on `OnLangGraph()` or on the production checkpointer for these p
 - The end of a failed round. When a handler raises, both engines cancel its siblings. `InProcess()` waits until each sibling ends. LangGraph does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
 - Which error a round raises when two handlers raise. LangGraph can raise either one.
 - When the error of an unsavable value comes. `InProcess()` raises at once. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
+- A reducer whose merge function changes its left value in place, with `history=`. The two engines can give different values. Return a new value from the merge function.
 - `recursion_limit=`. `InProcess()` refuses a graph that sets it.
 
 ## What a TestThread refuses
