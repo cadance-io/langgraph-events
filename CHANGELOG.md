@@ -25,7 +25,7 @@ Each row is one breaking change.
 
 ### Added
 
-- **`langgraph_events.testing` runs one behaviour of a graph in a test.** `TestThread(graph)` sends an event and runs until the thread waits for an answer or ends. The default engine, `InProcess()`, runs the nodes of the graph in a plain loop, with no checkpointer. `OnLangGraph()` runs the graph as it was built. The test body stays the same on both. `history=` starts a thread after events that already happened. `InProcess()` saves and loads in memory what a checkpointer stores, so a value that the serde cannot save fails the test. See [Testing](docs/testing.md). See #272.
+- **`langgraph_events.testing` runs one behaviour of a graph in a test.** `TestThread(graph)` sends an event and runs until the thread waits for an answer or ends. The default engine, `InProcess()`, runs the nodes of the graph in a plain loop, with no checkpointer and no compile. `OnLangGraph()` runs the graph as it was built. The test body stays the same on both. `history=` starts a thread after events that already happened. `thread_id=` sets the id that a handler reads from its config. `InProcess()` saves and loads in memory what a checkpointer stores, so a value that the serde cannot save fails the test. See [Testing](docs/testing.md). See #272.
 
 ### Fixed
 

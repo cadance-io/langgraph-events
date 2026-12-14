@@ -51,6 +51,8 @@ class TestThread:
             reducers, and no handler runs for them.
         context: The run context of each run, for a graph with a
             ``context_schema``.
+        thread_id: The ``thread_id`` in the config of each handler. ``None``
+            makes a new one.
     """
 
     __test__ = False
@@ -62,11 +64,14 @@ class TestThread:
         engine: InProcess | OnLangGraph = _DEFAULT_ENGINE,
         history: Sequence[Event] = (),
         context: object = None,
+        thread_id: str | None = None,
     ) -> None:
         for event in history:
             _require_event("each item of history=", event)
         context = graph.topology.require_context(context)
-        config: RunnableConfig = {"configurable": {"thread_id": uuid.uuid4().hex}}
+        if thread_id is None:
+            thread_id = uuid.uuid4().hex
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
         self._graph = graph
         self._run: _Run = (
             InProcessRun(engine, graph, config, context, history)

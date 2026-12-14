@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from langgraph._internal._typing import MISSING
-from langgraph.channels.base import BaseChannel
 
 from langgraph_events._causes import pad_causes
 from langgraph_events._event import Interrupted
@@ -12,6 +11,8 @@ from langgraph_events._internal import make_seed_node
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from langgraph.channels.base import BaseChannel
 
     from langgraph_events._event import Event
     from langgraph_events._graph import EventGraph
@@ -67,14 +68,8 @@ class Channels:
     @classmethod
     def new(cls, graph: EventGraph) -> Channels:
         """The empty channels that each node of *graph* reads."""
-        names = graph.compiled.nodes["__router__"].channels
-        return cls(
-            {
-                name: channel.from_checkpoint(MISSING)
-                for name, channel in graph.compiled.channels.items()
-                if name in names and isinstance(channel, BaseChannel)
-            }
-        )
+        channels = graph.topology._channels
+        return cls({n: c.from_checkpoint(MISSING) for n, c in channels.items()})
 
     def values(self) -> StateDict:
         return {n: c.get() for n, c in self._channels.items() if c.is_available()}
@@ -83,12 +78,12 @@ class Channels:
         for name, channel in self._channels.items():
             channel.update([u[name] for u in updates if name in u])
 
-    def map(self, change: Callable[[Any], Any]) -> Channels:
-        """These channels, with *change* applied to each value."""
+    def map(self, change: Callable[[str, Any], Any]) -> Channels:
+        """These channels, with *change* applied to each name and value."""
         return Channels(
             {
                 name: channel.from_checkpoint(
-                    change(channel.get()) if channel.is_available() else MISSING
+                    change(name, channel.get()) if channel.is_available() else MISSING
                 )
                 for name, channel in self._channels.items()
             }

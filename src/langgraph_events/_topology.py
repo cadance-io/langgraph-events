@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
 )
+from langgraph.channels.base import BaseChannel
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -927,6 +928,40 @@ class EventTopology:
             model_provider=model_provider,
         )
 
+    def _state_graph(self) -> StateGraph[Any]:
+        """A ``StateGraph`` with the state channels of the topology, and no node."""
+        reducers = self._reducers
+        # Dynamic state schema with per-reducer channels
+        state_schema = build_state_schema(reducers)
+
+        # Always include reducer channels — filtering is an output concern
+        out_schema: Any = _OutputState
+        if reducers:
+            reducer_fields: dict[str, Any] = {
+                "events": list[Event],
+                "causes": list[CauseEntry],
+            }
+            for name, r in reducers.items():
+                reducer_fields[name] = r.output_type()
+            _OutputWithReducers = TypedDict("_OutputWithReducers", reducer_fields)  # type: ignore[misc]
+            out_schema = _OutputWithReducers
+
+        return StateGraph(
+            state_schema,
+            input_schema=_InputState,  # type: ignore[arg-type]
+            output_schema=out_schema,
+            context_schema=self._context_schema,
+        )
+
+    @functools.cached_property
+    def _channels(self) -> dict[str, BaseChannel]:
+        """Each state channel of the topology, by name."""
+        return {
+            name: channel
+            for name, channel in self._state_graph().channels.items()
+            if isinstance(channel, BaseChannel)
+        }
+
     def _compile(
         self,
         bound: Sequence[BoundHandler] | None,
@@ -945,27 +980,7 @@ class EventTopology:
         """
         reducers = self._reducers
         handler_metas = self._handler_metas
-        # Dynamic state schema with per-reducer channels
-        state_schema = build_state_schema(reducers)
-
-        # Always include reducer channels — filtering is an output concern
-        out_schema: Any = _OutputState
-        if reducers:
-            reducer_fields: dict[str, Any] = {
-                "events": list[Event],
-                "causes": list[CauseEntry],
-            }
-            for name, r in reducers.items():
-                reducer_fields[name] = r.output_type()
-            _OutputWithReducers = TypedDict("_OutputWithReducers", reducer_fields)  # type: ignore[misc]
-            out_schema = _OutputWithReducers
-
-        graph: StateGraph[Any] = StateGraph(
-            state_schema,
-            input_schema=_InputState,  # type: ignore[arg-type]
-            output_schema=out_schema,
-            context_schema=self._context_schema,
-        )
+        graph = self._state_graph()
 
         # --- nodes ---
         seed_node = make_seed_node(reducers=reducers)

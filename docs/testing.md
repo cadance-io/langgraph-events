@@ -93,6 +93,8 @@ async def test_an_approved_order_is_paid():
 
 Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
 
+`thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, the first `send()` on `OnLangGraph()` raises. `InProcess()` does not read the checkpointer, so it starts an empty thread.
+
 ## The three choices
 
 A test chooses how much of the application is real.
@@ -140,11 +142,21 @@ async def test_an_approval_charges_the_total_of_the_order():
 
 WARNING: `history` can hold a log that no run of the graph gives. The test then passes on a state that the application never reaches. Copy the events from a real log, or cover the path from the first event with one other test.
 
+A value in `history` that the serde cannot save raises. `InProcess()` raises when the test builds the `TestThread`. `OnLangGraph()` raises at the first `send()`.
+
 `history` opens no question. A thread waits only after a handler asked.
 
 ## What the save check covers
 
-A checkpointer saves each event. An event that it cannot save fails in production only. So `InProcess()` saves and loads in memory what a checkpointer stores: each event, each question, each answer and each reducer value. It uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
+A checkpointer saves each event. An event that it cannot save fails in production only. So `InProcess()` saves and loads in memory what a test or a handler gives to the checkpointer:
+
+| Value | Saved |
+|---|---|
+| An event, a question or an answer | Before the next handler runs |
+| What one handler adds to a reducer | Before the next handler runs |
+| The merged value of a reducer | At the end of the `send()` or the `answer()` |
+
+The test then reads the loaded copies. The check uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
 
 ```python
 class PhotoAdded(IntegrationEvent):

@@ -6,6 +6,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+from langchain_core.callbacks import AsyncCallbackManager
+from langchain_core.runnables.config import set_config_context
 from langgraph._internal._constants import (
     CONFIG_KEY_RUNTIME,
     CONFIG_KEY_SCRATCHPAD,
@@ -25,7 +27,7 @@ from langgraph_events._internal import (
 from langgraph_events.testing._state import Channels, ThreadState, history_update
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Coroutine, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.serde.base import SerializerProtocol
@@ -34,13 +36,15 @@ if TYPE_CHECKING:
     from langgraph_events._graph import EventGraph
     from langgraph_events._types import StateDict
 
+    type _Node = Callable[[StateDict, RunnableConfig], Coroutine[Any, Any, StateDict]]
+
 
 @dataclass(frozen=True)
 class InProcess:
     """Runs the nodes of the graph in a plain loop, and stores no checkpoint.
 
-    With *save_check*, each value that a checkpointer stores is saved and
-    loaded in memory. The check uses the serde of the checkpointer of the
+    With *save_check*, each event, question, answer and reducer value is saved
+    and loaded in memory. The check uses the serde of the checkpointer of the
     graph, or ``graph.topology.serde()`` for a graph that has none.
     """
 
@@ -56,6 +60,14 @@ class _Pause:
 
 
 @dataclass
+class _Finished:
+    """The update of a handler, and its saved and loaded copy."""
+
+    update: StateDict
+    loaded: StateDict
+
+
+@dataclass
 class _Round:
     """The handlers that one dispatch started, and how far each one is.
 
@@ -63,7 +75,7 @@ class _Round:
     """
 
     handlers: Sequence[str] = ()
-    finished: dict[str, StateDict] = field(default_factory=dict)
+    finished: dict[str, _Finished] = field(default_factory=dict)
     paused: dict[str, _Pause] = field(default_factory=dict)
 
     @property
@@ -74,7 +86,7 @@ class _Round:
     def updates(self) -> list[StateDict]:
         """The update of each finished handler, in the order that LangGraph
         merges them."""
-        return [self.finished[name] for name in sorted(self.finished)]
+        return [self.finished[name].update for name in sorted(self.finished)]
 
 
 class InProcessRun:
@@ -95,8 +107,15 @@ class InProcessRun:
                 "or use OnLangGraph()."
             )
         self._serde = _serde_of(graph) if engine.save_check else None
-        self._nodes = graph.compiled.nodes
-        self._seed = make_seed_node(dict(graph.topology.reducers))
+        self._copies: dict[int, Event] = {}
+        """The loaded copy of each event that this run saved, by the id of the
+        event. The channels hold the event, so its id stays its own."""
+        self._written: set[str] = set()
+        self._graph = graph
+        self._handlers = {bound.meta.node_name: bound for bound in graph._handlers}
+        self._nodes: dict[str, _Node] = {}
+        self._reducers = graph.topology.reducers
+        self._seed = make_seed_node(dict(self._reducers))
         self._route = make_router_node(graph._max_rounds)
         self._dispatch = make_dispatch([bound.meta for bound in graph._handlers])
         self._configurable = config["configurable"]
@@ -106,8 +125,10 @@ class InProcessRun:
         self._round = _Round()
         self._channels = Channels.new(graph)
         if history:
-            self._write(history_update(graph, history))
-            self._channels = self._channels.map(self._saved)
+            update = history_update(graph, history)
+            self._save(update)
+            self._merge(update)
+            self._load()
 
     @property
     def state(self) -> ThreadState:
@@ -118,8 +139,12 @@ class InProcessRun:
 
     async def send(self, event: Event) -> None:
         self._round = _Round()
-        self._write({"events": [event], "causes": [None]})
-        self._write(self._seed(self._channels.values()))
+        sent: StateDict = {"events": [event], "causes": [None]}
+        self._save(sent)
+        self._merge(sent)
+        seeded = self._seed(self._channels.values())
+        self._save(seeded)
+        self._merge(seeded)
         self._round = self._next_round()
         await self._run_rounds()
 
@@ -138,16 +163,12 @@ class InProcessRun:
                 answer = None
                 if self._round.paused:
                     break
-                self._channels.write(*self._round.updates)
+                self._merge(*self._round.updates)
                 self._round.finished.clear()
-                self._write(self._route(self._channels.values(), {}))
+                self._merge(self._route(self._channels.values(), {}))
                 self._round = self._next_round()
         finally:
-            self._channels = self._channels.map(self._saved)
-            self._round.finished = {
-                name: self._saved_update(update)
-                for name, update in self._round.finished.items()
-            }
+            self._load()
         # Refuses two open questions here, at the pause.
         self.state.open_question  # noqa: B018
 
@@ -193,8 +214,7 @@ class InProcessRun:
                 self._saved(pending.value), self._saved(answers)
             )
         else:
-            self._saved_update(update)
-            self._round.finished[name] = update
+            self._round.finished[name] = _Finished(update, self._save(update))
             self._round.paused.pop(name, None)
 
     async def _run_node(self, name: str, answers: Sequence[Event] = ()) -> StateDict:
@@ -205,16 +225,65 @@ class InProcessRun:
                 CONFIG_KEY_RUNTIME: self._runtime,
                 CONFIG_KEY_SCRATCHPAD: _scratchpad(answers),
                 CONFIG_KEY_SEND: lambda writes: None,
-            }
+            },
+            # LangChain refuses a custom event that has no parent run.
+            "callbacks": AsyncCallbackManager([], parent_run_id=uuid.uuid4()),
         }
-        return await self._nodes[name].bound.ainvoke(self._channels.values(), config)
+        if name not in self._nodes:
+            node = self._graph.topology._handler_node(
+                self._handlers[name], self._graph.namespaces
+            )
+            # ``ainvoke`` gives the same result, and reads the signature of
+            # the function at each call.
+            self._nodes[name] = cast("_Node", node.afunc)
+        with set_config_context(config) as run_context:
+            return await asyncio.create_task(
+                self._nodes[name](self._channels.values(), config),
+                context=run_context,
+            )
 
-    def _write(self, update: StateDict) -> None:
-        self._saved_update(update)
-        self._channels.write(update)
+    def _merge(self, *updates: StateDict) -> None:
+        self._channels.write(*updates)
+        self._written.update(*updates)
 
-    def _saved_update(self, update: StateDict) -> StateDict:
-        return {name: self._saved(value) for name, value in update.items()}
+    def _save(self, update: StateDict) -> StateDict:
+        """*update*, with each event and each reducer value saved and loaded.
+
+        The library builds the other values, so no save of them can fail.
+        """
+        loaded = {
+            name: self._saved(value)
+            if name == "events" or name in self._reducers
+            else value
+            for name, value in update.items()
+        }
+        for event, copy in zip(
+            update.get("events", ()), loaded.get("events", ()), strict=True
+        ):
+            self._copies[id(event)] = copy
+        return loaded
+
+    def _load(self) -> None:
+        """Replace each value that the run wrote with its loaded copy.
+
+        An event was saved when it was written. A merged reducer value is new,
+        so it is saved here.
+        """
+        if self._serde is None:
+            return
+
+        def loaded(name: str, value: Any) -> Any:  # noqa: ANN401 - the value of any channel
+            if name in ("events", "_pending"):
+                return [self._copies.get(id(event), event) for event in value]
+            if name in self._reducers and name in self._written:
+                return self._saved(value)
+            return value
+
+        self._channels = self._channels.map(loaded)
+        for done in self._round.finished.values():
+            done.update = done.loaded
+        self._copies.clear()
+        self._written.clear()
 
     def _saved(self, value: Any) -> Any:  # noqa: ANN401 - the value of any channel
         """*value*, saved and loaded when the engine has ``save_check``."""

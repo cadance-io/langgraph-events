@@ -179,11 +179,11 @@ Import from `langgraph_events.testing`. The main package does not import it. See
 
 | Export | Type | Description |
 |---|---|---|
-| `TestThread(graph, *, engine=InProcess(), history=(), context=None)` | Class | A new thread of *graph* for a test. `history` is a sequence of events that already happened. They fill the log and the reducers, and no handler runs for them. Raises `TypeError` for a context that does not fit the `context_schema` |
-| `TestThread.send(event)` / `.answer(event)` | Async method | Runs until the thread waits for an answer or ends. `send()` raises `RuntimeError` while a question is open. `answer()` raises it when no question is open. Both raise `TypeError` for a value that is not an `Event` |
+| `TestThread(graph, *, engine=InProcess(), history=(), context=None, thread_id=None)` | Class | A new thread of *graph* for a test. `history` is a sequence of events that already happened. They fill the log and the reducers, and no handler runs for them. `thread_id` is the id in the config of each handler, and `None` makes a new one. Raises `TypeError` for a context that does not fit the `context_schema` |
+| `TestThread.send(event)` / `.answer(event)` | Async method | Runs until the thread waits for an answer or ends. `send()` raises `RuntimeError` while a question is open. `answer()` raises it when no question is open. Both raise `TypeError` for a value that is not an `Event`. On `OnLangGraph()`, the first `send()` raises `ValueError` when the checkpointer already holds the `thread_id` |
 | `TestThread.open_question` | Property | The open `Interrupted`, or `None`. Raises `NotImplementedError` when two or more questions are open, or when the question is not an `Interrupted` |
 | `TestThread.log` / `.state` | Property | The `EventLog`, and the value of each reducer and each `Derived` by name |
-| `InProcess(save_check=True)` | Frozen dataclass | The engine that runs the nodes in a plain loop. With `save_check`, it saves and loads in memory what a checkpointer stores. `TestThread` raises `ValueError` for a graph with `recursion_limit=` |
+| `InProcess(save_check=True)` | Frozen dataclass | The engine that runs the nodes in a plain loop. It does not compile the graph. With `save_check`, it saves and loads in memory what a checkpointer stores. `TestThread` raises `ValueError` for a graph with `recursion_limit=` |
 | `OnLangGraph()` | Frozen dataclass | The engine that runs the graph as it was built. `TestThread` raises `ValueError` for a graph with no checkpointer |
 
 ## AG-UI Subpackage

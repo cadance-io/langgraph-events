@@ -48,6 +48,7 @@ from langgraph_events import (
     RunScoped,
     ScalarReducer,
     Scatter,
+    aemit_custom,
     emit_custom,
     on,
 )
@@ -106,6 +107,10 @@ class AddressGiven(IntegrationEvent):
 
 
 class NoteAdded(IntegrationEvent):
+    payload: Any = None
+
+
+class ItemNoted(IntegrationEvent):
     payload: Any = None
 
 
@@ -375,8 +380,9 @@ def describe_TestThread():
         def when_a_handler_emits_a_custom_event():
             async def it_runs_the_handler():
                 @on(OrderPlaced)
-                def emit(event: OrderPlaced) -> StockReserved:
+                async def emit(event: OrderPlaced) -> StockReserved:
                     emit_custom("progress", {"done": 1})
+                    await aemit_custom("progress", {"done": 2})
                     return StockReserved()
 
                 thread = await on_each_engine(
@@ -812,6 +818,46 @@ def describe_TestThread():
 
             assert seen[0] == seen[1] != seen[2]
 
+    def describe_thread_id():
+        @on(OrderPlaced)
+        def _name_thread(event: OrderPlaced, config: RunnableConfig) -> ReceiptSent:
+            return ReceiptSent(text=config["configurable"]["thread_id"])
+
+        def when_the_test_gives_one():
+            async def it_reaches_the_config_of_a_handler():
+                thread = await on_each_engine(
+                    lambda: graph_of(_name_thread),
+                    sending(OrderPlaced(), OrderPlaced()),
+                    history=[StockReserved()],
+                    thread_id="order-7",
+                )
+
+                receipts = thread.log.filter(ReceiptSent)
+                assert [e.text for e in receipts] == ["order-7", "order-7"]
+
+        def when_the_checkpointer_holds_the_thread():
+            async def it_refuses_the_first_event_on_langgraph():
+                graph = graph_of(_name_thread)
+                engine = OnLangGraph()
+                await TestThread(graph, engine=engine, thread_id="a").send(
+                    OrderPlaced()
+                )
+                thread = TestThread(graph, engine=engine, thread_id="a")
+
+                with pytest.raises(ValueError, match="already holds the thread 'a'"):
+                    await thread.send(OrderPlaced())
+
+            async def it_starts_empty_in_process():
+                graph = graph_of(_name_thread)
+                await TestThread(graph, engine=OnLangGraph(), thread_id="a").send(
+                    OrderPlaced()
+                )
+                thread = TestThread(graph, thread_id="a")
+
+                await thread.send(OrderPlaced())
+
+                assert names(thread) == ["OrderPlaced", "ReceiptSent"]
+
     def describe_state():
         async def it_gives_each_reducer_and_Derived_by_name():
             def stage_of(total: float | None, log: EventLog) -> str:
@@ -1037,6 +1083,76 @@ def describe_InProcess():
                 await thread.send(OrderPlaced())
             assert received == []
             assert names(thread) == ["OrderPlaced"]
+
+        def describe_a_reducer():
+            def _reducing(reducer: Any) -> Callable[[], EventGraph]:
+                return lambda: graph_of(send_receipt, reducers=[reducer])
+
+            replaced = ScalarReducer[PaymentTaken | ReceiptSent, Any](
+                name="last",
+                event_type=PaymentTaken | ReceiptSent,
+                fn=lambda e: _unsaved() if isinstance(e, PaymentTaken) else "paid",
+            )
+            folded = FoldReducer[Any, ReceiptSent](
+                name="fold",
+                event_type=ReceiptSent,
+                default_factory=lambda: None,
+                fold=lambda state, event: _unsaved(),
+            )
+
+            @pytest.mark.parametrize(
+                "reducer", [replaced, folded], ids=["last", "fold"]
+            )
+            @pytest.mark.parametrize("engine", COMPARED, ids=repr)
+            async def it_refuses_a_value_that_the_serde_cannot_save(
+                reducer: Any, engine: Engine
+            ):
+                thread = TestThread(_reducing(reducer)(), engine=engine)
+
+                with pytest.raises(TypeError, match="serializable"):
+                    await thread.send(PaymentTaken())
+
+        async def it_shows_loaded_copies_to_the_test_and_to_a_resumed_handler():
+            """The default serde loads an exception as its text."""
+            seen: list[Any] = []
+
+            @on(NoteAdded)
+            def ask(event: NoteAdded) -> NoteRequested:
+                seen.append(type(event.payload))
+                return NoteRequested(payload=ValueError("asked"))
+
+            @on(NoteAdded)
+            def reply(event: NoteAdded) -> ItemNoted:
+                return ItemNoted(payload=ValueError("replied"))
+
+            notes = Reducer[ItemNoted, Any](
+                name="notes", event_type=ItemNoted, fn=lambda e: [e.payload]
+            )
+
+            async def flow(thread: TestThread) -> None:
+                seen.clear()
+                await thread.send(NoteAdded(payload=ValueError("sent")))
+                assert thread.open_question == NoteRequested(
+                    payload="ValueError('asked')"
+                )
+                assert thread.state == {"notes": ["ValueError('replied')"]}
+                await thread.answer(ItemNoted(payload=ValueError("answered")))
+                assert seen == [ValueError, str]
+
+            thread = await on_each_engine(
+                lambda: graph_of(ask, reply, reducers=[notes]), flow
+            )
+
+            assert thread.log.first(NoteAdded) == NoteAdded(
+                payload="ValueError('sent')"
+            )
+            assert [e.payload for e in thread.log.filter(ItemNoted)] == [
+                "ValueError('answered')",
+                "ValueError('replied')",
+            ]
+            assert thread.state == {
+                "notes": ["ValueError('answered')", "ValueError('replied')"]
+            }
 
         @pytest.mark.parametrize("flow", flows)
         async def it_takes_such_an_event_after_an_opt_out(
