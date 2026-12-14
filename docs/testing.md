@@ -2,7 +2,14 @@
 
 `langgraph_events.testing` runs one behaviour of a graph in a test. A behaviour starts at an event. It ends when the thread waits for an answer, or when no handler matches.
 
-Import it only in tests. The package has no dependency on pytest. Its methods are `async`, so a pytest suite needs a plugin such as `pytest-asyncio`.
+Import it only in tests. The package has no dependency on pytest. Its methods are `async`, so a pytest suite needs a plugin. The tests on this page need `pytest-asyncio` and this setting in `pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+Without the setting, put `@pytest.mark.asyncio` on each `async` test.
 
 ## The example
 
@@ -91,6 +98,8 @@ async def test_an_approved_order_is_paid():
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
+One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
+
 Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
 
 `thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, the first `send()` on `OnLangGraph()` raises. `InProcess()` does not read the checkpointer, so it starts an empty thread.
@@ -142,21 +151,23 @@ async def test_an_approval_charges_the_total_of_the_order():
 
 WARNING: `history` can hold a log that no run of the graph gives. The test then passes on a state that the application never reaches. Copy the events from a real log, or cover the path from the first event with one other test.
 
-A value in `history` that the serde cannot save raises. `InProcess()` raises when the test builds the `TestThread`. `OnLangGraph()` raises at the first `send()`.
+A value in `history` that the serde cannot save raises when the test builds the `TestThread`.
 
 `history` opens no question. A thread waits only after a handler asked.
 
 ## What the save check covers
 
-A checkpointer saves each event. An event that it cannot save fails in production only. So `InProcess()` saves and loads in memory what a test or a handler gives to the checkpointer:
+With a checkpointer, a thread exists only as saved values between two runs. `InProcess()` keeps this rule in memory:
 
-| Value | Saved |
-|---|---|
-| An event, a question or an answer | Before the next handler runs |
-| What one handler adds to a reducer | Before the next handler runs |
-| The merged value of a reducer | At the end of the `send()` or the `answer()` |
+- Each `send()` and each `answer()` starts from freshly loaded values.
+- After each round, the loop saves each channel that the round wrote. A channel holds the log or the value of one reducer.
+- What one handler returns is saved as soon as the handler finishes. An answer is saved before the handler runs again.
 
-The test then reads the loaded copies. The check uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
+So a value that the serde cannot save raises before the next round. A note on the error names the handler, the reducer or the call that gave it. The test reads loaded copies.
+
+A change in place has the same effect as on LangGraph. A handler that appends to an injected reducer value changes no later run. A handler that changes a field of its event changes the log, because the end of the round saves the whole log again.
+
+The check uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
 
 ```python
 class PhotoAdded(IntegrationEvent):
@@ -170,7 +181,11 @@ async def test_a_function_is_no_event_value():
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
 
-`InProcess(save_check=False)` turns the check off. The log then holds the objects that the handlers returned, not their loaded copies.
+`InProcess(save_check=False)` gives up this rule. The thread then keeps the live objects, and a test loses three checks:
+
+- A value that the serde cannot save raises nothing.
+- The test and a resumed handler read the objects that the handlers returned. They see a tuple where a checkpointer gives a list.
+- A change in place stays in the thread. This includes a change to an injected value, and a change that the test makes to `thread.state`.
 
 ## What the plain loop does not check
 
@@ -180,7 +195,10 @@ Keep some tests on `OnLangGraph()` or on the production checkpointer for these p
 - The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere.
 - `deadline=`, `pause_on=` and `stop_on=`. `TestThread` has no argument for them on either engine.
 - The LangGraph entries in the config of a handler, such as `metadata["langgraph_step"]`. The config holds the `thread_id`.
-- A reducer that changes its stored value in place. LangGraph can then count an event two times.
+- A nested LangGraph graph that calls `interrupt()` inside a handler. `InProcess()` refuses it at the question.
+- The end of a failed round. When a handler raises, both engines cancel its siblings. `InProcess()` waits until each sibling ends. LangGraph does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
+- Which error a round raises when two handlers raise. LangGraph can raise either one.
+- When the error of an unsavable value comes. `InProcess()` raises at once. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
 - `recursion_limit=`. `InProcess()` refuses a graph that sets it.
 
 ## What a TestThread refuses
@@ -191,3 +209,5 @@ Both engines refuse these cases with an error that names the next step:
 - Two questions open at the same time. `InProcess()` raises when the handlers ask. `OnLangGraph()` raises when the test reads `open_question` or calls `answer()`.
 - A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The two engines raise at the same points as for two questions.
 - A value that is not an `Event`.
+
+When a reducer raises while it merges, `log` and `state` can stay as they were before the `send()` or the `answer()`. No value can show the round that did not merge.
