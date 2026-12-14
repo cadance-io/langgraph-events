@@ -184,10 +184,10 @@ class TestThread:
         """Read the thread from LangGraph, and refuse a question that a
         ``TestThread`` cannot answer.
 
-        The read keeps a copy of the loaded values, so a change in place
-        reaches LangGraph only through a later run. After a refusal, the
-        thread keeps its last read, and each later ``send()`` and ``answer()``
-        raises the same refusal.
+        The read keeps a copy of the loaded values. A change in place never
+        reaches LangGraph, and the next run reads the thread again. After a
+        refusal, the thread keeps its last read, and each later ``send()`` and
+        ``answer()`` raises the same refusal.
         """
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
