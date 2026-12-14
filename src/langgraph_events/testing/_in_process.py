@@ -12,12 +12,14 @@ from langgraph._internal._constants import (
     CONFIG_KEY_RUNTIME,
     CONFIG_KEY_SCRATCHPAD,
     CONFIG_KEY_SEND,
+    CONFIG_KEY_TASK_ID,
 )
 from langgraph._internal._scratchpad import PregelScratchpad
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END
 from langgraph.runtime import Runtime
+from langgraph.types import Interrupt
 
 from langgraph_events._internal import (
     make_dispatch,
@@ -43,54 +45,39 @@ if TYPE_CHECKING:
 class InProcess:
     """Runs the nodes of the graph in a plain loop, and stores no checkpoint.
 
-    With *save_check*, each event, question, answer and reducer value is saved
-    and loaded in memory. The check uses the serde of the checkpointer of the
+    With *save_check*, a thread exists only as saved values between two runs, as
+    with a checkpointer. Each run starts from freshly loaded values, and saves
+    each value that it writes. It uses the serde of the checkpointer of the
     graph, or ``graph.topology.serde()`` for a graph that has none.
+
+    Without it, the thread keeps the live objects. Then a value that the serde
+    cannot save raises nothing, the test reads no loaded copy, and a change in
+    place of a value stays in the thread.
     """
 
     save_check: bool = True
 
 
 @dataclass
-class _Pause:
-    """A handler that waits: its question, and the answers it already got."""
+class _Step:
+    """The nodes that run on one state, and what each one saved.
 
-    question: object
-    answers: list[Event]
-
-
-@dataclass
-class _Finished:
-    """The update of a handler, and its saved and loaded copy."""
-
-    update: StateDict
-    loaded: StateDict
-
-
-@dataclass
-class _Round:
-    """The handlers that one dispatch started, and how far each one is.
-
-    A handler in neither mapping has not run, or it raised.
+    A node in neither mapping has not run, or it raised.
     """
 
-    handlers: Sequence[str] = ()
-    finished: dict[str, _Finished] = field(default_factory=dict)
-    paused: dict[str, _Pause] = field(default_factory=dict)
-
-    @property
-    def unfinished(self) -> list[str]:
-        return [name for name in self.handlers if name not in self.finished]
-
-    @property
-    def updates(self) -> list[StateDict]:
-        """The update of each finished handler, in the order that LangGraph
-        merges them."""
-        return [self.finished[name].update for name in sorted(self.finished)]
+    nodes: Sequence[str] = ()
+    finished: dict[str, object] = field(default_factory=dict)
+    """The saved update of each node that finished."""
+    paused: dict[str, object] = field(default_factory=dict)
+    """The saved question of each node that waits, with its earlier answers."""
 
 
 class InProcessRun:
-    """One thread that a plain loop runs."""
+    """One thread that a plain loop runs.
+
+    ``_saved`` and ``_step`` hold the thread. The live channels belong to one
+    run, and a step writes them only after each of its nodes finished.
+    """
 
     def __init__(
         self,
@@ -107,124 +94,115 @@ class InProcessRun:
                 "or use OnLangGraph()."
             )
         self._serde = _serde_of(graph) if engine.save_check else None
-        self._copies: dict[int, Event] = {}
-        """The loaded copy of each event that this run saved, by the id of the
-        event. The channels hold the event, so its id stays its own."""
-        self._written: set[str] = set()
         self._graph = graph
         self._handlers = {bound.meta.node_name: bound for bound in graph._handlers}
         self._nodes: dict[str, _Node] = {}
-        self._reducers = graph.topology.reducers
-        self._seed = make_seed_node(dict(self._reducers))
+        self._seed = make_seed_node(dict(graph.topology.reducers))
         self._route = make_router_node(graph._max_rounds)
         self._dispatch = make_dispatch([bound.meta for bound in graph._handlers])
         self._configurable = config["configurable"]
         self._runtime: Runtime[Any] = Runtime(
             context=cast("Any", context), store=graph._base_store
         )
-        self._round = _Round()
-        self._channels = Channels.new(graph)
+        self._saved: dict[str, object] = {}
+        self._step = _Step()
         if history:
-            update = history_update(graph, history)
-            self._save(update)
-            self._merge(update)
-            self._load()
-
-    @property
-    def state(self) -> ThreadState:
-        channels = self._channels.copy()
-        channels.write(*self._round.updates)
-        questions = [pause.question for pause in self._round.paused.values()]
-        return ThreadState(channels.values(), questions)
+            self._commit(self._load_channels(), history_update(graph, history))
+        self.state = self._read()
 
     async def send(self, event: Event) -> None:
-        self._round = _Round()
-        sent: StateDict = {"events": [event], "causes": [None]}
-        self._save(sent)
-        self._merge(sent)
-        seeded = self._seed(self._channels.values())
-        self._save(seeded)
-        self._merge(seeded)
-        self._round = self._next_round()
-        await self._run_rounds()
+        channels = self._load_channels()
+        self._commit(channels, {"events": [event], "causes": [None]})
+        await self._run(channels)
 
     async def answer(self, event: Event) -> None:
-        await self._run_rounds(event)
+        # No event stores an answer that a direct interrupt() call receives.
+        self._save(event, "answer()")
+        await self._run(self._load_channels(), event)
 
-    async def _run_rounds(self, answer: Event | None = None) -> None:
-        """Run until a handler waits, or until no handler matches.
-
-        The run works on the values of the handlers, as LangGraph does. Only
-        its end replaces them with the loaded copies.
-        """
+    async def _run(self, channels: Channels, answer: Event | None = None) -> None:
+        """Run until a handler waits, or until no handler matches."""
         try:
-            while self._round.handlers:
-                await self._run_handlers(answer)
-                answer = None
-                if self._round.paused:
+            if not self._step.nodes:
+                self._advance(channels, "__seed__", self._seed(channels.values()))
+            while self._step.nodes:
+                updates = await self._run_handlers(channels, answer)
+                if self._step.paused:
                     break
-                self._merge(*self._round.updates)
-                self._round.finished.clear()
-                self._merge(self._route(self._channels.values(), {}))
-                self._round = self._next_round()
+                self._commit(channels, *updates)
+                routed = self._route(channels.values(), {})
+                self._advance(channels, "__router__", routed)
         finally:
-            self._load()
+            self.state = self._read()
         # Refuses two open questions here, at the pause.
         self.state.open_question  # noqa: B018
 
-    def _next_round(self) -> _Round:
-        target = cast("str | list[str]", self._dispatch(self._channels.values()))
-        if target == END:
-            return _Round()
-        return _Round([target] if isinstance(target, str) else target)
+    def _advance(self, channels: Channels, name: str, update: StateDict) -> None:
+        """Finish the step of the library node *name*, and start the handlers
+        that its *update* dispatches.
 
-    async def _run_handlers(self, answer: Event | None) -> None:
-        """Run each unfinished handler of the round on one state.
+        LangGraph dispatches on a copy that holds the update, before it merges
+        the update. So a reducer runs two times.
+        """
+        self._step.finished[name] = self._save(update, name)
+        dispatched = channels.copy()
+        dispatched.write(update)
+        target = cast("str | list[str]", self._dispatch(dispatched.values()))
+        self._commit(channels, update)
+        if target != END:
+            self._step = _Step([target] if isinstance(target, str) else target)
+
+    async def _run_handlers(
+        self, channels: Channels, answer: Event | None
+    ) -> list[StateDict]:
+        """The update of each handler of the step that finished, in the order of
+        the node names. A handler that finished in an earlier run does not run.
 
         A handler that raises cancels the handlers that still run, and their
         results are dropped. A lone handler runs in the task of the caller, as
         on LangGraph, so a cancel of the run reaches it directly.
         """
-        names = self._round.unfinished
+        finished = self._step.finished
+        updates = {name: self._load(update) for name, update in finished.items()}
+
+        async def run(name: str) -> None:
+            update = await self._run_handler(name, channels, answer)
+            if update is not None:
+                finished[name] = self._save(update, name)
+                updates[name] = update
+
+        names = sorted(name for name in self._step.nodes if name not in finished)
         if len(names) == 1:
-            await self._run_handler(names[0], answer)
-            return
-        tasks: dict[str, asyncio.Task[None]] = {}
-        try:
-            async with asyncio.TaskGroup() as group:
-                for name in names:
-                    tasks[name] = group.create_task(self._run_handler(name, answer))
-        except BaseExceptionGroup as raised:
-            failure = raised.exceptions[0]
+            await run(names[0])
         else:
-            return
-        for name, task in tasks.items():
-            if task.cancelling():
-                self._round.finished.pop(name, None)
-        raise failure
+            tasks: dict[str, asyncio.Task[None]] = {}
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for name in names:
+                        tasks[name] = group.create_task(run(name))
+            except BaseExceptionGroup as raised:
+                for name, task in tasks.items():
+                    if task.cancelling():
+                        finished.pop(name, None)
+                raise raised.exceptions[0] from None
+        return [updates[name] for name in sorted(updates)]
 
-    async def _run_handler(self, name: str, answer: Event | None) -> None:
-        pause = self._round.paused.get(name)
-        answers = [] if pause is None or answer is None else [*pause.answers, answer]
-        try:
-            update = await self._run_node(name, answers)
-        except GraphInterrupt as interrupt:
-            (pending,) = interrupt.args[0]
-            self._round.paused[name] = _Pause(
-                self._saved(pending.value), self._saved(answers)
-            )
-        else:
-            self._round.finished[name] = _Finished(update, self._save(update))
-            self._round.paused.pop(name, None)
-
-    async def _run_node(self, name: str, answers: Sequence[Event] = ()) -> StateDict:
+    async def _run_handler(
+        self, name: str, channels: Channels, answer: Event | None
+    ) -> StateDict | None:
+        """The update of the handler, or ``None`` when it waits."""
+        paused = self._step.paused
+        answers = [*self._load(paused[name])[1], answer] if name in paused else []
+        checkpoint_ns = f"{name}:{uuid.uuid4()}"
         config: RunnableConfig = {
             "configurable": {
                 **self._configurable,
-                "checkpoint_ns": f"{name}:{uuid.uuid4()}",
+                "checkpoint_ns": checkpoint_ns,
                 CONFIG_KEY_RUNTIME: self._runtime,
                 CONFIG_KEY_SCRATCHPAD: _scratchpad(answers),
                 CONFIG_KEY_SEND: lambda writes: None,
+                # A nested graph raises its interrupt only inside a task.
+                CONFIG_KEY_TASK_ID: name,
             },
             # LangChain refuses a custom event that has no parent run.
             "callbacks": AsyncCallbackManager([], parent_run_id=uuid.uuid4()),
@@ -236,60 +214,59 @@ class InProcessRun:
             # ``ainvoke`` gives the same result, and reads the signature of
             # the function at each call.
             self._nodes[name] = cast("_Node", node.afunc)
-        with set_config_context(config) as run_context:
-            return await asyncio.create_task(
-                self._nodes[name](self._channels.values(), config),
-                context=run_context,
-            )
+        try:
+            with set_config_context(config) as run_context:
+                update = await asyncio.create_task(
+                    self._nodes[name](channels.values(), config),
+                    context=run_context,
+                )
+        except GraphInterrupt as interrupt:
+            question = interrupt.args[0][0]
+            if question.id != Interrupt.from_ns(None, checkpoint_ns).id:
+                raise NotImplementedError(
+                    f"A nested LangGraph graph in the handler {name!r} asked "
+                    f"{question.value!r}. InProcess() cannot resume a nested "
+                    f"graph. Use OnLangGraph() for this test."
+                ) from None
+            paused[name] = self._save((question, answers), name)
+            return None
+        paused.pop(name, None)
+        return update
 
-    def _merge(self, *updates: StateDict) -> None:
-        self._channels.write(*updates)
-        self._written.update(*updates)
+    def _commit(self, channels: Channels, *updates: StateDict) -> None:
+        """End the step: merge *updates*, and save each channel that they write."""
+        channels.write(*updates)
+        values = channels.values()
+        written = {name for update in updates for name in update}
+        self._saved |= {name: self._save(values[name], name) for name in written}
+        self._step = _Step()
 
-    def _save(self, update: StateDict) -> StateDict:
-        """*update*, with each event and each reducer value saved and loaded.
+    def _load_channels(self) -> Channels:
+        return Channels.new(
+            self._graph,
+            {name: self._load(value) for name, value in self._saved.items()},
+        )
 
-        The library builds the other values, so no save of them can fail.
-        """
-        loaded = {
-            name: self._saved(value)
-            if name == "events" or name in self._reducers
-            else value
-            for name, value in update.items()
-        }
-        for event, copy in zip(
-            update.get("events", ()), loaded.get("events", ()), strict=True
-        ):
-            self._copies[id(event)] = copy
-        return loaded
+    def _read(self) -> ThreadState:
+        """The saved channels, with the saved update of each finished node."""
+        channels = self._load_channels()
+        finished = self._step.finished
+        channels.write(*(self._load(finished[name]) for name in sorted(finished)))
+        questions = [self._load(saved)[0] for saved in self._step.paused.values()]
+        return ThreadState(channels.values(), [q.value for q in questions])
 
-    def _load(self) -> None:
-        """Replace each value that the run wrote with its loaded copy.
-
-        An event was saved when it was written. A merged reducer value is new,
-        so it is saved here.
-        """
-        if self._serde is None:
-            return
-
-        def loaded(name: str, value: Any) -> Any:  # noqa: ANN401 - the value of any channel
-            if name in ("events", "_pending"):
-                return [self._copies.get(id(event), event) for event in value]
-            if name in self._reducers and name in self._written:
-                return self._saved(value)
-            return value
-
-        self._channels = self._channels.map(loaded)
-        for done in self._round.finished.values():
-            done.update = done.loaded
-        self._copies.clear()
-        self._written.clear()
-
-    def _saved(self, value: Any) -> Any:  # noqa: ANN401 - the value of any channel
-        """*value*, saved and loaded when the engine has ``save_check``."""
+    def _save(self, value: object, source: str) -> object:
+        """*value* as the serde saves it, or *value* with no ``save_check``."""
         if self._serde is None:
             return value
-        return self._serde.loads_typed(self._serde.dumps_typed(value))
+        try:
+            return self._serde.dumps_typed(value)
+        except Exception as error:
+            error.add_note(f"InProcess() cannot save a value of {source!r}.")
+            raise
+
+    def _load(self, saved: Any) -> Any:  # noqa: ANN401 - the value of any channel
+        return saved if self._serde is None else self._serde.loads_typed(saved)
 
 
 def _serde_of(graph: EventGraph) -> SerializerProtocol:

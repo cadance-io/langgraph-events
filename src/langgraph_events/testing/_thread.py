@@ -1,6 +1,7 @@
 """One thread of an ``EventGraph`` in a test."""
 
 import uuid
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Protocol
 
 from langgraph_events._event import Event
@@ -9,7 +10,7 @@ from langgraph_events.testing._in_process import InProcess, InProcessRun
 from langgraph_events.testing._on_langgraph import OnLangGraph, OnLangGraphRun
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Iterator
 
     from langchain_core.runnables import RunnableConfig
 
@@ -62,10 +63,11 @@ class TestThread:
         graph: EventGraph,
         *,
         engine: InProcess | OnLangGraph = _DEFAULT_ENGINE,
-        history: Sequence[Event] = (),
+        history: Iterable[Event] = (),
         context: object = None,
         thread_id: str | None = None,
     ) -> None:
+        history = list(history)
         for event in history:
             _require_event("each item of history=", event)
         context = graph.topology.require_context(context)
@@ -73,6 +75,7 @@ class TestThread:
             thread_id = uuid.uuid4().hex
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
         self._graph = graph
+        self._active = False
         self._run: _Run = (
             InProcessRun(engine, graph, config, context, history)
             if isinstance(engine, InProcess)
@@ -82,30 +85,48 @@ class TestThread:
     async def send(self, event: Event) -> None:
         """Send *event*, and run until the thread waits for an answer or ends.
 
-        Raises ``RuntimeError`` while a question is open.
+        Raises ``RuntimeError`` while a question is open, or while a run of the
+        thread is active.
         """
         _require_event("the value of send()", event)
-        if self._run.state.questions:
-            raise RuntimeError(
-                f"send() got {event!r}, but a question is open: "
-                f"{list(self._run.state.questions)!r}. Call answer() first."
-            )
-        await self._run.send(event)
+        with self._one_run("send()", event):
+            if self.open_question is not None:
+                raise RuntimeError(
+                    f"send() got {event!r}, but a question is open: "
+                    f"{self.open_question!r}. Call answer() first."
+                )
+            await self._run.send(event)
 
     async def answer(self, event: Event) -> None:
         """Answer the open question with *event*, and run until the thread
         waits again or ends.
 
         The handler that asked runs again from its start. Raises
-        ``RuntimeError`` when no question is open.
+        ``RuntimeError`` when no question is open, or while a run of the thread
+        is active.
         """
         _require_event("the value of answer()", event)
-        if self.open_question is None:
+        with self._one_run("answer()", event):
+            if self.open_question is None:
+                raise RuntimeError(
+                    f"answer() got {event!r}, but no question is open. Call send() "
+                    f"for a new event."
+                )
+            await self._run.answer(event)
+
+    @contextmanager
+    def _one_run(self, call: str, event: Event) -> Iterator[None]:
+        if self._active:
             raise RuntimeError(
-                f"answer() got {event!r}, but no question is open. Call send() for "
-                f"a new event."
+                f"{call} got {event!r}, but an earlier send() or answer() of this "
+                f"thread still runs. Await it first, or use one TestThread for "
+                f"each flow."
             )
-        await self._run.answer(event)
+        self._active = True
+        try:
+            yield
+        finally:
+            self._active = False
 
     @property
     def open_question(self) -> Interrupted | None:

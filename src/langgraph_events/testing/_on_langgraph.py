@@ -43,10 +43,11 @@ class OnLangGraphRun:
         self._config = config
         self._context = context
         self._unsaved_history = history_update(graph, history) if history else None
-        start = Channels.new(graph)
+        start = Channels.new(graph, {})
         if self._unsaved_history:
             start.write(self._unsaved_history)
-        self.state = ThreadState(start.values())
+        serde = self._checkpointer.serde
+        self.state = ThreadState(serde.loads_typed(serde.dumps_typed(start.values())))
 
     async def send(self, event: Event) -> None:
         if self._is_new:

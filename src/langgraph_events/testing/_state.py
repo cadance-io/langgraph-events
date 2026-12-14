@@ -10,7 +10,7 @@ from langgraph_events._event import Interrupted
 from langgraph_events._internal import make_seed_node
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from langgraph.channels.base import BaseChannel
 
@@ -66,10 +66,13 @@ class Channels:
         self._channels = channels
 
     @classmethod
-    def new(cls, graph: EventGraph) -> Channels:
-        """The empty channels that each node of *graph* reads."""
+    def new(cls, graph: EventGraph, values: StateDict) -> Channels:
+        """The channels that each node of *graph* reads. A channel with no value
+        in *values* is empty."""
         channels = graph.topology._channels
-        return cls({n: c.from_checkpoint(MISSING) for n, c in channels.items()})
+        return cls(
+            {n: c.from_checkpoint(values.get(n, MISSING)) for n, c in channels.items()}
+        )
 
     def values(self) -> StateDict:
         return {n: c.get() for n, c in self._channels.items() if c.is_available()}
@@ -77,17 +80,6 @@ class Channels:
     def write(self, *updates: StateDict) -> None:
         for name, channel in self._channels.items():
             channel.update([u[name] for u in updates if name in u])
-
-    def map(self, change: Callable[[str, Any], Any]) -> Channels:
-        """These channels, with *change* applied to each name and value."""
-        return Channels(
-            {
-                name: channel.from_checkpoint(
-                    change(name, channel.get()) if channel.is_available() else MISSING
-                )
-                for name, channel in self._channels.items()
-            }
-        )
 
     def copy(self) -> Channels:
         return Channels({name: c.copy() for name, c in self._channels.items()})

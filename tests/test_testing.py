@@ -8,11 +8,11 @@ import asyncio
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from inspect import signature
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import pytest
 from conftest import Order
@@ -21,6 +21,7 @@ from langchain_core.runnables import (
 )
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import START, StateGraph
 from langgraph.store.base import (
     BaseStore,  # noqa: TC002 - the handler annotation resolves at graph build
 )
@@ -67,6 +68,7 @@ LangGraph shows the loaded one."""
 
 class OrderPlaced(IntegrationEvent):
     total: float = 0
+    items: list[str] = field(default_factory=list)
 
 
 class StockReserved(IntegrationEvent):
@@ -138,6 +140,10 @@ class CardDeclinedError(Exception):
     pass
 
 
+class NestedState(TypedDict):
+    by: str
+
+
 @dataclass(frozen=True)
 class Unreserved(Invariant):
     pass
@@ -167,6 +173,22 @@ class Payments:
 @dataclass
 class Services:
     payments: Payments
+
+
+class Counter:
+    """A service that the handlers of one round share."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def next(self) -> int:
+        self.calls += 1
+        return self.calls
+
+
+@dataclass
+class Counters:
+    payments: Counter
 
 
 @on(OrderPlaced)
@@ -256,6 +278,21 @@ def sending(*events: Event) -> Callable[[TestThread], Awaitable[None]]:
     return flow
 
 
+def sending_new(event_type: type[Event]) -> Callable[[TestThread], Awaitable[None]]:
+    """Send an event that no other thread holds."""
+
+    async def flow(thread: TestThread) -> None:
+        await thread.send(event_type())
+
+    return flow
+
+
+def _totals() -> Reducer[OrderPlaced, float]:
+    return Reducer[OrderPlaced, float](
+        name="totals", event_type=OrderPlaced, fn=lambda e: [e.total]
+    )
+
+
 def describe_TestThread():
     def describe_send():
         def when_one_handler_matches():
@@ -289,6 +326,25 @@ def describe_TestThread():
                     "OrderPlaced",
                     "InvoiceDrafted",
                     "StockReserved",
+                ]
+
+            async def it_starts_them_in_the_order_of_the_node_names():
+                @on(OrderPlaced)
+                def second(event: OrderPlaced, payments: Counter) -> CountGiven:
+                    return CountGiven(count=payments.next())
+
+                @on(OrderPlaced)
+                def first(event: OrderPlaced, payments: Counter) -> ItemCounted:
+                    return ItemCounted(sku="a", count=payments.next())
+
+                thread = await on_each_engine(
+                    lambda: graph_of(second, first, services=Counters(Counter())),
+                    sending(OrderPlaced()),
+                )
+
+                assert list(thread.log)[1:] == [
+                    ItemCounted(sku="a", count=1),
+                    CountGiven(count=2),
                 ]
 
         def when_the_thread_has_run_before():
@@ -492,6 +548,30 @@ def describe_TestThread():
 
                 assert [e.count for e in thread.log.filter(CountGiven)] == [1, 2]
 
+        def when_the_log_holds_two_equal_events():
+            async def it_gives_the_handler_a_loaded_copy_of_its_event():
+                """The copy has no identity, so its cause is ambiguous."""
+                refused: list[bool] = []
+
+                @on(OrderPlaced)
+                def ask(event: OrderPlaced, log: EventLog) -> ApprovalRequested:
+                    try:
+                        log.cause(event)
+                    except ValueError:
+                        refused.append(True)
+                    else:
+                        refused.append(False)
+                    return ApprovalRequested()
+
+                async def flow(thread: TestThread) -> None:
+                    refused.clear()
+                    for _ in range(2):
+                        await thread.send(OrderPlaced())
+                        await thread.answer(Approved())
+                    assert refused == [False, False, False, True]
+
+                await on_each_engine(lambda: graph_of(ask), flow)
+
         def when_the_answer_leads_to_a_second_question():
             async def it_opens_the_second_question():
                 @on(Approved)
@@ -530,6 +610,36 @@ def describe_TestThread():
 
                 assert thread.open_question == ApprovalRequested()
 
+    def describe_a_run_that_is_active():
+        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
+        async def it_refuses_a_second_send_or_answer(engine: Engine):
+            started, finish = asyncio.Event(), asyncio.Event()
+
+            @on(OrderPlaced)
+            async def reserve(event: OrderPlaced) -> StockReserved:
+                started.set()
+                await asyncio.wait_for(finish.wait(), 1)
+                return StockReserved()
+
+            thread = TestThread(graph_of(reserve, send_receipt), engine=engine)
+            active = asyncio.create_task(thread.send(OrderPlaced()))
+            await started.wait()
+
+            with pytest.raises(RuntimeError, match="still runs"):
+                await thread.send(OrderPlaced())
+            with pytest.raises(RuntimeError, match="still runs"):
+                await thread.answer(Approved())
+
+            finish.set()
+            await active
+            await thread.send(PaymentTaken())
+            assert names(thread) == [
+                "OrderPlaced",
+                "StockReserved",
+                "PaymentTaken",
+                "ReceiptSent",
+            ]
+
     def describe_open_question():
         def when_two_handlers_ask_in_one_round():
             def _two_questions() -> EventGraph:
@@ -551,8 +661,11 @@ def describe_TestThread():
 
                 with pytest.raises(NotImplementedError, match="2 questions are open"):
                     thread.open_question  # noqa: B018
-                with pytest.raises(NotImplementedError, match="2 questions are open"):
-                    await thread.answer(Approved())
+                for run in (thread.answer, thread.send):
+                    with pytest.raises(
+                        NotImplementedError, match="2 questions are open"
+                    ):
+                        await run(Approved())
 
         def when_a_handler_calls_the_interrupt_of_langgraph():
             @pytest.mark.parametrize("engine", ENGINES, ids=repr)
@@ -566,6 +679,57 @@ def describe_TestThread():
                 with pytest.raises(NotImplementedError, match="Return an Interrupted"):
                     await thread.send(OrderPlaced())
                     thread.open_question  # noqa: B018
+
+            async def it_gives_each_answer_to_its_call():
+                @on(OrderPlaced)
+                def ask(event: OrderPlaced) -> CountGiven:
+                    first = interrupt(CountRequested(sku="a"))
+                    second = interrupt(CountRequested(sku="b"))
+                    return CountGiven(count=first.count - second.count)
+
+                async def flow(thread: TestThread) -> None:
+                    await thread.send(OrderPlaced())
+                    await thread.answer(CountGiven(count=5))
+                    assert thread.open_question == CountRequested(sku="b")
+                    await thread.answer(CountGiven(count=2))
+
+                thread = await on_each_engine(lambda: graph_of(ask), flow)
+
+                assert list(thread.log)[1:] == [CountGiven(count=3)]
+
+        def when_a_nested_langgraph_graph_asks():
+            def _nested(*nodes: str) -> EventGraph:
+                def node(state: NestedState) -> NestedState:
+                    return {"by": interrupt(ApprovalRequested()).by}
+
+                inner = StateGraph(NestedState)
+                for name in nodes:
+                    inner.add_node(name, node)
+                    inner.add_edge(START, name)
+                nested = inner.compile()
+
+                @on(OrderPlaced)
+                async def ask(event: OrderPlaced) -> Approved:
+                    return Approved(by=(await nested.ainvoke({"by": ""}))["by"])
+
+                return graph_of(ask)
+
+            @pytest.mark.parametrize("nodes", [["a"], ["a", "b"]], ids=repr)
+            async def it_refuses_in_process(nodes: list[str]):
+                thread = TestThread(_nested(*nodes))
+
+                with pytest.raises(NotImplementedError, match="nested"):
+                    await thread.send(OrderPlaced())
+
+                assert names(thread) == ["OrderPlaced"]
+
+            async def it_waits_for_the_answer_on_langgraph():
+                thread = TestThread(_nested("a"), engine=OnLangGraph())
+
+                await thread.send(OrderPlaced())
+                await thread.answer(Approved(by="ann"))
+
+                assert thread.log.latest(Approved) == Approved(by="ann")
 
     def describe_a_handler_that_raises():
         def when_raises_declares_the_exception():
@@ -684,6 +848,48 @@ def describe_TestThread():
                         "Resumed",
                         "PaymentTaken",
                     ]
+
+                async def it_starts_both_in_the_order_of_the_node_names():
+                    started: list[str] = []
+
+                    @on(OrderPlaced)
+                    def wait(event: OrderPlaced) -> ApprovalRequested:
+                        started.append("wait")
+                        return ApprovalRequested()
+
+                    @on(OrderPlaced)
+                    def charge(event: OrderPlaced) -> PaymentTaken:
+                        started.append("charge")
+                        if started.count("charge") == 1:
+                            raise CardDeclinedError("no funds")
+                        return PaymentTaken()
+
+                    async def flow(thread: TestThread) -> None:
+                        started.clear()
+                        with pytest.raises(CardDeclinedError):
+                            await thread.send(OrderPlaced())
+                        await thread.answer(Approved())
+                        assert started == ["charge", "wait", "charge", "wait"]
+
+                    await on_each_engine(lambda: graph_of(wait, charge), flow)
+
+            def when_an_earlier_round_finished():
+                async def it_keeps_the_earlier_round():
+                    @on(PaymentTaken)
+                    def ship(event: PaymentTaken) -> ReceiptSent:
+                        raise CardDeclinedError("no funds")
+
+                    @on(OrderPlaced)
+                    def charge(event: OrderPlaced) -> PaymentTaken:
+                        return PaymentTaken(reference="r1")
+
+                    async def flow(thread: TestThread) -> None:
+                        with pytest.raises(CardDeclinedError):
+                            await thread.send(OrderPlaced())
+
+                    thread = await on_each_engine(lambda: graph_of(charge, ship), flow)
+
+                    assert names(thread) == ["OrderPlaced", "PaymentTaken"]
 
             def when_the_answer_made_it_fail():
                 async def it_keeps_the_question_open():
@@ -916,6 +1122,130 @@ def describe_TestThread():
             )
             assert thread.state == {"current_status": "placed"}
 
+    def describe_a_value_of_the_state():
+        def when_a_test_changes_the_value_in_place():
+            async def it_changes_no_value_of_the_thread():
+                async def flow(thread: TestThread) -> None:
+                    await thread.send(OrderPlaced(total=1))
+                    thread.state["totals"].append(99)
+                    thread.log[0].items.append("pen")
+                    await thread.send(OrderPlaced(total=2))
+
+                thread = await on_each_engine(
+                    lambda: graph_of(send_receipt, reducers=[_totals()]), flow
+                )
+
+                assert thread.state == {"totals": [1, 2]}
+                assert thread.log.latest(OrderPlaced) == OrderPlaced(total=2)
+                assert [e.items for e in thread.log.filter(OrderPlaced)] == [[], []]
+
+        def when_a_fold_changes_its_state_in_place():
+            async def it_gives_the_same_value_at_each_read():
+                def append(state: list[str], event: Event) -> list[str]:
+                    state.append(type(event).__name__)
+                    return state
+
+                seen = FoldReducer[list[str], OrderPlaced | StockReserved](
+                    name="seen",
+                    event_type=OrderPlaced | StockReserved,
+                    default_factory=list,
+                    fold=append,
+                )
+
+                async def flow(thread: TestThread) -> None:
+                    await thread.send(OrderPlaced())
+                    assert thread.state == thread.state
+                    await thread.answer(Approved())
+                    await thread.send(StockReserved())
+
+                thread = await on_each_engine(
+                    lambda: graph_of(ask_approval, reserve_stock, reducers=[seen]),
+                    flow,
+                )
+
+                # LangGraph folds the sent event a second time to route it.
+                assert thread.state["seen"].count("OrderPlaced") == 2
+
+        def when_a_reducer_raises():
+            def _reducing(refused: type[Event]) -> Callable[[], EventGraph]:
+                def merge(left: list[str], right: list[str]) -> list[str]:
+                    if refused.__name__ in right:
+                        raise CardDeclinedError("no merge")
+                    return left + right
+
+                seen = Reducer[PaymentTaken | ReceiptSent, str](
+                    name="seen",
+                    event_type=PaymentTaken | ReceiptSent,
+                    fn=lambda e: [type(e).__name__],
+                    reducer=merge,
+                )
+                return lambda: graph_of(send_receipt, reducers=[seen])
+
+            async def it_shows_the_thread_as_before_the_send():
+                async def flow(thread: TestThread) -> None:
+                    await thread.send(OrderPlaced())
+                    with pytest.raises(CardDeclinedError, match="no merge"):
+                        await thread.send(PaymentTaken())
+
+                thread = await on_each_engine(_reducing(PaymentTaken), flow)
+
+                assert names(thread) == ["OrderPlaced"]
+                assert thread.state == {"seen": []}
+
+            def when_the_handlers_finished():
+                async def it_shows_the_thread_as_before_the_send():
+                    """No value shows the round, because its merge raises."""
+
+                    async def flow(thread: TestThread) -> None:
+                        await thread.send(OrderPlaced())
+                        with pytest.raises(CardDeclinedError, match="no merge"):
+                            await thread.send(PaymentTaken())
+                        assert names(thread) == ["OrderPlaced"]
+
+                    await on_each_engine(_reducing(ReceiptSent), flow)
+
+                async def it_drops_the_round_at_the_next_send():
+                    async def flow(thread: TestThread) -> None:
+                        with pytest.raises(CardDeclinedError, match="no merge"):
+                            await thread.send(PaymentTaken())
+                        await thread.send(OrderPlaced())
+
+                    thread = await on_each_engine(_reducing(ReceiptSent), flow)
+
+                    assert names(thread) == ["PaymentTaken", "OrderPlaced"]
+                    assert thread.state == {"seen": ["PaymentTaken"]}
+
+    def describe_a_handler_that_changes_an_injected_value_in_place():
+        async def it_changes_the_value_of_no_later_run():
+            received: list[list[float]] = []
+
+            @on(OrderPlaced)
+            def ship(event: OrderPlaced, totals: list[float]) -> StockReserved:
+                received.append(list(totals))
+                totals.append(99)
+                return StockReserved()
+
+            thread = await on_each_engine(
+                lambda: graph_of(ship, reducers=[_totals()]),
+                sending(OrderPlaced(total=1), OrderPlaced(total=2)),
+            )
+
+            assert received == [[1], [1, 2]] * 2
+            assert thread.state == {"totals": [1, 2]}
+
+        async def it_keeps_a_change_of_the_event():
+            """The end of each round saves the whole log again."""
+
+            @on(OrderPlaced)
+            def pack(event: OrderPlaced) -> None:
+                event.items.append("pen")
+
+            thread = await on_each_engine(
+                lambda: graph_of(pack), sending_new(OrderPlaced)
+            )
+
+            assert list(thread.log) == [OrderPlaced(items=["pen"])]
+
     def describe_two_threads_of_one_graph():
         @pytest.mark.parametrize("engine", ENGINES, ids=repr)
         async def it_shares_no_state(engine: Engine):
@@ -993,6 +1323,28 @@ def describe_TestThread():
             assert thread.log.count(StockReserved) == 1
 
         @pytest.mark.parametrize("engine", ENGINES, ids=repr)
+        def it_takes_a_generator(engine: Engine):
+            history = (OrderPlaced(total=n) for n in (1, 2))
+
+            thread = TestThread(
+                graph_of(send_receipt),
+                engine=engine,
+                history=history,
+            )
+
+            assert [e.total for e in thread.log.filter(OrderPlaced)] == [1, 2]
+
+        async def it_shows_loaded_copies_before_the_first_event():
+            async def flow(thread: TestThread) -> None:
+                assert thread.log[0] == NoteAdded(payload=["a", "b"])
+
+            await on_each_engine(
+                lambda: graph_of(send_receipt),
+                flow,
+                history=[NoteAdded(payload=("a", "b"))],
+            )
+
+        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
         def it_refuses_a_value_that_is_no_event(engine: Engine):
             with pytest.raises(TypeError, match="history="):
                 TestThread(
@@ -1037,8 +1389,7 @@ def describe_InProcess():
 
         async def _in_history(engine: Engine) -> None:
             history = [NoteAdded(payload=_unsaved())]
-            thread = TestThread(graph_of(echo_note), engine=engine, history=history)
-            await thread.send(OrderPlaced())
+            TestThread(graph_of(echo_note), engine=engine, history=history)
 
         async def _returned_by_a_finished_sibling(engine: Engine) -> None:
             @on(OrderPlaced)
@@ -1048,11 +1399,22 @@ def describe_InProcess():
             graph = graph_of(ask_approval, note)
             await TestThread(graph, engine=engine).send(OrderPlaced())
 
+        async def _answered_a_direct_interrupt(engine: Engine) -> None:
+            @on(OrderPlaced)
+            def ask(event: OrderPlaced) -> StockReserved:
+                interrupt(ApprovalRequested())
+                return StockReserved()
+
+            thread = TestThread(graph_of(ask), engine=engine)
+            await thread.send(OrderPlaced())
+            await thread.answer(NoteAdded(payload=_unsaved()))
+
         flows = [
             _returned,
             _sent,
             _asked,
             _answered,
+            _answered_a_direct_interrupt,
             _in_history,
             _returned_by_a_finished_sibling,
         ]
@@ -1084,6 +1446,12 @@ def describe_InProcess():
             assert received == []
             assert names(thread) == ["OrderPlaced"]
 
+        async def it_names_the_handler_that_gave_the_value():
+            with pytest.raises(TypeError) as refused:
+                await _returned(InProcess())
+
+            assert "'note'" in "".join(refused.value.__notes__)
+
         def describe_a_reducer():
             def _reducing(reducer: Any) -> Callable[[], EventGraph]:
                 return lambda: graph_of(send_receipt, reducers=[reducer])
@@ -1111,6 +1479,20 @@ def describe_InProcess():
 
                 with pytest.raises(TypeError, match="serializable"):
                     await thread.send(PaymentTaken())
+
+            async def it_shows_what_the_seed_merged_after_the_refusal():
+                """The seed finished, and the save of the merge failed."""
+                shown: list[bool] = []
+
+                async def flow(thread: TestThread) -> None:
+                    with pytest.raises(TypeError, match="serializable"):
+                        await thread.send(ReceiptSent())
+                    shown.append(callable(thread.state["fold"]))
+
+                for engine in COMPARED:
+                    await flow(TestThread(_reducing(folded)(), engine=engine))
+
+                assert shown == [True, True]
 
         async def it_shows_loaded_copies_to_the_test_and_to_a_resumed_handler():
             """The default serde loads an exception as its text."""
