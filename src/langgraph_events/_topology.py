@@ -915,7 +915,7 @@ class EventTopology:
         """
         return self._registry.select(include_reducers)
 
-    def _handler_node(
+    def handler_node(
         self, bound: BoundHandler, model_provider: Callable[[], NamespaceModel]
     ) -> RunnableLambda:
         """The node that runs *bound* with its services. An injected
@@ -954,7 +954,7 @@ class EventTopology:
         )
 
     @functools.cached_property
-    def _channels(self) -> dict[str, BaseChannel]:
+    def channels(self) -> dict[str, BaseChannel]:
         """Each state channel of the topology, by name."""
         return {
             name: channel
@@ -1004,7 +1004,7 @@ class EventTopology:
             ((m, _refusing_node(m)) for m in handler_metas)
             if bound is None
             else (
-                (b.meta, self._handler_node(b, model_provider or self.namespaces))
+                (b.meta, self.handler_node(b, model_provider or self.namespaces))
                 for b in bound
             )
         )

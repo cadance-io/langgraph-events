@@ -362,15 +362,15 @@ class EventGraph:
         construction check that needs a service. *entry* is the public call
         that received ``services=``, for the error."""
         self._topology = topology
-        self._max_rounds = max_rounds
-        self._recursion_limit = recursion_limit
+        self.max_rounds = max_rounds
+        self.recursion_limit = recursion_limit
         self._on_unresumable = on_unresumable
         self._checkpointer = checkpointer
-        self._base_store = store
+        self.base_store = store
         self._services = services.bind_factories(
             topology._registry.readables, topology.context_schema
         )
-        self._handlers = topology._bind(self._services, entry=entry)
+        self.handlers = topology._bind(self._services, entry=entry)
 
     @property
     def topology(self) -> EventTopology:
@@ -462,12 +462,12 @@ class EventGraph:
         each event in the same update.
         """
         return self._topology._compile(
-            self._handlers,
+            self.handlers,
             model_provider=self.namespaces,
-            max_rounds=self._max_rounds,
-            recursion_limit=self._recursion_limit,
+            max_rounds=self.max_rounds,
+            recursion_limit=self.recursion_limit,
             checkpointer=self._checkpointer,
-            store=self._base_store,
+            store=self.base_store,
         )
 
     @staticmethod

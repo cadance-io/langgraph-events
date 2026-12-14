@@ -67,6 +67,11 @@ class TestThread:
         context: object = None,
         thread_id: str | None = None,
     ) -> None:
+        if not isinstance(engine, InProcess | OnLangGraph):
+            raise TypeError(
+                f"engine= got {engine!r}. Pass engine=InProcess() or "
+                f"engine=OnLangGraph()."
+            )
         history = list(history)
         for event in history:
             _require_event("each item of history=", event)
@@ -90,11 +95,7 @@ class TestThread:
         """
         _require_event("the value of send()", event)
         with self._one_run("send()", event):
-            if self.open_question is not None:
-                raise RuntimeError(
-                    f"send() got {event!r}, but a question is open: "
-                    f"{self.open_question!r}. Call answer() first."
-                )
+            self._run.state.refuse_send(event)
             await self._run.send(event)
 
     async def answer(self, event: Event) -> None:

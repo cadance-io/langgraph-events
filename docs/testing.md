@@ -181,7 +181,7 @@ async def test_a_function_is_no_event_value():
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
 
-The check saves the whole log after each round, so its time grows with the length of the log. With 1000 events in the log, one `send()` takes about 25 ms.
+The check saves the whole log after each round, so its time grows with the length of the log.
 
 `InProcess(save_check=False)` gives up this rule. The thread then keeps the live objects, and a test loses three checks:
 
@@ -199,6 +199,7 @@ Keep some tests on `OnLangGraph()` or on the production checkpointer for these p
 - The LangGraph entries in the config of a handler, such as `metadata["langgraph_step"]`. The config holds the `thread_id`.
 - A nested LangGraph graph that calls `interrupt()` inside a handler. `InProcess()` refuses it at the question.
 - The end of a failed round. When a handler raises, both engines cancel its siblings. `InProcess()` waits until each sibling ends. LangGraph does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
+- The log after a cancel of a round that runs two or more handlers. `InProcess()` keeps the result of each handler that ends, also a `Cancelled`. LangGraph does not wait until the checkpointer stored that `Cancelled`, so the log can miss it.
 - Which error a round raises when two handlers raise. LangGraph can raise either one.
 - When the error of an unsavable value comes. `InProcess()` raises at once. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
 - A reducer whose merge function changes its left value in place, with `history=`. The two engines can give different values. Return a new value from the merge function.

@@ -19,7 +19,6 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END
 from langgraph.runtime import Runtime
-from langgraph.types import Interrupt
 
 from langgraph_events._internal import (
     make_dispatch,
@@ -87,7 +86,7 @@ class InProcessRun:
         context: object,
         history: Sequence[Event],
     ) -> None:
-        if graph._recursion_limit is not None:
+        if graph.recursion_limit is not None:
             raise ValueError(
                 "InProcess() does not count the steps of LangGraph, so it cannot "
                 "apply recursion_limit=. Build the graph with no recursion_limit=, "
@@ -95,14 +94,14 @@ class InProcessRun:
             )
         self._serde = _serde_of(graph) if engine.save_check else None
         self._graph = graph
-        self._handlers = {bound.meta.node_name: bound for bound in graph._handlers}
+        self._handlers = {bound.meta.node_name: bound for bound in graph.handlers}
         self._nodes: dict[str, _Node] = {}
         self._seed = make_seed_node(dict(graph.topology.reducers))
-        self._route = make_router_node(graph._max_rounds)
-        self._dispatch = make_dispatch([bound.meta for bound in graph._handlers])
+        self._route = make_router_node(graph.max_rounds)
+        self._dispatch = make_dispatch([bound.meta for bound in graph.handlers])
         self._configurable = config["configurable"]
         self._runtime: Runtime[Any] = Runtime(
-            context=cast("Any", context), store=graph._base_store
+            context=cast("Any", context), store=graph.base_store
         )
         self._saved: dict[str, object] = {}
         self._step = _Step()
@@ -114,7 +113,8 @@ class InProcessRun:
         # A reducer that raised on a finished round raises again, as at the load
         # of the checkpoint.
         if self._step.finished:
-            self._read()
+            self.state = self._read()
+            self.state.refuse_send(event)
         channels = self._load_channels()
         self._commit(channels, {"events": [event], "causes": [None]})
         await self._run(channels)
@@ -163,8 +163,9 @@ class InProcessRun:
         the node names. A handler that finished in an earlier run does not run.
 
         A handler that raises cancels the handlers that still run, and their
-        results are dropped. A lone handler runs in the task of the caller, as
-        on LangGraph, so a cancel of the run reaches it directly.
+        results are dropped. A lone handler runs in no task group. So when it
+        returns ``Cancelled`` at a cancel of the run, the run goes on, as on
+        LangGraph.
         """
         finished = self._step.finished
         updates = {name: self._load(update) for name, update in finished.items()}
@@ -201,13 +202,13 @@ class InProcessRun:
         """The update of the handler, or ``None`` when it waits."""
         paused = self._step.paused
         answers = [*self._load(paused[name])[1], answer] if name in paused else []
-        checkpoint_ns = f"{name}:{uuid.uuid4()}"
+        scratchpad = _scratchpad(answers)
         config: RunnableConfig = {
             "configurable": {
                 **self._configurable,
-                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_ns": f"{name}:{uuid.uuid4()}",
                 CONFIG_KEY_RUNTIME: self._runtime,
-                CONFIG_KEY_SCRATCHPAD: _scratchpad(answers),
+                CONFIG_KEY_SCRATCHPAD: scratchpad,
                 CONFIG_KEY_SEND: lambda writes: None,
                 # A nested graph raises its interrupt only inside a task.
                 CONFIG_KEY_TASK_ID: name,
@@ -216,7 +217,7 @@ class InProcessRun:
             "callbacks": AsyncCallbackManager([], parent_run_id=uuid.uuid4()),
         }
         if name not in self._nodes:
-            node = self._graph.topology._handler_node(
+            node = self._graph.topology.handler_node(
                 self._handlers[name], self._graph.namespaces
             )
             # ``ainvoke`` gives the same result, and reads the signature of
@@ -230,7 +231,9 @@ class InProcessRun:
                 )
         except GraphInterrupt as interrupt:
             question = interrupt.args[0][0]
-            if question.id != Interrupt.from_ns(None, checkpoint_ns).id:
+            # The node itself asks after it read each earlier answer. A nested
+            # graph counts its calls on a scratchpad of its own.
+            if scratchpad.interrupt_counter() != len(answers) + 1:
                 raise NotImplementedError(
                     f"A nested LangGraph graph in the handler {name!r} asked "
                     f"{question.value!r}. InProcess() cannot resume a nested "

@@ -47,6 +47,14 @@ class ThreadState:
             )
         return question
 
+    def refuse_send(self, event: Event) -> None:
+        """Raise ``RuntimeError`` for a sent *event* while a question is open."""
+        if self.open_question is not None:
+            raise RuntimeError(
+                f"send() got {event!r}, but a question is open: "
+                f"{self.open_question!r}. Call answer() first."
+            )
+
 
 def history_update(graph: EventGraph, history: Sequence[Event]) -> StateDict:
     """The channel update after which *history* has happened.
@@ -69,7 +77,7 @@ class Channels:
     def new(cls, graph: EventGraph, values: StateDict) -> Channels:
         """The channels that each node of *graph* reads. A channel with no value
         in *values* is empty."""
-        channels = graph.topology._channels
+        channels = graph.topology.channels
         return cls(
             {n: c.from_checkpoint(values.get(n, MISSING)) for n, c in channels.items()}
         )

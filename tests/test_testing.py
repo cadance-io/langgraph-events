@@ -610,6 +610,14 @@ def describe_TestThread():
 
                 assert thread.open_question == ApprovalRequested()
 
+    def describe_engine():
+        @pytest.mark.parametrize(
+            "engine", [InProcess, OnLangGraph, None, "x"], ids=repr
+        )
+        def it_refuses_a_value_that_is_no_engine(engine: Any):
+            with pytest.raises(TypeError, match=r"engine=InProcess\(\)"):
+                TestThread(shop(), engine=engine)
+
     def describe_a_run_that_is_active():
         @pytest.mark.parametrize("engine", ENGINES, ids=repr)
         async def it_refuses_a_second_send_or_answer(engine: Engine):
@@ -698,7 +706,7 @@ def describe_TestThread():
                 assert list(thread.log)[1:] == [CountGiven(count=3)]
 
         def when_a_nested_langgraph_graph_asks():
-            def _nested(*nodes: str) -> EventGraph:
+            def _nested(*nodes: str, asks_first: bool = False) -> EventGraph:
                 def node(state: NestedState) -> NestedState:
                     return {"by": interrupt(ApprovalRequested()).by}
 
@@ -710,6 +718,8 @@ def describe_TestThread():
 
                 @on(OrderPlaced)
                 async def ask(event: OrderPlaced) -> Approved:
+                    if asks_first:
+                        interrupt(AddressRequested())
                     return Approved(by=(await nested.ainvoke({"by": ""}))["by"])
 
                 return graph_of(ask)
@@ -722,6 +732,14 @@ def describe_TestThread():
                     await thread.send(OrderPlaced())
 
                 assert names(thread) == ["OrderPlaced"]
+
+            def when_the_handler_asked_first():
+                async def it_refuses_in_process_after_the_answer():
+                    thread = TestThread(_nested("a", asks_first=True))
+                    await thread.send(OrderPlaced())
+
+                    with pytest.raises(NotImplementedError, match="nested"):
+                        await thread.answer(AddressGiven(street="Elm"))
 
             async def it_waits_for_the_answer_on_langgraph():
                 thread = TestThread(_nested("a"), engine=OnLangGraph())
@@ -945,14 +963,11 @@ def describe_TestThread():
                 assert names(thread) == ["OrderPlaced", "Cancelled"]
 
         def when_two_handlers_run():
-            async def it_raises_and_keeps_the_result_of_each_handler():
-                async def flow(thread: TestThread) -> None:
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(thread.send(OrderPlaced()), 0.05)
+            async def it_raises_and_keeps_the_result_of_each_handler_in_process():
+                thread = TestThread(graph_of(_wait, reserve_stock))
 
-                thread = await on_each_engine(
-                    lambda: graph_of(_wait, reserve_stock), flow
-                )
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(thread.send(OrderPlaced()), 0.05)
 
                 assert names(thread) == ["OrderPlaced", "Cancelled", "StockReserved"]
 
@@ -1225,6 +1240,44 @@ def describe_TestThread():
                                 await thread.send(event)
 
                     await on_each_engine(_reducing(ReceiptSent), flow)
+
+            def when_the_reducer_is_corrected():
+                def when_the_round_left_a_question():
+                    async def it_refuses_the_next_send_and_shows_the_question():
+                        broken = True
+
+                        def merge(left: list[str], right: list[str]) -> list[str]:
+                            if broken and right:
+                                raise CardDeclinedError("no merge")
+                            return left + right
+
+                        reserved = Reducer[StockReserved, str](
+                            name="reserved",
+                            event_type=StockReserved,
+                            fn=lambda e: ["yes"],
+                            reducer=merge,
+                        )
+
+                        async def flow(thread: TestThread) -> None:
+                            nonlocal broken
+                            broken = True
+                            with pytest.raises(CardDeclinedError, match="no merge"):
+                                await thread.send(OrderPlaced())
+                            broken = False
+                            with pytest.raises(RuntimeError):
+                                await thread.send(ReceiptSent())
+                            assert thread.open_question == ApprovalRequested()
+                            await thread.answer(Approved())
+
+                        thread = await on_each_engine(
+                            lambda: graph_of(
+                                ask_approval, reserve_stock, reducers=[reserved]
+                            ),
+                            flow,
+                        )
+
+                        assert "ReceiptSent" not in names(thread)
+                        assert thread.state == {"reserved": ["yes"]}
 
     def describe_a_handler_that_changes_an_injected_value_in_place():
         async def it_changes_the_value_of_no_later_run():
