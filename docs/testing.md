@@ -181,10 +181,10 @@ async def test_a_payment_keeps_the_stored_references():
     assert stored["references"] == ["pay-0", "pay-1"]
 ```
 
-Prefer `history=`. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
+Prefer `history=`. A `TestThread` is a new thread, so it does not start from a pre-seeded one. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
 
 - Each event in `values["events"]` gets a `None` cause.
-- The name of a `Derived` raises `ValueError`, because the checkpoint does not store it.
+- A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A thread with an open interrupt raises `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## What the save check covers

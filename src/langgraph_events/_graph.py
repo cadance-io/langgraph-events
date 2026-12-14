@@ -390,7 +390,7 @@ class EventGraph:
             )
         return EventStore(self._topology, self._checkpointer)
 
-    def _require_checkpointer(self, method: str) -> BaseCheckpointSaver:
+    def require_checkpointer(self, method: str) -> BaseCheckpointSaver:
         if not isinstance(self._checkpointer, BaseCheckpointSaver):
             raise ValueError(f"{method}() requires a checkpointer")
         return self._checkpointer
@@ -604,7 +604,7 @@ class EventGraph:
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None)
         self._check_run(kwargs)
-        self._refuse_paused(kwargs.get("config"))
+        self.refuse_paused(kwargs.get("config"))
         return self._run(self._prepare_input(seed), signals, **kwargs)
 
     async def ainvoke(
@@ -637,7 +637,7 @@ class EventGraph:
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         self._check_run(kwargs)
-        await self._arefuse_paused(kwargs.get("config"), None)
+        await self.arefuse_paused(kwargs.get("config"), None)
         return await self._arun(self._prepare_input(seed), signals, **kwargs)
 
     def seed_target(self, value: ResumeValue, snapshot: StateSnapshot) -> str | None:
@@ -737,7 +737,7 @@ class EventGraph:
             return None
         return thread
 
-    def _refuse_paused(self, config: RunnableConfig | None) -> None:
+    def refuse_paused(self, config: RunnableConfig | None) -> None:
         """Raise :class:`ThreadPausedError` if the thread has an open interrupt.
 
         See :meth:`_check_not_paused`.
@@ -746,10 +746,10 @@ class EventGraph:
         if thread is not None:
             self._check_not_paused(thread, self.compiled.get_state(thread))
 
-    async def _arefuse_paused(
+    async def arefuse_paused(
         self, config: RunnableConfig | None, snapshot: StateSnapshot | None
     ) -> StateSnapshot | None:
-        """Async version of :meth:`_refuse_paused`.
+        """Async version of :meth:`refuse_paused`.
 
         Checks *snapshot* when the caller already loaded it. Otherwise loads
         it with ``aget_state``, so an async run never drives an async-only
@@ -941,7 +941,7 @@ class EventGraph:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
         """
         kwargs["context"] = context
-        self._require_checkpointer("resume")
+        self.require_checkpointer("resume")
         self._require_resume_event(value)
         self._check_run(kwargs)
         snapshot = self._resume_snapshot(kwargs)
@@ -972,7 +972,7 @@ class EventGraph:
         :meth:`ainvoke` describes it.
         """
         kwargs["context"] = context
-        self._require_checkpointer("aresume")
+        self.require_checkpointer("aresume")
         self._require_resume_event(value)
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         signals.refuse_set_stop(kwargs.get("config"))
@@ -1029,7 +1029,7 @@ class EventGraph:
 
     def get_state(self, config: RunnableConfig) -> GraphState:
         """Get event-level state of a checkpointed thread."""
-        self._require_checkpointer("get_state")
+        self.require_checkpointer("get_state")
         return self._graph_state(self.compiled.get_state(config))
 
     async def aget_state(self, config: RunnableConfig) -> GraphState:
@@ -1039,7 +1039,7 @@ class EventGraph:
         (e.g. ``AsyncPostgresSaver``) aren't driven synchronously from the
         running event loop.
         """
-        self._require_checkpointer("aget_state")
+        self.require_checkpointer("aget_state")
         return self._graph_state(await self.compiled.aget_state(config))
 
     # --- LLM token helpers ---
@@ -1349,7 +1349,7 @@ class EventGraph:
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None)
         self._check_run(kwargs)
-        self._refuse_paused(kwargs.get("config"))
+        self.refuse_paused(kwargs.get("config"))
         inp = self._prepare_input(seed)
         kwargs.pop("stream_mode", None)
         selection = self._topology.select_reducers(include_reducers)
@@ -1401,7 +1401,7 @@ class EventGraph:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
         """
         kwargs["context"] = context
-        self._require_checkpointer("stream_resume")
+        self.require_checkpointer("stream_resume")
         self._require_resume_event(value)
         self._check_run(kwargs)
         snapshot = self._resume_snapshot(kwargs)
@@ -1519,7 +1519,7 @@ class EventGraph:
                 ``is_set``.
         """
         kwargs["context"] = context
-        self._require_checkpointer("astream_resume")
+        self.require_checkpointer("astream_resume")
         self._require_resume_event(value)
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         signals.refuse_set_stop(kwargs.get("config"))
@@ -1595,7 +1595,7 @@ class EventGraph:
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         self._check_run(kwargs)
-        snapshot = await self._arefuse_paused(kwargs.get("config"), _snapshot)
+        snapshot = await self.arefuse_paused(kwargs.get("config"), _snapshot)
         inp = self._prepare_input(seed)
         async for item in self._astream_entry(
             inp,
