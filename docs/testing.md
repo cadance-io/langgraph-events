@@ -222,9 +222,9 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 ## A state that no event gives
 
-`pre_seed(graph, config, values)` writes values into the stored thread of `config`. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run.
+`pre_seed(graph, config, values)` writes values into the stored thread of `config`. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
 
-`values["events"]` holds events that already happened, as `history=` does. They join the log, and the reducers fold them. No handler runs for them, and the next run does not dispatch them. A reducer name writes its value with no event:
+`values["events"]` holds events that already happened, as `history=` does. They join the log of a new thread, and the reducers fold them. No handler runs for them, and the next run does not dispatch them. A reducer name writes its value with no event:
 
 ```python
 from langgraph_events import Reducer
@@ -254,10 +254,9 @@ Prefer `history=`. A `TestThread` is a new thread, so it does not start from a p
 - When `values` holds both `events` and a reducer name, the value of the reducer name is written. The fold of the events does not reach that reducer.
 - A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A config that names no thread raises `ValueError`: no `thread_id` and no surrounding run, or a `checkpoint_ns`.
-- `events` on a thread that holds events that no run dispatched raises `ValueError`. A `MaxRoundsExceeded` halt leaves such events, and so does a failed run:
-  - After a halt, write the events into a new thread. An event written after the halt would end the halt.
-  - After a failed run, call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events, and the thread takes new events.
-- A thread with an open interrupt raises `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+- `events` go only into a new thread. When the checkpointer holds a checkpoint of the thread, `events` raise `ValueError`. Pass a new `thread_id`, or send the events through a run, so that the handlers see them.
+- Each call raises `ValueError` when LangGraph still has a step to run on the thread, as after a failed run. Call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events of the failed run.
+- A thread with an open interrupt raises `ThreadPausedError`. This check comes first. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## What the checkpointer covers
 

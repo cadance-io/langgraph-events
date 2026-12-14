@@ -20,7 +20,6 @@ from langgraph_events import (
     UnresumableError,
     on,
 )
-from langgraph_events.testing import pre_seed
 
 
 class OrderPlaced(IntegrationEvent):
@@ -346,13 +345,3 @@ def describe_stream_resume():
             def it_refuses_the_resume(resume, configurable, error, match):
                 with pytest.raises(error, match=match):
                     resume(_paused(ask_address), {"configurable": configurable})
-
-
-def describe_pre_seed():
-    def when_the_question_was_answered():
-        def it_writes_the_events():
-            graph = _paused(ask_address, reserve_stock)
-            graph.resume(AddressGiven(street="Elm"), config=_CONFIG)
-            pre_seed(graph, _CONFIG, {"events": [_NOTE]})
-            assert _names(graph)[-1] == "NoteAdded"
-            assert "StockReserved" in _names(graph)

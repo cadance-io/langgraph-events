@@ -751,14 +751,16 @@ class EventGraph:
 
         Call it before a write that would drop the open question. When
         *config* names no ``thread_id``, a call inside another LangChain run
-        checks the thread of that run. It refuses nothing for a config that
-        names a ``checkpoint_id``, because that call starts from that
-        checkpoint on purpose.
+        checks the thread of that run. Inside a LangGraph node, the inherited
+        config has a ``checkpoint_ns``, so the call checks nothing. It refuses
+        nothing for a config that names a ``checkpoint_id``, because that call
+        starts from that checkpoint on purpose.
 
         Returns the checked snapshot. A new thread id gives an empty snapshot.
         Returns ``None`` when it checks nothing: for a graph with no
         checkpointer, for a config with no ``thread_id`` and no surrounding
-        run, and for a config with a ``checkpoint_ns``.
+        run, and for a config with a ``checkpoint_ns``. A caller that needs a
+        thread then refuses the call.
         """
         thread = self._run_thread(config)
         if thread is None:

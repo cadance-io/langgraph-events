@@ -129,6 +129,55 @@ def describe_pre_seed():
             ]
             assert state.interrupted == ApprovalRequested(total=40)
 
+    def when_the_thread_has_a_checkpoint():
+        def it_refuses_events_and_names_a_new_thread_id(seed, call):
+            graph = graph_of(send_receipt, reducers=[_references()])
+            graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
+
+            with pytest.raises(ValueError, match="new thread_id") as excinfo:
+                seed(graph, {"events": [PaymentTaken(reference="pay-2")]})
+
+            assert str(excinfo.value).startswith(call)
+            assert "send the events through a run" in str(excinfo.value)
+            assert _references_of(graph) == ["pay-1"]
+
+        def it_writes_a_reducer_value(seed, call):
+            graph = graph_of(send_receipt, reducers=[_references()])
+            graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
+
+            seed(graph, {"references": ["pay-9"]})
+
+            assert _references_of(graph) == ["pay-1", "pay-9"]
+
+    def when_a_failed_run_left_a_step_to_run():
+        def it_refuses_the_call_until_the_thread_is_abandoned(seed, call):
+            reserved = asyncio.Event()
+
+            @on(OrderPlaced)
+            async def reserve(event: OrderPlaced) -> StockReserved:
+                reserved.set()
+                return StockReserved()
+
+            @on(OrderPlaced)
+            async def charge(event: OrderPlaced) -> PaymentTaken:
+                await reserved.wait()
+                raise CardDeclinedError
+
+            graph = graph_of(reserve, charge, reducers=[_references()])
+            with pytest.raises(CardDeclinedError):
+                asyncio.run(graph.ainvoke(OrderPlaced(), config=_CONFIG))
+
+            with pytest.raises(ValueError, match="step to run") as excinfo:
+                seed(graph, {"references": ["pay-9"]})
+
+            assert str(excinfo.value).startswith(call)
+            assert "abandon(config, require_interrupt=False)" in str(excinfo.value)
+            assert graph.compiled.get_state(_CONFIG).next
+            graph.event_store.abandon(_CONFIG, require_interrupt=False)
+            seed(graph, {"references": ["pay-9"]})
+            assert _references_of(graph) == ["pay-9"]
+            assert graph.get_state(_CONFIG).events.latest(StockReserved)
+
     def when_values_hold_events():
         def it_folds_them_into_the_reducers(seed, call):
             graph = graph_of(send_receipt, reducers=[_references()])
@@ -152,66 +201,6 @@ def describe_pre_seed():
             seed(graph, {"events": [PaymentTaken(), StockReserved()]})
 
             assert graph.get_state(_CONFIG).events.causes == (None, None)
-
-        def when_the_thread_has_run_before():
-            def it_folds_only_the_new_events(seed, call):
-                graph = graph_of(send_receipt, reducers=[_references()])
-                graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
-
-                seed(graph, {"events": [PaymentTaken(reference="pay-2")]})
-                graph.invoke(StockReserved(), config=_CONFIG)
-
-                state = graph.get_state(_CONFIG)
-                assert _references_of(graph) == ["pay-1", "pay-2"]
-                assert state.events.count(ReceiptSent) == 1
-
-        def when_a_run_left_events_to_dispatch():
-            def when_MaxRoundsExceeded_halted_the_run():
-                def it_refuses_the_call_and_keeps_the_halt(seed, call):
-                    @on(StockReserved)
-                    def reserve_again(event: StockReserved) -> StockReserved:
-                        return StockReserved()
-
-                    graph = graph_of(reserve_again, send_receipt, max_rounds=2)
-                    graph.invoke(StockReserved(), config=_CONFIG)
-
-                    with pytest.raises(ValueError, match="new thread") as excinfo:
-                        seed(graph, {"events": [PaymentTaken()]})
-
-                    assert str(excinfo.value).startswith(call)
-                    assert "MaxRoundsExceeded" in str(excinfo.value)
-                    log = graph.invoke(PaymentTaken(), config=_CONFIG)
-                    assert not log.has(ReceiptSent)
-
-            def when_a_handler_raised():
-                def it_refuses_the_call_and_names_the_failed_run(seed, call):
-                    reserved = asyncio.Event()
-
-                    @on(OrderPlaced)
-                    async def reserve(event: OrderPlaced) -> StockReserved:
-                        reserved.set()
-                        return StockReserved()
-
-                    @on(OrderPlaced)
-                    async def charge(event: OrderPlaced) -> PaymentTaken:
-                        await reserved.wait()
-                        raise CardDeclinedError
-
-                    graph = graph_of(reserve, charge)
-                    with pytest.raises(CardDeclinedError):
-                        asyncio.run(graph.ainvoke(OrderPlaced(), config=_CONFIG))
-
-                    with pytest.raises(ValueError, match="failed run") as excinfo:
-                        seed(graph, {"events": [PaymentTaken()]})
-
-                    assert str(excinfo.value).startswith(call)
-                    assert "[StockReserved()]" in str(excinfo.value)
-                    assert "abandon(config, require_interrupt=False)" in str(
-                        excinfo.value
-                    )
-                    graph.event_store.abandon(_CONFIG, require_interrupt=False)
-                    seed(graph, {"events": [PaymentTaken()]})
-                    assert graph.get_state(_CONFIG).events.latest(PaymentTaken)
 
         def when_values_also_name_the_reducer():
             def it_writes_the_value_of_the_reducer_name(seed, call):

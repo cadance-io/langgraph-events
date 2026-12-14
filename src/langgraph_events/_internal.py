@@ -197,43 +197,6 @@ def make_seed_node(
     return seed
 
 
-def pre_seed_update(
-    reducers: dict[str, BaseReducer],
-    stored: StateDict,
-    values: Mapping[str, Any],
-    method: str,
-) -> StateDict:
-    """The channel update that writes *values* into a thread that holds *stored*.
-
-    The events of ``values["events"]`` already happened. The seed node folds
-    them into the reducers, with no handler run, and leaves no event to
-    dispatch. Each event gets a ``None`` cause. A reducer name in *values*
-    writes its value in place of the fold of that reducer. Without
-    ``"events"``, the update is *values*.
-
-    Raises ``ValueError`` when *stored* holds events that no run dispatched,
-    as after a ``MaxRoundsExceeded`` halt or a failed run. *method* names the
-    caller in the message.
-    """
-    if "events" not in values:
-        return dict(values)
-    events = list(values["events"])
-    state = {**stored, "events": [*stored.get("events", []), *events]}
-    folded = make_seed_node(reducers)(state)
-    left = folded["_pending"][: len(folded["_pending"]) - len(events)]
-    if left:
-        raise ValueError(
-            f"{method}() cannot write events, because the thread holds events "
-            f"that no run dispatched: {left!r}. A MaxRoundsExceeded halt or a "
-            f"failed run leaves them. After a halt, write the events into a new "
-            f"thread, because an event written after the halt would end it. "
-            f"After a failed run, call graph.event_store.abandon(config, "
-            f"require_interrupt=False) first. The log then keeps the events, and "
-            f"the thread takes new events."
-        )
-    return pad_causes({**folded, "_pending": [], **values, "events": events}, None)
-
-
 def make_router_node(
     max_rounds: int,
 ) -> Callable[[StateDict, RunnableConfig], StateDict]:
