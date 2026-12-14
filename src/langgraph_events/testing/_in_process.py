@@ -111,6 +111,10 @@ class InProcessRun:
         self.state = self._read()
 
     async def send(self, event: Event) -> None:
+        # A reducer that raised on a finished round raises again, as at the load
+        # of the checkpoint.
+        if self._step.finished:
+            self._read()
         channels = self._load_channels()
         self._commit(channels, {"events": [event], "causes": [None]})
         await self._run(channels)

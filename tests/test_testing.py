@@ -1204,16 +1204,13 @@ def describe_TestThread():
 
                     await on_each_engine(_reducing(ReceiptSent), flow)
 
-                async def it_drops_the_round_at_the_next_send():
+                async def it_raises_again_at_the_next_send():
                     async def flow(thread: TestThread) -> None:
-                        with pytest.raises(CardDeclinedError, match="no merge"):
-                            await thread.send(PaymentTaken())
-                        await thread.send(OrderPlaced())
+                        for event in (PaymentTaken(), OrderPlaced()):
+                            with pytest.raises(CardDeclinedError, match="no merge"):
+                                await thread.send(event)
 
-                    thread = await on_each_engine(_reducing(ReceiptSent), flow)
-
-                    assert names(thread) == ["PaymentTaken", "OrderPlaced"]
-                    assert thread.state == {"seen": ["PaymentTaken"]}
+                    await on_each_engine(_reducing(ReceiptSent), flow)
 
     def describe_a_handler_that_changes_an_injected_value_in_place():
         async def it_changes_the_value_of_no_later_run():
