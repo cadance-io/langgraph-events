@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from langgraph.checkpoint.memory import InMemorySaver
 
 from langgraph_events import (
-    Event,
     EventGraph,
     EventLog,
     Halted,
@@ -16,10 +15,9 @@ from langgraph_events import (
     Invariant,
     on,
 )
-from langgraph_events.testing import TestThread
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from langgraph_events.testing import TestThread
 
 
 class OrderPlaced(IntegrationEvent):
@@ -198,31 +196,3 @@ def graph_of(*handlers: Any, **options: Any) -> EventGraph:
 
 def names(thread: TestThread) -> list[str]:
     return [type(event).__name__ for event in thread.log]
-
-
-async def run_flow(
-    build: Callable[[], EventGraph],
-    flow: Callable[[TestThread], Awaitable[None]],
-    **options: Any,
-) -> TestThread:
-    """Run *flow* on a new thread of a new graph."""
-    thread = TestThread(build(), **options)
-    await flow(thread)
-    return thread
-
-
-def sending(*events: Event) -> Callable[[TestThread], Awaitable[None]]:
-    async def flow(thread: TestThread) -> None:
-        for event in events:
-            await thread.send(event)
-
-    return flow
-
-
-def sending_new(event_type: type[Event]) -> Callable[[TestThread], Awaitable[None]]:
-    """Send an event that no other thread holds."""
-
-    async def flow(thread: TestThread) -> None:
-        await thread.send(event_type())
-
-    return flow

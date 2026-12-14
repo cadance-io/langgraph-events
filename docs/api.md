@@ -179,9 +179,10 @@ Import from `langgraph_events.testing`. The main package does not import it. See
 
 | Export | Type | Description |
 |---|---|---|
-| `TestThread(graph, *, history=(), context=None, thread_id=None)` | Class | A new thread of *graph* for a test. Each run uses LangGraph and the checkpointer of *graph*. `history` is an iterable of events that already happened. They fill the log and the reducers, and no handler runs for them. `thread_id` is the id in the config of each handler, and `None` makes a new one. Raises `TypeError` for a context that does not fit the `context_schema`. Raises `ValueError` for a graph with no checkpointer |
-| `TestThread.send(event)` / `.answer(event)` | Async method | Runs until the thread waits for an answer or ends. `send()` raises `RuntimeError` while a question is open. `answer()` raises it when no question is open. Both raise it while an earlier run of the thread is active. Both raise `TypeError` for a value that is not an `Event`. The first `send()` raises `ValueError` when the checkpointer already holds the `thread_id` |
-| `TestThread.open_question` | Property | The open `Interrupted`, or `None`. Raises `NotImplementedError` when two or more questions are open, or when the question is not an `Interrupted` |
+| `TestThread` | Class | A new thread of a graph for a test. A direct call `TestThread(...)` raises `TypeError`, and names `await TestThread.start(graph)` |
+| `await TestThread.start(graph, *, history=(), context=None, thread_id=None)` | Async class method | The only way to make a `TestThread`. Each run uses LangGraph and the checkpointer of *graph*. `history` is an iterable of events that already happened. They fill the log and the reducers through `apre_seed()`, and no handler runs for them. `thread_id` is the id in the config of each handler, and `None` makes a new one. Raises `TypeError` for an item of `history` that is not an `Event`, and for a context that does not fit the `context_schema`. Raises `ValueError` for a graph with no checkpointer, and when the checkpointer already holds the `thread_id` |
+| `TestThread.send(event)` / `.answer(event)` | Async method | Runs until the thread waits for an answer or ends. `send()` raises `RuntimeError` while a question is open. `answer()` raises it when no question is open. Both raise it while an earlier run of the thread is active. Both raise `TypeError` for a value that is not an `Event`. Both raise `NotImplementedError` at the end of a run that opens two or more questions, or a question that is not an `Interrupted` |
+| `TestThread.open_question` | Property | The open `Interrupted`, or `None` |
 | `TestThread.log` / `.state` | Property | The `EventLog`, and the value of each reducer and each `Derived` by name |
 
 ## AG-UI Subpackage
