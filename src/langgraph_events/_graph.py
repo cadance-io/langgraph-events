@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from langchain_core.runnables import ensure_config
+from langchain_core.runnables.config import merge_configs
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.pregel import Pregel
 
@@ -78,10 +79,10 @@ class ThreadPausedError(RuntimeError):
             f"{type(i.value).__qualname__} (id {i.id!r})" for i in interrupts
         )
         super().__init__(
-            f"Thread {thread_id!r} waits for an answer to: {questions}. This call "
-            "would drop each open question. Answer by id with "
-            "resume({id: answer}), or end the pause without an answer with "
-            "graph.event_store.abandon(config). Then make the call again."
+            f"Thread {thread_id!r} is paused on: {questions}. This call would "
+            "drop each open interrupt. Go on with resume({id: answer}), or end "
+            "the pause without an answer with graph.event_store.abandon(config). "
+            "Then make the call again."
         )
 
 
@@ -95,10 +96,12 @@ class GraphState(NamedTuple):
     not an :class:`Interrupted`, for example after
     ``langgraph.types.interrupt("text")``.
 
-    It can be an answered question in two cases. LangGraph older than 1.2.13
+    It can be an answered question in three cases. LangGraph older than 1.2.13
     reports each question of a step until the step completes. With a
     ``checkpoint_id`` in the config, LangGraph reports each question of that
-    checkpoint, also after its answer.
+    checkpoint, also after its answer. A resume can fail after LangGraph stored
+    the answer. A later ``resume()`` then applies the stored answer and ignores
+    its own value, a :class:`Dismissed` too.
     """
 
     events: EventLog
@@ -478,19 +481,13 @@ class EventGraph:
         seeds = seed if isinstance(seed, list) else [seed]
         return {"events": seeds, "causes": [None] * len(seeds)}
 
-    def _prepare_run(self, kwargs: dict[str, Any], signals: _RunSignals) -> None:
-        """Check the run with :meth:`_check_run`, then add *signals* to the
-        run config."""
-        self._check_run(kwargs)
-        kwargs["config"] = signals.apply(kwargs.get("config"))
-
     def _check_run(self, kwargs: dict[str, Any]) -> None:
         """Check the keyword arguments and the context of one run.
 
         Raises ``TypeError`` for a keyword that LangGraph's ``Pregel.stream``
         does not take, so a typo such as ``contxt=`` does not pass silently.
         A resume calls it before the ``on_unresumable`` policy, so the policy
-        never hides a bad run call. A second call is harmless.
+        never hides a bad run call.
         """
         unknown = sorted(set(kwargs) - _RUN_KWARGS)
         if unknown:
@@ -502,14 +499,14 @@ class EventGraph:
         kwargs["context"] = self._topology.require_context(kwargs.get("context"))
 
     def _run(self, inp: _GraphInput, signals: _RunSignals, **kwargs: Any) -> EventLog:
-        self._prepare_run(kwargs, signals)
+        kwargs["config"] = signals.apply(kwargs.get("config"))
         result = self.compiled.invoke(inp, **kwargs)
         return EventLog._from_state(result["events"], result.get("causes"))
 
     async def _arun(
         self, inp: _GraphInput, signals: _RunSignals, **kwargs: Any
     ) -> EventLog:
-        self._prepare_run(kwargs, signals)
+        kwargs["config"] = signals.apply(kwargs.get("config"))
         result = await self.compiled.ainvoke(inp, **kwargs)
         return EventLog._from_state(result["events"], result.get("causes"))
 
@@ -770,6 +767,10 @@ class EventGraph:
         if not isinstance(self._checkpointer, BaseCheckpointSaver):
             return None
         thread = ensure_config(config)
+        if "thread_id" not in thread["configurable"]:
+            # The configurable of config replaced the inherited one. LangGraph
+            # merges the two when config names no thread.
+            thread = merge_configs(ensure_config(), config)
         configurable = thread["configurable"]
         if "thread_id" not in configurable or configurable.get("checkpoint_ns"):
             return None
@@ -1302,7 +1303,7 @@ class EventGraph:
         **kwargs: Any,
     ) -> Iterator[Event | StreamFrame]:
         """Shared sync streaming core for stream_events/stream_resume."""
-        self._prepare_run(kwargs, signals)
+        kwargs["config"] = signals.apply(kwargs.get("config"))
         compiled = self.compiled
         if not selection.names:
             yield from seeds
@@ -1477,7 +1478,7 @@ class EventGraph:
         Only the v2 path uses *snapshot*, to seed its reducer state.
         """
         kwargs.pop("stream_mode", None)
-        self._prepare_run(kwargs, signals)
+        kwargs["config"] = signals.apply(kwargs.get("config"))
         selection = self._topology.select_reducers(include_reducers)
         delegate = (
             self._astream_v2(
