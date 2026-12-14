@@ -749,15 +749,16 @@ class EventGraph:
         """Raise :class:`ThreadPausedError` when the thread of *config* has an
         open interrupt.
 
-        Call it before a write that would drop the open question. A call
-        inside another LangChain run checks the thread of that run. It refuses
-        nothing for a graph with no checkpointer, and for a config with no
-        ``thread_id`` or with a ``checkpoint_ns``. It also refuses nothing for
-        a config that names a ``checkpoint_id``, because that call starts from
-        that checkpoint on purpose.
+        Call it before a write that would drop the open question. When
+        *config* names no ``thread_id``, a call inside another LangChain run
+        checks the thread of that run. It refuses nothing for a config that
+        names a ``checkpoint_id``, because that call starts from that
+        checkpoint on purpose.
 
-        Returns the checked snapshot, or ``None`` when *config* names no stored
-        thread.
+        Returns the checked snapshot. A new thread id gives an empty snapshot.
+        Returns ``None`` when it checks nothing: for a graph with no
+        checkpointer, for a config with no ``thread_id`` and no surrounding
+        run, and for a config with a ``checkpoint_ns``.
         """
         thread = self._run_thread(config)
         if thread is None:
@@ -773,8 +774,8 @@ class EventGraph:
 
         Checks *snapshot* when the caller already loaded it. Otherwise it
         loads the snapshot with ``aget_state``, so an async-only checkpointer
-        is not driven synchronously from the running event loop. Returns the
-        checked snapshot, or ``None`` when *config* names no stored thread.
+        is not driven synchronously from the running event loop. Returns as
+        :meth:`refuse_paused` does.
         """
         thread = self._run_thread(config)
         if thread is None:

@@ -23,15 +23,10 @@ from conftest import (
     AddressRequested,
     ApprovalRequested,
     Approved,
-    CountGiven,
-    CountRequested,
     InvoiceDrafted,
-    ItemAdded,
-    ItemCounted,
     OrderPlaced,
     PaymentTaken,
     ReceiptSent,
-    ShopClosed,
     StockReserved,
 )
 from langgraph.graph import START, StateGraph
@@ -41,8 +36,11 @@ from langgraph_events import (
     Cause,
     EventGraph,
     EventLog,
+    Halted,
     HandlerRaised,
     HandlerRetried,
+    IntegrationEvent,
+    Interrupted,
     InvariantViolated,
     MaxRoundsExceeded,
     Reducer,
@@ -54,6 +52,27 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.testing import TestThread
+
+
+class ItemAdded(IntegrationEvent):
+    sku: str
+
+
+class ItemCounted(IntegrationEvent):
+    sku: str
+    count: int
+
+
+class CountGiven(IntegrationEvent):
+    count: int
+
+
+class ShopClosed(Halted):
+    pass
+
+
+class CountRequested(Interrupted):
+    sku: str
 
 
 def describe_TestThread():

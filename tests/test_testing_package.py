@@ -16,16 +16,26 @@ from _testing_fixtures import (
     graph_of,
     send_receipt,
 )
-from conftest import (
-    ItemNoted,
-    NoteAdded,
-    NoteRequested,
-)
+from conftest import NoteAdded
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
-from langgraph_events import EventGraph, Reducer, on
+from langgraph_events import (
+    EventGraph,
+    IntegrationEvent,
+    Interrupted,
+    Reducer,
+    on,
+)
 from langgraph_events.testing import TestThread
+
+
+class ItemNoted(IntegrationEvent):
+    payload: Any = None
+
+
+class NoteRequested(Interrupted):
+    payload: Any = None
 
 
 def describe_TestThread():

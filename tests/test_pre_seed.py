@@ -4,7 +4,13 @@ import asyncio
 from typing import Any
 
 import pytest
-from _testing_fixtures import ask_approval, graph_of, reserve_stock, send_receipt
+from _testing_fixtures import (
+    CardDeclinedError,
+    ask_approval,
+    graph_of,
+    reserve_stock,
+    send_receipt,
+)
 from conftest import (
     ApprovalRequested,
     OrderPlaced,
@@ -12,6 +18,7 @@ from conftest import (
     ReceiptSent,
     StockReserved,
 )
+from langchain_core.runnables import RunnableLambda
 
 from langgraph_events import Derived, EventGraph, Reducer, ThreadPausedError, on
 from langgraph_events.testing import apre_seed, pre_seed
@@ -19,8 +26,12 @@ from langgraph_events.testing import apre_seed, pre_seed
 _CONFIG: Any = {"configurable": {"thread_id": "order-1"}}
 
 
-def _sync(graph: EventGraph, values: dict[str, Any]) -> None:
-    pre_seed(graph, _CONFIG, values)
+def _sync(graph: EventGraph, values: dict[str, Any], config: Any = _CONFIG) -> None:
+    pre_seed(graph, config, values)
+
+
+def _async(graph: EventGraph, values: dict[str, Any], config: Any = _CONFIG) -> None:
+    asyncio.run(apre_seed(graph, config, values))
 
 
 def _references() -> Reducer[PaymentTaken, str]:
@@ -31,10 +42,6 @@ def _references() -> Reducer[PaymentTaken, str]:
 
 def _references_of(graph: EventGraph) -> list[str]:
     return graph.compiled.get_state(_CONFIG).values["references"]
-
-
-def _async(graph: EventGraph, values: dict[str, Any]) -> None:
-    asyncio.run(apre_seed(graph, _CONFIG, values))
 
 
 @pytest.mark.parametrize(
@@ -53,6 +60,7 @@ def describe_pre_seed():
 
             assert str(excinfo.value).startswith(call)
             assert "['events', 'references']" in str(excinfo.value)
+            assert "Derived" not in str(excinfo.value)
             assert not graph.compiled.get_state(_CONFIG).values
 
     def when_the_graph_has_no_checkpointer():
@@ -65,7 +73,7 @@ def describe_pre_seed():
             assert str(excinfo.value).startswith(call)
 
     def when_a_name_is_a_Derived():
-        def it_refuses_the_call_and_names_the_input_reducers(seed, call):
+        def it_refuses_the_call_and_says_the_checkpoint_stores_no_Derived(seed, call):
             def count_of(references: list[str]) -> int:
                 return len(references)
 
@@ -75,32 +83,36 @@ def describe_pre_seed():
             with pytest.raises(ValueError, match=r"cannot write \['count'\]") as e:
                 seed(graph, {"count": 2})
 
-            assert "write its input reducers" in str(e.value)
-
-    def when_a_name_is_no_Derived():
-        def it_names_no_Derived(seed, call):
-            graph = graph_of(send_receipt, reducers=[_references()])
-
-            with pytest.raises(ValueError, match="referencs") as excinfo:
-                seed(graph, {"referencs": []})
-
-            assert "Derived" not in str(excinfo.value)
+            assert "does not store a Derived" in str(e.value)
 
     def when_the_config_names_no_thread():
-        @pytest.mark.parametrize("config", [{}, {"configurable": {}}])
+        @pytest.mark.parametrize(
+            "config",
+            [
+                {},
+                {"configurable": {}},
+                {"configurable": {"thread_id": "order-1", "checkpoint_ns": "a"}},
+            ],
+        )
         def it_refuses_the_call_and_names_the_thread_id(seed, call, config):
             graph = graph_of(send_receipt)
-            run = {
-                "pre_seed()": lambda: pre_seed(graph, config, {"events": []}),
-                "apre_seed()": lambda: asyncio.run(
-                    apre_seed(graph, config, {"events": []})
-                ),
-            }[call]
 
             with pytest.raises(ValueError, match="thread_id") as excinfo:
-                run()
+                seed(graph, {"events": []}, config)
 
             assert str(excinfo.value).startswith(call)
+            assert "checkpoint_ns" in str(excinfo.value)
+
+        def when_a_surrounding_run_names_the_thread():
+            def it_writes_the_thread_of_that_run(seed, call):
+                graph = graph_of(send_receipt, reducers=[_references()])
+                write = RunnableLambda(
+                    lambda _: seed(graph, {"references": ["pay-0"]}, {})
+                )
+
+                write.invoke(None, _CONFIG)
+
+                assert _references_of(graph) == ["pay-0"]
 
     def when_the_thread_waits_for_an_answer():
         def it_refuses_and_keeps_the_question_and_the_finished_result(seed, call):
@@ -154,19 +166,52 @@ def describe_pre_seed():
                 assert state.events.count(ReceiptSent) == 1
 
         def when_a_run_left_events_to_dispatch():
-            def it_refuses_the_call_and_keeps_the_halt(seed, call):
-                @on(StockReserved)
-                def reserve_again(event: StockReserved) -> StockReserved:
-                    return StockReserved()
+            def when_MaxRoundsExceeded_halted_the_run():
+                def it_refuses_the_call_and_keeps_the_halt(seed, call):
+                    @on(StockReserved)
+                    def reserve_again(event: StockReserved) -> StockReserved:
+                        return StockReserved()
 
-                graph = graph_of(reserve_again, send_receipt, max_rounds=2)
-                graph.invoke(StockReserved(), config=_CONFIG)
+                    graph = graph_of(reserve_again, send_receipt, max_rounds=2)
+                    graph.invoke(StockReserved(), config=_CONFIG)
 
-                with pytest.raises(ValueError, match="MaxRoundsExceeded"):
+                    with pytest.raises(ValueError, match="new thread") as excinfo:
+                        seed(graph, {"events": [PaymentTaken()]})
+
+                    assert str(excinfo.value).startswith(call)
+                    assert "MaxRoundsExceeded" in str(excinfo.value)
+                    log = graph.invoke(PaymentTaken(), config=_CONFIG)
+                    assert not log.has(ReceiptSent)
+
+            def when_a_handler_raised():
+                def it_refuses_the_call_and_names_the_failed_run(seed, call):
+                    reserved = asyncio.Event()
+
+                    @on(OrderPlaced)
+                    async def reserve(event: OrderPlaced) -> StockReserved:
+                        reserved.set()
+                        return StockReserved()
+
+                    @on(OrderPlaced)
+                    async def charge(event: OrderPlaced) -> PaymentTaken:
+                        await reserved.wait()
+                        raise CardDeclinedError
+
+                    graph = graph_of(reserve, charge)
+                    with pytest.raises(CardDeclinedError):
+                        asyncio.run(graph.ainvoke(OrderPlaced(), config=_CONFIG))
+
+                    with pytest.raises(ValueError, match="failed run") as excinfo:
+                        seed(graph, {"events": [PaymentTaken()]})
+
+                    assert str(excinfo.value).startswith(call)
+                    assert "[StockReserved()]" in str(excinfo.value)
+                    assert "abandon(config, require_interrupt=False)" in str(
+                        excinfo.value
+                    )
+                    graph.event_store.abandon(_CONFIG, require_interrupt=False)
                     seed(graph, {"events": [PaymentTaken()]})
-
-                log = graph.invoke(PaymentTaken(), config=_CONFIG)
-                assert not log.has(ReceiptSent)
+                    assert graph.get_state(_CONFIG).events.latest(PaymentTaken)
 
         def when_values_also_name_the_reducer():
             def it_writes_the_value_of_the_reducer_name(seed, call):
