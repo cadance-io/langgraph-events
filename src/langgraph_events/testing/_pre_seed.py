@@ -36,13 +36,15 @@ def pre_seed(graph: EventGraph, config: RunnableConfig, values: dict[str, Any]) 
     Raises ``ValueError`` for a graph with no checkpointer, and for a name
     that is neither ``events`` nor a stored reducer. Raises it when the config
     names no thread: no ``thread_id`` and no surrounding run, or a
-    ``checkpoint_ns``. Raises it for ``events`` when the checkpointer holds a
-    checkpoint of the thread. Raises it when LangGraph still has a step to run
-    on the thread, as after a failed run. Raises ``ThreadPausedError`` first
-    when the thread has an open interrupt.
+    ``checkpoint_ns``. Raises it when the config names a ``checkpoint_id``.
+    Raises it when LangGraph still has a step to run on the thread, as after a
+    failed run. Raises it for ``events`` when the checkpointer holds a
+    checkpoint of the thread. Raises ``ThreadPausedError`` first when the
+    thread has an open interrupt.
     """
-    _refuse_call(graph, values, "pre_seed")
-    snapshot = _writable(graph.refuse_paused(config), config, values, "pre_seed")
+    _refuse_call(graph, config, values, "pre_seed")
+    checked = graph.refuse_paused(config)
+    snapshot = _writable(checked, config, values, "pre_seed")
     graph.compiled.update_state(
         snapshot.config, _update(graph, values), as_node="__seed__"
     )
@@ -52,7 +54,7 @@ async def apre_seed(
     graph: EventGraph, config: RunnableConfig, values: dict[str, Any]
 ) -> None:
     """Async version of :func:`pre_seed`."""
-    _refuse_call(graph, values, "apre_seed")
+    _refuse_call(graph, config, values, "apre_seed")
     checked = await graph.arefuse_paused(config)
     snapshot = _writable(checked, config, values, "apre_seed")
     await graph.compiled.aupdate_state(
@@ -60,8 +62,20 @@ async def apre_seed(
     )
 
 
-def _refuse_call(graph: EventGraph, values: Mapping[str, Any], method: str) -> None:
+def _refuse_call(
+    graph: EventGraph,
+    config: RunnableConfig,
+    values: Mapping[str, Any],
+    method: str,
+) -> None:
     graph.require_checkpointer(method)
+    thread = graph._run_thread(config)
+    if thread is not None and thread["configurable"].get("checkpoint_id"):
+        raise ValueError(
+            f"{method}() writes only at the head of the thread, and the config "
+            f"names a checkpoint_id. Drop checkpoint_id from the config: "
+            f"{{'configurable': {{'thread_id': ...}}}}."
+        )
     valid = ["events", *graph.topology.reducers]
     refused = sorted(set(values) - set(valid))
     if not refused:
@@ -90,13 +104,6 @@ def _writable(
     if snapshot.created_at is None:
         return snapshot
     thread_id = snapshot.config["configurable"]["thread_id"]
-    if "events" in values:
-        raise ValueError(
-            f"{method}() writes events only into a new thread, and the "
-            f"checkpointer holds a checkpoint of the thread {thread_id!r}. Pass "
-            f"a new thread_id, or send the events through a run, so that the "
-            f"handlers see them."
-        )
     if snapshot.next:
         raise ValueError(
             f"{method}() cannot write into the thread {thread_id!r}, because "
@@ -105,6 +112,13 @@ def _writable(
             f"config, require_interrupt=False) first. The log then keeps the "
             f"events of the failed run."
         )
+    if "events" in values:
+        raise ValueError(
+            f"{method}() writes events only into a new thread, and the "
+            f"checkpointer holds a checkpoint of the thread {thread_id!r}. Pass "
+            f"a new thread_id, or send the events through a run, so that the "
+            f"handlers see them."
+        )
     return snapshot
 
 
@@ -112,9 +126,11 @@ def _update(graph: EventGraph, values: Mapping[str, Any]) -> StateDict:
     """The channel update that writes *values* into its thread.
 
     The seed node folds the events of ``values["events"]`` into the reducers,
-    with no handler run, and leaves no event to dispatch. Each event gets a
-    ``None`` cause. A reducer name in *values* writes its value in place of
-    the fold of that reducer. Without ``"events"``, the update is *values*.
+    with no handler run, and leaves no event to dispatch. The update sets
+    ``_pending`` to an empty list, so that LangGraph schedules no step. Each
+    event gets a ``None`` cause. A reducer name in *values* writes its value
+    in place of the fold of that reducer. Without ``"events"``, the update is
+    *values*.
     """
     if "events" not in values:
         return dict(values)

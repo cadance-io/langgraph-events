@@ -254,6 +254,7 @@ Prefer `history=`. A `TestThread` is a new thread, so it does not start from a p
 - When `values` holds both `events` and a reducer name, the value of the reducer name is written. The fold of the events does not reach that reducer.
 - A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A config that names no thread raises `ValueError`: no `thread_id` and no surrounding run, or a `checkpoint_ns`.
+- A config that names a `checkpoint_id` raises `ValueError`. Drop `checkpoint_id` from the config.
 - `events` go only into a new thread. When the checkpointer holds a checkpoint of the thread, `events` raise `ValueError`. Pass a new `thread_id`, or send the events through a run, so that the handlers see them.
 - Each call raises `ValueError` when LangGraph still has a step to run on the thread, as after a failed run. Call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events of the failed run.
 - A thread with an open interrupt raises `ThreadPausedError`. This check comes first. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).

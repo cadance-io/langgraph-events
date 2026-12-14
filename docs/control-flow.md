@@ -207,17 +207,21 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 
 A thread with an open interrupt takes no new event. `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, [`pre_seed()`](testing.md#a-state-that-no-event-gives) and `apre_seed()` raise [`ThreadPausedError`](api.md#warnings) before they write anything. Without this refusal, the call would drop the open question, and the events of each handler that finished in the paused round.
 
-Close each open question first, then make the call:
+Close each open question first, then make the call. For `pre_seed()` and `apre_seed()`, this holds only for a reducer value. They write `events` only into a new thread, so pass a new `thread_id` for `events`.
+
+To close an open question, use one of these calls:
 
 - `resume({id: answer})` answers a question by its interrupt id. The message of the error gives each id. See [Answers by interrupt id](#answers-by-interrupt-id).
 - `resume({id: Dismissed(interrupted=...)})` closes a question without an answer, and the run goes on.
 - `abandon()` ends the pause without an answer. See [Ending a pause without answering it](#ending-a-pause-without-answering-it-abandon).
 
-A call is not refused in these cases:
+`invoke()`, `ainvoke()`, `stream_events()` and `astream_events()` are not refused in these cases:
 
 - The last run stopped on a failure, a cancel, a deadline or a signal, and no interrupt is open.
 - The graph no longer registers the paused handler.
 - The config names a `checkpoint_id`. The call then starts from that checkpoint.
+
+`pre_seed()` and `apre_seed()` raise `ValueError` for a config that names a `checkpoint_id`, and for a thread with a step left to run, as after a failure.
 
 WARNING: After a failure, also in a resume, or with a removed paused handler, the run can still drop the events of a handler that finished in the last round. To keep them, call `abandon()` before you send the event. After a failure, pass `require_interrupt=False`.
 

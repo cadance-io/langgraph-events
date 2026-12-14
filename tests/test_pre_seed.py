@@ -44,6 +44,26 @@ def _references_of(graph: EventGraph) -> list[str]:
     return graph.compiled.get_state(_CONFIG).values["references"]
 
 
+def _failed_graph() -> EventGraph:
+    """A graph whose thread a failed run left with a step to run."""
+    reserved = asyncio.Event()
+
+    @on(OrderPlaced)
+    async def reserve(event: OrderPlaced) -> StockReserved:
+        reserved.set()
+        return StockReserved()
+
+    @on(OrderPlaced)
+    async def charge(event: OrderPlaced) -> PaymentTaken:
+        await reserved.wait()
+        raise CardDeclinedError
+
+    graph = graph_of(reserve, charge, reducers=[_references()])
+    with pytest.raises(CardDeclinedError):
+        asyncio.run(graph.ainvoke(OrderPlaced(), config=_CONFIG))
+    return graph
+
+
 @pytest.mark.parametrize(
     ("seed", "call"),
     [(_sync, "pre_seed()"), (_async, "apre_seed()")],
@@ -149,23 +169,39 @@ def describe_pre_seed():
 
             assert _references_of(graph) == ["pay-1", "pay-9"]
 
+    def when_the_config_names_a_checkpoint_id():
+        @pytest.mark.parametrize("known", [True, False], ids=["known", "unknown"])
+        def it_refuses_the_call_and_says_to_drop_it(seed, call, known):
+            graph = graph_of(send_receipt, reducers=[_references()])
+            graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
+            head = graph.compiled.get_state(_CONFIG).config
+            checkpoint_id = (
+                head["configurable"]["checkpoint_id"]
+                if known
+                else "1ef00000-0000-6000-8000-000000000000"
+            )
+            config = {
+                "configurable": {"thread_id": "order-1", "checkpoint_id": checkpoint_id}
+            }
+
+            with pytest.raises(ValueError, match="Drop checkpoint_id") as excinfo:
+                seed(graph, {"events": [PaymentTaken(reference="pay-2")]}, config)
+
+            assert str(excinfo.value).startswith(call)
+            assert graph.compiled.get_state(_CONFIG).config == head
+
     def when_a_failed_run_left_a_step_to_run():
+        def it_refuses_events_and_names_abandon(seed, call):
+            graph = _failed_graph()
+
+            with pytest.raises(ValueError, match="step to run") as excinfo:
+                seed(graph, {"events": [PaymentTaken(reference="pay-9")]})
+
+            assert str(excinfo.value).startswith(call)
+            assert "abandon(config, require_interrupt=False)" in str(excinfo.value)
+
         def it_refuses_the_call_until_the_thread_is_abandoned(seed, call):
-            reserved = asyncio.Event()
-
-            @on(OrderPlaced)
-            async def reserve(event: OrderPlaced) -> StockReserved:
-                reserved.set()
-                return StockReserved()
-
-            @on(OrderPlaced)
-            async def charge(event: OrderPlaced) -> PaymentTaken:
-                await reserved.wait()
-                raise CardDeclinedError
-
-            graph = graph_of(reserve, charge, reducers=[_references()])
-            with pytest.raises(CardDeclinedError):
-                asyncio.run(graph.ainvoke(OrderPlaced(), config=_CONFIG))
+            graph = _failed_graph()
 
             with pytest.raises(ValueError, match="step to run") as excinfo:
                 seed(graph, {"references": ["pay-9"]})
