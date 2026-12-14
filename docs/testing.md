@@ -9,7 +9,25 @@ Import it only in tests. The package has no dependency on pytest. Its methods ar
 asyncio_mode = "auto"
 ```
 
-The setting works only when pytest takes that `pyproject.toml` as its configuration file. A `pytest.ini` file, or the `-c` option of pytest, replaces it. Without the setting, put `@pytest.mark.asyncio` on each `async` test, as [Without the setting](#without-the-setting) shows.
+The setting works only when pytest takes that `pyproject.toml` as its configuration file. A `pytest.ini` file, or the `-c` option of pytest, replaces it.
+
+Without the setting, mark each `async` test with `@pytest.mark.asyncio`. `send_receipt` comes from [The example](#the-example).
+
+```python
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+
+from langgraph_events import EventGraph
+from langgraph_events.testing import TestThread
+
+
+@pytest.mark.asyncio
+async def test_a_new_thread_waits_on_no_question():
+    graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
+    thread = await TestThread.start(graph)
+
+    assert thread.open_question is None
+```
 
 ## The example
 
@@ -113,28 +131,19 @@ async def test_an_approved_order_is_paid():
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
-When a handler returns the question as an `Interrupted`, the log after `answer()` holds the question, the answer event and a `Resumed`, in this order. The events of the handlers that ran after the answer come next.
-
-When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
-
 One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
 
 Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
 
 `thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, `start()` raises `ValueError`.
 
-### Without the setting
+### The log after an answer
 
-Without `asyncio_mode = "auto"`, mark each `async` test:
+When a handler returns the question as an `Interrupted`, the log after `answer()` holds the question, the answer event and a `Resumed`, in this order. The cause of the answer event and of the `Resumed` is the question, from the handler that asked.
 
-```python
-@pytest.mark.asyncio
-async def test_a_new_thread_waits_on_no_question():
-    graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
-    thread = await TestThread.start(graph)
+The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
 
-    assert thread.open_question is None
-```
+When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
 
 ## Read the state
 
@@ -161,7 +170,7 @@ A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. 
 
 An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
 
-`start()` writes the `history` through `EventGraph.apre_seed()`, and then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
+`start()` writes the new thread and its `history` through `EventGraph.apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
 
 A test chooses how much of the application is real:
 
@@ -240,6 +249,7 @@ Keep some tests on the production checkpointer, or on the stream, for these poin
 - The database of the production checkpointer, and a checkpoint that an older release stored.
 - The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere.
 - `deadline=`, `pause_on=` and `stop_on=`. `TestThread` has no argument for them.
+- A timeout. `asyncio.timeout(...)` around `send()` raises no `TimeoutError`. The run ends with a `Cancelled` event in the log.
 
 A run on LangGraph is not fully deterministic in these points:
 

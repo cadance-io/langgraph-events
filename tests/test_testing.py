@@ -5,24 +5,10 @@ from contextlib import suppress
 
 import pytest
 from _testing_fixtures import (
-    AddressGiven,
-    AddressRequested,
-    ApprovalRequested,
-    Approved,
     CardDeclinedError,
     Counter,
     Counters,
-    CountGiven,
-    CountRequested,
-    InvoiceDrafted,
-    ItemAdded,
-    ItemCounted,
     NestedState,
-    OrderPlaced,
-    PaymentTaken,
-    ReceiptSent,
-    ShopClosed,
-    StockReserved,
     Unreserved,
     ask_approval,
     draft_invoice,
@@ -31,6 +17,22 @@ from _testing_fixtures import (
     reserve_stock,
     send_receipt,
     shop,
+)
+from conftest import (
+    AddressGiven,
+    AddressRequested,
+    ApprovalRequested,
+    Approved,
+    CountGiven,
+    CountRequested,
+    InvoiceDrafted,
+    ItemAdded,
+    ItemCounted,
+    OrderPlaced,
+    PaymentTaken,
+    ReceiptSent,
+    ShopClosed,
+    StockReserved,
 )
 from langgraph.graph import START, StateGraph
 from langgraph.types import interrupt

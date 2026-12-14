@@ -1,93 +1,32 @@
-"""The events, the handlers and the graphs that the ``test_testing*`` modules share."""
+"""The handlers, the services and the graphs that the ``test_testing*`` modules
+share. Their events are in ``conftest.py``.
+"""
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from conftest import (
+    ApprovalRequested,
+    Approved,
+    InvoiceDrafted,
+    NoteAdded,
+    OrderPlaced,
+    PaymentTaken,
+    ReceiptSent,
+    StockReserved,
+)
 from langgraph.checkpoint.memory import InMemorySaver
 
 from langgraph_events import (
     EventGraph,
     EventLog,
-    Halted,
-    IntegrationEvent,
-    Interrupted,
     Invariant,
     on,
 )
 
 if TYPE_CHECKING:
     from langgraph_events.testing import TestThread
-
-
-class OrderPlaced(IntegrationEvent):
-    total: float = 0
-    items: list[str] = field(default_factory=list)
-
-
-class StockReserved(IntegrationEvent):
-    pass
-
-
-class InvoiceDrafted(IntegrationEvent):
-    pass
-
-
-class Approved(IntegrationEvent):
-    by: str = ""
-
-
-class PaymentTaken(IntegrationEvent):
-    reference: str = ""
-
-
-class ReceiptSent(IntegrationEvent):
-    text: str = ""
-
-
-class ItemAdded(IntegrationEvent):
-    sku: str
-
-
-class ItemCounted(IntegrationEvent):
-    sku: str
-    count: int
-
-
-class CountGiven(IntegrationEvent):
-    count: int
-
-
-class AddressGiven(IntegrationEvent):
-    street: str
-
-
-class NoteAdded(IntegrationEvent):
-    payload: Any = None
-
-
-class ItemNoted(IntegrationEvent):
-    payload: Any = None
-
-
-class ShopClosed(Halted):
-    pass
-
-
-class ApprovalRequested(Interrupted):
-    total: float = 0
-
-
-class AddressRequested(Interrupted):
-    pass
-
-
-class CountRequested(Interrupted):
-    sku: str
-
-
-class NoteRequested(Interrupted):
-    payload: Any = None
 
 
 class CardDeclinedError(Exception):
