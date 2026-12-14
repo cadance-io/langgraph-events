@@ -5,6 +5,7 @@ from conftest import Completed, Started
 from langgraph.checkpoint.memory import MemorySaver
 
 from langgraph_events import EventGraph, IntegrationEvent, on
+from langgraph_events.testing import pre_seed
 
 # Module-level events so handler/annotation forward refs resolve at runtime.
 # Each event owns its transition via ``fold(self, state)`` — mirroring the
@@ -498,7 +499,7 @@ def describe_FoldReducer_in_a_graph():
                         [capture], reducers=[_counter()], checkpointer=MemorySaver()
                     )
                     config = {"configurable": {"thread_id": "fold-preseed"}}
-                    graph.pre_seed(config, {"counter": {"n": 100}})
+                    pre_seed(graph, config, {"counter": {"n": 100}})
                     graph.invoke(Incremented(by=1), config=config)
                     assert captured[0] == {"n": 101}
 
@@ -521,7 +522,7 @@ def describe_FoldReducer_in_a_graph():
                         [capture], reducers=[log], checkpointer=MemorySaver()
                     )
                     config = {"configurable": {"thread_id": "fold-preseed-empty"}}
-                    graph.pre_seed(config, {"log": []})
+                    pre_seed(graph, config, {"log": []})
                     graph.invoke(Logged(line="new"), config=config)
                     assert captured[0] == ["new"]
 
@@ -549,7 +550,7 @@ def describe_FoldReducer_in_a_graph():
                         [capture], reducers=[log], checkpointer=MemorySaver()
                     )
                     config = {"configurable": {"thread_id": "fold-preseed-none"}}
-                    graph.pre_seed(config, {"log": None})
+                    pre_seed(graph, config, {"log": None})
                     graph.invoke(Logged(line="new"), config=config)
                     assert captured[0] == [None, "new"]
 
@@ -572,7 +573,7 @@ def describe_FoldReducer_in_a_graph():
                     [capture], reducers=[log], checkpointer=MemorySaver()
                 )
                 config = {"configurable": {"thread_id": "fold-list"}}
-                graph.pre_seed(config, {"log": ["seeded"]})
+                pre_seed(graph, config, {"log": ["seeded"]})
                 graph.invoke(Logged(line="new"), config=config)
                 assert captured[0] == ["seeded", "new"]
 
@@ -599,7 +600,7 @@ def describe_FoldReducer_in_a_graph():
                 )
                 config = {"configurable": {"thread_id": "fold-list-replace"}}
                 graph.invoke(Logged(line="a"), config=config)
-                graph.pre_seed(config, {"log": ["x", "y"]})
+                pre_seed(graph, config, {"log": ["x", "y"]})
                 graph.invoke(Logged(line="z"), config=config)
                 assert captured[-1] == ["x", "y", "z"]
 

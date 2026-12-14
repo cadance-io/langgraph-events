@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
+from langgraph_events.testing._pre_seed import apre_seed
 from langgraph_events.testing._state import Channels, ThreadState, history_update
 
 if TYPE_CHECKING:
@@ -54,7 +55,7 @@ class OnLangGraphRun:
             await self._refuse_stored_thread()
             self._is_new = False
         if self._unsaved_history:
-            await self._graph.apre_seed(self._config, self._unsaved_history)
+            await apre_seed(self._graph, self._config, self._unsaved_history)
             self._unsaved_history = None
         await self._finish(
             self._graph.ainvoke(event, config=self._config, context=self._context)

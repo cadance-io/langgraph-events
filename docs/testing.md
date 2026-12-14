@@ -155,6 +155,38 @@ A value in `history` that the serde cannot save raises when the test builds the 
 
 `history` opens no question. A thread waits only after a handler asked.
 
+## A state that no event gives
+
+`pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer:
+
+```python
+from langgraph_events import Reducer
+from langgraph_events.testing import apre_seed
+
+references = Reducer[PaymentTaken, str](
+    name="references", event_type=PaymentTaken, fn=lambda event: [event.reference]
+)
+
+
+async def test_a_payment_keeps_the_stored_references():
+    graph = EventGraph(
+        [send_receipt], reducers=[references], checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "order-1"}}
+    await apre_seed(graph, config, {"references": ["pay-0"]})
+
+    await graph.ainvoke(PaymentTaken(reference="pay-1"), config=config)
+
+    stored = (await graph.compiled.aget_state(config)).values
+    assert stored["references"] == ["pay-0", "pay-1"]
+```
+
+Prefer `history=`. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
+
+- Each event in `values["events"]` gets a `None` cause.
+- The name of a `Derived` raises `ValueError`, because the checkpoint does not store it.
+- A thread with an open interrupt raises `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+
 ## What the save check covers
 
 With a checkpointer, a thread exists only as saved values between two runs. `InProcess()` keeps this rule in memory:

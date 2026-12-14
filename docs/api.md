@@ -185,6 +185,7 @@ Import from `langgraph_events.testing`. The main package does not import it. See
 | `TestThread.log` / `.state` | Property | The `EventLog`, and the value of each reducer and each `Derived` by name |
 | `InProcess(save_check=True)` | Frozen dataclass | The engine that runs the nodes in a plain loop. It does not compile the graph. With `save_check`, the thread exists only as saved values in memory between two runs. Without it, the thread keeps the live objects. `TestThread` raises `ValueError` for a graph with `recursion_limit=` |
 | `OnLangGraph()` | Frozen dataclass | The engine that runs the graph as it was built. `TestThread` raises `ValueError` for a graph with no checkpointer |
+| `pre_seed(graph, config, values)` / `apre_seed(...)` | Function | Writes reducer values into the stored thread of *config*, with no event. Raises `ValueError` for a graph with no checkpointer and for the name of a `Derived`, and `ThreadPausedError` when the thread has an open interrupt. See [A state that no event gives](testing.md#a-state-that-no-event-gives) |
 
 ## AG-UI Subpackage
 

@@ -11,7 +11,6 @@ from langchain_core.runnables.config import merge_configs
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.pregel import Pregel
 
-from langgraph_events._causes import pad_causes
 from langgraph_events._custom_event import STATE_SNAPSHOT_EVENT_NAME
 from langgraph_events._event import (
     Abandoned,
@@ -68,7 +67,7 @@ class UnresumableError(RuntimeError):
 
 
 class ThreadPausedError(RuntimeError):
-    """A new event or a ``pre_seed()`` came to a thread with an open interrupt.
+    """A new event or a ``testing.pre_seed()`` came to a thread with an open interrupt.
 
     The call would drop the open question, and the events of each handler that
     finished in the paused round. It is refused before it writes anything.
@@ -458,8 +457,7 @@ class EventGraph:
         Warning: the ``causes`` channel must stay aligned with ``events``. A
         direct ``update_state`` that writes ``events`` without one ``causes``
         entry per event shifts every older cause, and no check can detect it.
-        Write events through :meth:`pre_seed`, or write a ``None`` cause for
-        each event in the same update.
+        Write a ``None`` cause for each event in the same update.
         """
         return self._topology._compile(
             self.handlers,
@@ -642,36 +640,6 @@ class EventGraph:
         await self._arefuse_paused(kwargs.get("config"), None)
         return await self._arun(self._prepare_input(seed), signals, **kwargs)
 
-    def pre_seed(self, config: RunnableConfig, values: dict[str, Any]) -> None:
-        """Inject external state into reducer channels before the first run.
-
-        Use this to hydrate reducers from an external source (e.g. a database
-        migration or test fixture) when modelling the data as seed events isn't
-        practical.  Call it once before ``invoke``/``ainvoke``::
-
-            graph.pre_seed(config, {"my_reducer": existing_value})
-            graph.invoke(StartEvent(), config=config)
-
-        Each event in ``values["events"]`` gets a ``None`` cause.
-
-        Requires a checkpointer. Raises ``ValueError`` for the name of a
-        :class:`Derived`, because the checkpoint does not store it. Raises
-        :class:`ThreadPausedError` when the thread has an open interrupt.
-        """
-        self._require_checkpointer("pre_seed")
-        self._refuse_derived_seed(values)
-        self._refuse_paused(config)
-        self.compiled.update_state(config, pad_causes(values, None), as_node="__seed__")
-
-    async def apre_seed(self, config: RunnableConfig, values: dict[str, Any]) -> None:
-        """Async version of :meth:`pre_seed`."""
-        self._require_checkpointer("apre_seed")
-        self._refuse_derived_seed(values)
-        await self._arefuse_paused(config, None)
-        await self.compiled.aupdate_state(
-            config, pad_causes(values, None), as_node="__seed__"
-        )
-
     def seed_target(self, value: ResumeValue, snapshot: StateSnapshot) -> str | None:
         """The open interrupt whose answer carries the ``seeds=`` of a resume.
 
@@ -722,14 +690,6 @@ class EventGraph:
         if isinstance(value, Event):
             return SeededAnswer(answer=value, seeds=tuple(seeds))
         return {**value, target: SeededAnswer(answer=value[target], seeds=tuple(seeds))}
-
-    def _refuse_derived_seed(self, values: Mapping[str, Any]) -> None:
-        derived = sorted(set(values) & self._topology.derived.keys())
-        if derived:
-            raise ValueError(
-                f"pre_seed() got the Derived name(s) {derived}. The checkpoint "
-                f"does not store a Derived value. Seed its input reducers instead."
-            )
 
     @staticmethod
     def _awaits_resume(snapshot: StateSnapshot) -> bool:

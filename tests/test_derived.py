@@ -25,6 +25,7 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.stream import StreamFrame
+from langgraph_events.testing import apre_seed, pre_seed
 
 
 class Placed(IntegrationEvent):
@@ -291,7 +292,7 @@ def describe_Derived():
             )
 
             with pytest.raises(ValueError, match=r"Derived name\(s\) \['stage'\]"):
-                graph.pre_seed(_config("t3"), {"stage": "shipped"})
+                pre_seed(graph, _config("t3"), {"stage": "shipped"})
 
         async def it_refuses_to_apre_seed_the_value():
             graph = EventGraph(
@@ -299,7 +300,7 @@ def describe_Derived():
             )
 
             with pytest.raises(ValueError, match=r"Derived name\(s\) \['stage'\]"):
-                await graph.apre_seed(_config("t7"), {"stage": "shipped"})
+                await apre_seed(graph, _config("t7"), {"stage": "shipped"})
 
         def it_shows_the_value_in_a_sync_resume_stream():
             graph = EventGraph(

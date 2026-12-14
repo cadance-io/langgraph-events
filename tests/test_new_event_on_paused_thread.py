@@ -20,6 +20,7 @@ from langgraph_events import (
     UnresumableError,
     on,
 )
+from langgraph_events.testing import apre_seed, pre_seed
 
 
 class OrderPlaced(IntegrationEvent):
@@ -352,9 +353,9 @@ def describe_pre_seed():
         @pytest.mark.parametrize(
             "pre_seed",
             [
-                lambda graph: graph.pre_seed(_CONFIG, {"events": [_NOTE]}),
+                lambda graph: pre_seed(graph, _CONFIG, {"events": [_NOTE]}),
                 lambda graph: asyncio.run(
-                    graph.apre_seed(_CONFIG, {"events": [_NOTE]})
+                    apre_seed(graph, _CONFIG, {"events": [_NOTE]})
                 ),
             ],
             ids=["pre_seed", "apre_seed"],
@@ -371,6 +372,6 @@ def describe_pre_seed():
         def it_writes_the_events():
             graph = _paused(ask_address, reserve_stock)
             graph.resume(AddressGiven(street="Elm"), config=_CONFIG)
-            graph.pre_seed(_CONFIG, {"events": [_NOTE]})
+            pre_seed(graph, _CONFIG, {"events": [_NOTE]})
             assert _names(graph)[-1] == "NoteAdded"
             assert "StockReserved" in _names(graph)

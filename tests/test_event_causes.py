@@ -36,6 +36,7 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.serde import NamespaceAwareSerde
+from langgraph_events.testing import pre_seed
 
 
 @on(Started)
@@ -330,7 +331,7 @@ def describe_invoke():
             graph, config, saver = _checkpointed([step], "legacy-preseed")
             graph.invoke(Started(data="old"), config=config)
             strip_channels(saver, config, "causes")
-            graph.pre_seed(config, {"events": [Noted()]})
+            pre_seed(graph, config, {"events": [Noted()]})
 
             log = graph.invoke(Started(data="new"), config=config)
 
@@ -555,7 +556,7 @@ def describe_pre_seed():
             graph, config, _saver = _paused("pre-seed")
             graph.resume(Approved(), config=config)
 
-            graph.pre_seed(config, {"events": [Noted()]})
+            pre_seed(graph, config, {"events": [Noted()]})
             log = graph.get_state(config).events
 
             assert log.cause(log.first(Noted)) is None

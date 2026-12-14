@@ -82,6 +82,7 @@ from langgraph_events.stream import (
     StateSnapshotFrame,
     StreamFrame,
 )
+from langgraph_events.testing import apre_seed, pre_seed
 
 # ---------------------------------------------------------------------------
 # Helpers (prefixed with _ to exclude from collection)
@@ -1987,7 +1988,7 @@ def describe_EventGraph():
                         handlers, reducers=reducers, checkpointer=MemorySaver()
                     )
                     config: dict = {"configurable": {"thread_id": thread_id}}
-                    graph.pre_seed(config, seed_values)
+                    pre_seed(graph, config, seed_values)
                     return graph, config
 
                 def it_preserves_pre_seeded_list_reducer():
@@ -2113,7 +2114,7 @@ def describe_EventGraph():
                         checkpointer=MemorySaver(),
                     )
                     config: dict = {"configurable": {"thread_id": "pre-seed-async"}}
-                    await graph.apre_seed(config, {"texts": ["pre-seeded"]})
+                    await apre_seed(graph, config, {"texts": ["pre-seeded"]})
                     await graph.ainvoke(Started(data="go"), config=config)
                     assert captured[0] == ["pre-seeded"]
 
@@ -5303,7 +5304,7 @@ def describe_abandon():
             saver = MemorySaver()
             graph = EventGraph([_waiter, _go_noop], checkpointer=saver)
             cfg = {"configurable": {"thread_id": "abandon-pre-seeded"}}
-            graph.pre_seed(cfg, {})
+            pre_seed(graph, cfg, {})
 
             with pytest.raises(ValueError, match=r"abandon"):
                 graph.event_store.abandon(cfg)

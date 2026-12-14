@@ -362,17 +362,7 @@ See [Conversation Agent](patterns.md#conversation-agui) and [Supervisor](pattern
 
 ## Pre-seeding
 
-Seed state via events, so the log stays the single source of truth. For external state injection outside the event path (a migration, a test fixture), use `pre_seed`:
-
-```python
-...
-graph.pre_seed(config, {"my_reducer": value})  # or: await graph.apre_seed(...)
-graph.invoke(SeedEvent(), config=config)
-```
-
-On a thread with an open interrupt, `pre_seed()` and `apre_seed()` raise `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
-
-A pre-seeded value bypasses the event log. `log.filter()` does not reflect it.
+Seed state via events, so the log stays the single source of truth. A test can write a reducer value with no event. See [A state that no event gives](testing.md#a-state-that-no-event-gives).
 
 ## Recovering from projection changes { #replay_reducer }
 

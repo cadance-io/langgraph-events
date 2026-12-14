@@ -572,7 +572,7 @@ never as `None`, because `None` claims that the event is a seed.
 
 A direct `graph.compiled.update_state()` or `graph.compiled.invoke()` that writes `events` must
 write one `causes` entry per event too. Otherwise every older cause shifts by one position, and
-no check can detect it. `pre_seed()` writes the causes for you.
+no check can detect it. In a test, `pre_seed()` writes the causes for you. See [Testing](testing.md#a-state-that-no-event-gives).
 
 ## `Namespace` as the declaration point
 

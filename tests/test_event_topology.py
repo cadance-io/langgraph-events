@@ -37,6 +37,7 @@ from langgraph_events.serde.migrations import (
     check,
     update_baseline,
 )
+from langgraph_events.testing import pre_seed
 
 if TYPE_CHECKING:
     from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -590,7 +591,7 @@ def describe_EventStore():
                 services=_mailer_services(),
                 checkpointer=saver,
             )
-            graph.pre_seed(_cfg("store-rewrite"), {"events": [_OldNote()]})
+            pre_seed(graph, _cfg("store-rewrite"), {"events": [_OldNote()]})
 
             @migrate_from(_OldNote.__qualname__, in_module=_OldNote.__module__)
             class _NewNote(IntegrationEvent):
