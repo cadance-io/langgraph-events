@@ -66,7 +66,20 @@ class UnresumableError(RuntimeError):
 
 
 class GraphState(NamedTuple):
-    """Event-focused snapshot of a checkpointed thread."""
+    """Event-focused snapshot of a checkpointed thread.
+
+    ``interrupted`` is the question that the thread waits on. When two or more
+    questions are open, it is the first in checkpoint task order.
+    ``compiled.get_state(config).interrupts`` holds each one with its id. It is
+    ``None`` on a paused thread when each open interrupt holds a value that is
+    not an :class:`Interrupted`, for example after
+    ``langgraph.types.interrupt("text")``.
+
+    It can be an answered question in two cases. LangGraph older than 1.2.13
+    reports each question of a step until the step completes. With a
+    ``checkpoint_id`` in the config, LangGraph reports each question of that
+    checkpoint, also after its answer.
+    """
 
     events: EventLog
     is_interrupted: bool
@@ -947,27 +960,6 @@ class EventGraph:
         """
         return bool(_snapshot_interrupts(snapshot))
 
-    @staticmethod
-    def _pending_interrupt_events(snapshot: StateSnapshot) -> list[Event]:
-        """Event instance(s) behind every pending interrupt, deduped by
-        type name, in discovery order. Empty if none.
-
-        Scans every task, not just ``tasks[0]``: a fanned-out dispatch
-        can pause more than one. Skips a non-``Event`` payload, e.g. a
-        raw ``langgraph.types.interrupt("...")`` call.
-
-        Topology-dependent, same caveat as :meth:`_is_interrupted`: used
-        only by :meth:`_graph_state`'s first-pause fallback.
-        """
-        seen: set[str] = set()
-        values: list[Event] = []
-        for i in _snapshot_interrupts(snapshot):
-            value = i.value
-            if isinstance(value, Event) and type(value).__name__ not in seen:
-                seen.add(type(value).__name__)
-                values.append(value)
-        return values
-
     def _graph_state(self, snapshot: StateSnapshot) -> GraphState:
         """Build a :class:`GraphState` from a checkpoint snapshot.
 
@@ -981,21 +973,15 @@ class EventGraph:
         graph, unlike discovery (:meth:`EventStore.threads_paused_on`) or
         ``abandon()``, which read the checkpoint directly.
         """
-        log = EventStore._events(snapshot)
-        is_interrupted = self._is_interrupted(snapshot)
-        interrupted = log.latest(Interrupted) if is_interrupted else None
-        if is_interrupted and interrupted is None:
-            # An Interrupted joins the log only on resume. A first pause
-            # has none there yet. Fall back to the snapshot's pending
-            # interrupt payload.
-            for value in self._pending_interrupt_events(snapshot):
-                if isinstance(value, Interrupted):
-                    interrupted = value
-                    break
+        # An Interrupted joins the log only with its answer, so the log never
+        # holds the open question.
+        questions = (i.value for i in _snapshot_interrupts(snapshot))
         return GraphState(
-            events=log,
-            is_interrupted=is_interrupted,
-            interrupted=interrupted,
+            events=EventStore._events(snapshot),
+            is_interrupted=self._is_interrupted(snapshot),
+            interrupted=next(
+                (q for q in questions if isinstance(q, Interrupted)), None
+            ),
         )
 
     def get_state(self, config: RunnableConfig) -> GraphState:

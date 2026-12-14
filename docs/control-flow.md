@@ -186,6 +186,19 @@ log = graph.resume(ApprovalSubmitted(approved=True), config=config)
 
 The resume value must be an `Event`. Another value raises `TypeError` before the graph runs, so the thread stays paused and a later `resume()` can answer it. A handler that pauses two times in one run is resumed two times. After the first resume, the thread is paused again and `get_state(config).is_interrupted` is `True`. Under the default `on_unresumable="raise"`, `resume()` raises [`UnresumableError`](api.md#warnings) only when no registered handler waits for an answer.
 
+### Reading the open question
+
+`get_state(config).interrupted` is the question that the thread waits on.
+
+| The thread | `is_interrupted` | `interrupted` |
+|---|---|---|
+| Is not paused | `False` | `None` |
+| Waits on one `Interrupted` | `True` | That question |
+| Waits on two or more `Interrupted` | `True` | The first in checkpoint task order. Read every open question and its id from `graph.compiled.get_state(config).interrupts` |
+| Waits only on values that are not an `Interrupted`, for example after `langgraph.types.interrupt("text")` | `True` | `None`. Read the values from `graph.compiled.get_state(config).interrupts` |
+
+`interrupted` can be an answered question in two cases. LangGraph older than 1.2.13 reports each question of a step until the step completes. With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
+
 ### Answers by interrupt id
 
 When two handlers pause in parallel, one resume can answer both. Pass a mapping of LangGraph interrupt ids to answers to `resume()`, `aresume()`, `stream_resume()` or `astream_resume()`. Read the ids from `graph.compiled.get_state(config).interrupts`:
