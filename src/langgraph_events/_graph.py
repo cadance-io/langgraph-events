@@ -724,7 +724,9 @@ class EventGraph:
             return None
         return self.compiled.get_state(config)
 
-    def _run_thread(self, config: RunnableConfig | None) -> RunnableConfig | None:
+    def stored_thread_config(
+        self, config: RunnableConfig | None
+    ) -> RunnableConfig | None:
         """The config of the stored root thread that a run with *config* uses.
 
         A call inside another LangChain run inherits the config of that run.
@@ -762,7 +764,7 @@ class EventGraph:
         run, and for a config with a ``checkpoint_ns``. A caller that needs a
         thread then refuses the call.
         """
-        thread = self._run_thread(config)
+        thread = self.stored_thread_config(config)
         if thread is None:
             return None
         snapshot = self.compiled.get_state(thread)
@@ -779,7 +781,7 @@ class EventGraph:
         is not driven synchronously from the running event loop. Returns as
         :meth:`refuse_paused` does.
         """
-        thread = self._run_thread(config)
+        thread = self.stored_thread_config(config)
         if thread is None:
             return None
         if snapshot is None:

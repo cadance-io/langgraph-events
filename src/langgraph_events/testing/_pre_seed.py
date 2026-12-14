@@ -39,8 +39,8 @@ def pre_seed(graph: EventGraph, config: RunnableConfig, values: dict[str, Any]) 
     ``checkpoint_ns``. Raises it when the config names a ``checkpoint_id``.
     Raises it when LangGraph still has a step to run on the thread, as after a
     failed run. Raises it for ``events`` when the checkpointer holds a
-    checkpoint of the thread. Raises ``ThreadPausedError`` first when the
-    thread has an open interrupt.
+    checkpoint of the thread. Raises ``ThreadPausedError`` when the thread has
+    an open interrupt, before the check of a step to run and of ``events``.
     """
     _refuse_call(graph, config, values, "pre_seed")
     checked = graph.refuse_paused(config)
@@ -69,7 +69,7 @@ def _refuse_call(
     method: str,
 ) -> None:
     graph.require_checkpointer(method)
-    thread = graph._run_thread(config)
+    thread = graph.stored_thread_config(config)
     if thread is not None and thread["configurable"].get("checkpoint_id"):
         raise ValueError(
             f"{method}() writes only at the head of the thread, and the config "

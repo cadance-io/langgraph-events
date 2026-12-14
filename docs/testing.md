@@ -257,7 +257,7 @@ Prefer `history=`. A `TestThread` is a new thread, so it does not start from a p
 - A config that names a `checkpoint_id` raises `ValueError`. Drop `checkpoint_id` from the config.
 - `events` go only into a new thread. When the checkpointer holds a checkpoint of the thread, `events` raise `ValueError`. Pass a new `thread_id`, or send the events through a run, so that the handlers see them.
 - Each call raises `ValueError` when LangGraph still has a step to run on the thread, as after a failed run. Call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events of the failed run.
-- A thread with an open interrupt raises `ThreadPausedError`. This check comes first. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+- A thread with an open interrupt raises `ThreadPausedError`. This check comes before the check of a step to run and of `events`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## What the checkpointer covers
 
