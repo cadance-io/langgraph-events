@@ -768,8 +768,9 @@ class EventGraph:
             return None
         thread = ensure_config(config)
         if "thread_id" not in thread["configurable"]:
-            # The configurable of config replaced the inherited one. LangGraph
-            # merges the two when config names no thread.
+            # The configurable of config replaced the inherited one. Recent
+            # LangGraph versions merge the two when config names no thread and
+            # no checkpoint key.
             thread = merge_configs(ensure_config(), config)
         configurable = thread["configurable"]
         if "thread_id" not in configurable or configurable.get("checkpoint_ns"):
