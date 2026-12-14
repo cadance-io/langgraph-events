@@ -170,7 +170,7 @@ A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. 
 
 An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
 
-`start()` writes the new thread and its `history` with no handler run, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
+`start()` writes the new thread and its `history` through `apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
 
 A test chooses how much of the application is real:
 
@@ -222,7 +222,9 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 ## A state that no event gives
 
-`pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer:
+`pre_seed(graph, config, values)` writes values into the stored thread of `config`. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`.
+
+`values["events"]` holds events that already happened, as `history=` does. They join the log, and the reducers fold them. No handler runs for them, and the next run does not dispatch them. A reducer name writes its value with no event:
 
 ```python
 from langgraph_events import Reducer
@@ -249,7 +251,10 @@ async def test_a_payment_keeps_the_stored_references():
 Prefer `history=`. A `TestThread` is a new thread, so it does not start from a pre-seeded one. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
 
 - Each event in `values["events"]` gets a `None` cause.
+- When `values` holds both `events` and a reducer name, the value of the reducer name is written. The fold of the events does not reach that reducer.
 - A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
+- A config with no `thread_id` raises `ValueError`.
+- `events` on a thread that `MaxRoundsExceeded` halted raises `ValueError`. An event written after the halt would end the halt.
 - A thread with an open interrupt raises `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## What the checkpointer covers

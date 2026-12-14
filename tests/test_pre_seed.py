@@ -1,15 +1,19 @@
-"""Tests for ``pre_seed()`` and ``apre_seed()`` of ``langgraph_events.testing``.
-
-``test_new_event_on_paused_thread.py`` covers a thread with an open question.
-"""
+"""Tests for ``pre_seed()`` and ``apre_seed()`` of ``langgraph_events.testing``."""
 
 import asyncio
 from typing import Any
 
 import pytest
-from _testing_fixtures import PaymentTaken, graph_of, send_receipt
+from _testing_fixtures import ask_approval, graph_of, reserve_stock, send_receipt
+from conftest import (
+    ApprovalRequested,
+    OrderPlaced,
+    PaymentTaken,
+    ReceiptSent,
+    StockReserved,
+)
 
-from langgraph_events import EventGraph, Reducer
+from langgraph_events import Derived, EventGraph, Reducer, ThreadPausedError, on
 from langgraph_events.testing import apre_seed, pre_seed
 
 _CONFIG: Any = {"configurable": {"thread_id": "order-1"}}
@@ -17,6 +21,16 @@ _CONFIG: Any = {"configurable": {"thread_id": "order-1"}}
 
 def _sync(graph: EventGraph, values: dict[str, Any]) -> None:
     pre_seed(graph, _CONFIG, values)
+
+
+def _references() -> Reducer[PaymentTaken, str]:
+    return Reducer[PaymentTaken, str](
+        name="references", event_type=PaymentTaken, fn=lambda e: [e.reference]
+    )
+
+
+def _references_of(graph: EventGraph) -> list[str]:
+    return graph.compiled.get_state(_CONFIG).values["references"]
 
 
 def _async(graph: EventGraph, values: dict[str, Any]) -> None:
@@ -32,10 +46,7 @@ def describe_pre_seed():
     def when_a_name_is_no_stored_reducer():
         @pytest.mark.parametrize("name", ["referencs", "causes", "_cursor"])
         def it_refuses_the_call_and_names_the_valid_names(seed, call, name):
-            references = Reducer[PaymentTaken, str](
-                name="references", event_type=PaymentTaken, fn=lambda e: [e.reference]
-            )
-            graph = graph_of(send_receipt, reducers=[references])
+            graph = graph_of(send_receipt, reducers=[_references()])
 
             with pytest.raises(ValueError, match=name) as excinfo:
                 seed(graph, {"references": ["pay-0"], name: []})
@@ -52,3 +63,121 @@ def describe_pre_seed():
                 seed(graph, {"events": [PaymentTaken()]})
 
             assert str(excinfo.value).startswith(call)
+
+    def when_a_name_is_a_Derived():
+        def it_refuses_the_call_and_names_the_input_reducers(seed, call):
+            def count_of(references: list[str]) -> int:
+                return len(references)
+
+            count = Derived(name="count", fn=count_of)
+            graph = graph_of(send_receipt, reducers=[_references(), count])
+
+            with pytest.raises(ValueError, match=r"cannot write \['count'\]") as e:
+                seed(graph, {"count": 2})
+
+            assert "write its input reducers" in str(e.value)
+
+    def when_a_name_is_no_Derived():
+        def it_names_no_Derived(seed, call):
+            graph = graph_of(send_receipt, reducers=[_references()])
+
+            with pytest.raises(ValueError, match="referencs") as excinfo:
+                seed(graph, {"referencs": []})
+
+            assert "Derived" not in str(excinfo.value)
+
+    def when_the_config_names_no_thread():
+        @pytest.mark.parametrize("config", [{}, {"configurable": {}}])
+        def it_refuses_the_call_and_names_the_thread_id(seed, call, config):
+            graph = graph_of(send_receipt)
+            run = {
+                "pre_seed()": lambda: pre_seed(graph, config, {"events": []}),
+                "apre_seed()": lambda: asyncio.run(
+                    apre_seed(graph, config, {"events": []})
+                ),
+            }[call]
+
+            with pytest.raises(ValueError, match="thread_id") as excinfo:
+                run()
+
+            assert str(excinfo.value).startswith(call)
+
+    def when_the_thread_waits_for_an_answer():
+        def it_refuses_and_keeps_the_question_and_the_finished_result(seed, call):
+            graph = graph_of(ask_approval, reserve_stock)
+            graph.invoke(OrderPlaced(total=40), config=_CONFIG)
+
+            with pytest.raises(ThreadPausedError):
+                seed(graph, {"events": [StockReserved()]})
+
+            state = graph.get_state(_CONFIG)
+            assert [type(e).__name__ for e in state.events] == [
+                "OrderPlaced",
+                "StockReserved",
+            ]
+            assert state.interrupted == ApprovalRequested(total=40)
+
+    def when_values_hold_events():
+        def it_folds_them_into_the_reducers(seed, call):
+            graph = graph_of(send_receipt, reducers=[_references()])
+
+            seed(graph, {"events": [PaymentTaken(reference="pay-0")]})
+
+            assert _references_of(graph) == ["pay-0"]
+
+        def it_runs_no_handler_and_leaves_nothing_to_dispatch(seed, call):
+            graph = graph_of(send_receipt, reducers=[_references()])
+
+            seed(graph, {"events": [PaymentTaken(reference="pay-0")]})
+            log = graph.invoke(StockReserved(), config=_CONFIG)
+
+            assert not log.has(ReceiptSent)
+            assert _references_of(graph) == ["pay-0"]
+
+        def it_gives_each_event_no_cause(seed, call):
+            graph = graph_of(send_receipt)
+
+            seed(graph, {"events": [PaymentTaken(), StockReserved()]})
+
+            assert graph.get_state(_CONFIG).events.causes == (None, None)
+
+        def when_the_thread_has_run_before():
+            def it_folds_only_the_new_events(seed, call):
+                graph = graph_of(send_receipt, reducers=[_references()])
+                graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
+
+                seed(graph, {"events": [PaymentTaken(reference="pay-2")]})
+                graph.invoke(StockReserved(), config=_CONFIG)
+
+                state = graph.get_state(_CONFIG)
+                assert _references_of(graph) == ["pay-1", "pay-2"]
+                assert state.events.count(ReceiptSent) == 1
+
+        def when_a_run_left_events_to_dispatch():
+            def it_refuses_the_call_and_keeps_the_halt(seed, call):
+                @on(StockReserved)
+                def reserve_again(event: StockReserved) -> StockReserved:
+                    return StockReserved()
+
+                graph = graph_of(reserve_again, send_receipt, max_rounds=2)
+                graph.invoke(StockReserved(), config=_CONFIG)
+
+                with pytest.raises(ValueError, match="MaxRoundsExceeded"):
+                    seed(graph, {"events": [PaymentTaken()]})
+
+                log = graph.invoke(PaymentTaken(), config=_CONFIG)
+                assert not log.has(ReceiptSent)
+
+        def when_values_also_name_the_reducer():
+            def it_writes_the_value_of_the_reducer_name(seed, call):
+                graph = graph_of(send_receipt, reducers=[_references()])
+
+                seed(
+                    graph,
+                    {
+                        "events": [PaymentTaken(reference="pay-0")],
+                        "references": ["pay-9"],
+                    },
+                )
+
+                assert _references_of(graph) == ["pay-9"]

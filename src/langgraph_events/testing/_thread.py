@@ -5,12 +5,9 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
 
-from langgraph.checkpoint.base import BaseCheckpointSaver
-
-from langgraph_events._causes import pad_causes
 from langgraph_events._event import Event, Interrupted
-from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
+from langgraph_events.testing._pre_seed import apre_seed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Sequence
@@ -20,7 +17,6 @@ if TYPE_CHECKING:
 
     from langgraph_events._event_log import EventLog
     from langgraph_events._graph import EventGraph
-    from langgraph_events._types import StateDict
 
 
 class TestThread:
@@ -89,12 +85,7 @@ class TestThread:
                 "Put only events of the graph in history=, in the order they happened.",
             )
         context = graph.topology.require_context(context)
-        checkpointer = graph.compiled.checkpointer
-        if not isinstance(checkpointer, BaseCheckpointSaver):
-            raise ValueError(
-                "A TestThread needs a graph with a checkpointer. Build it with "
-                "EventGraph(..., checkpointer=InMemorySaver())."
-            )
+        checkpointer = graph.require_checkpointer("TestThread.start")
         if thread_id is None:
             thread_id = uuid.uuid4().hex
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
@@ -104,11 +95,7 @@ class TestThread:
                 f"TestThread is a new thread. Pass another thread_id=, or build the "
                 f"graph with a new checkpointer."
             )
-        await graph.compiled.aupdate_state(
-            config,
-            pad_causes(_history_update(graph, history), None),
-            as_node="__seed__",
-        )
+        await apre_seed(graph, config, {"events": history})
         thread = object.__new__(cls)
         thread._graph = graph
         thread._config = config
@@ -258,16 +245,6 @@ def _one_question(interrupts: Sequence[Interrupt]) -> Interrupted | None:
             f"Return an Interrupted from the handler, or run EventGraph.resume()."
         )
     return question
-
-
-def _history_update(graph: EventGraph, history: Sequence[Event]) -> StateDict:
-    """The channel update after which *history* has happened.
-
-    It is the update of the seed node for *history*, with no event left to
-    dispatch.
-    """
-    seeded = make_seed_node(dict(graph.topology.reducers))({"events": history})
-    return {**seeded, "events": history, "_pending": []}
 
 
 def _require_event(what: str, value: object, next_step: str) -> None:

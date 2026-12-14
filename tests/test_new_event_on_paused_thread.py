@@ -20,7 +20,7 @@ from langgraph_events import (
     UnresumableError,
     on,
 )
-from langgraph_events.testing import apre_seed, pre_seed
+from langgraph_events.testing import pre_seed
 
 
 class OrderPlaced(IntegrationEvent):
@@ -349,25 +349,6 @@ def describe_stream_resume():
 
 
 def describe_pre_seed():
-    def when_the_thread_waits_for_an_answer():
-        @pytest.mark.parametrize(
-            "pre_seed",
-            [
-                lambda graph: pre_seed(graph, _CONFIG, {"events": [_NOTE]}),
-                lambda graph: asyncio.run(
-                    apre_seed(graph, _CONFIG, {"events": [_NOTE]})
-                ),
-            ],
-            ids=["pre_seed", "apre_seed"],
-        )
-        def it_refuses_and_keeps_the_question_and_the_finished_result(pre_seed):
-            graph = _paused(ask_address, reserve_stock)
-            with pytest.raises(ThreadPausedError):
-                pre_seed(graph)
-            state = graph.get_state(_CONFIG)
-            assert _names(graph) == ["OrderPlaced", "StockReserved"]
-            assert state.interrupted == AddressRequested(order_id="A1")
-
     def when_the_question_was_answered():
         def it_writes_the_events():
             graph = _paused(ask_address, reserve_stock)

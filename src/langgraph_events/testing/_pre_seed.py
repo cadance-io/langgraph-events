@@ -1,8 +1,8 @@
-"""Write channel values into a stored thread."""
+"""Write values into a stored thread, for a test."""
 
 from typing import TYPE_CHECKING, Any
 
-from langgraph_events._causes import pad_causes
+from langgraph_events._internal import pre_seed_update
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -13,42 +13,60 @@ if TYPE_CHECKING:
 
 
 def pre_seed(graph: EventGraph, config: RunnableConfig, values: dict[str, Any]) -> None:
-    """Write *values* into the reducer channels of the thread of *config*.
+    """Write *values* into the stored thread of *config*.
 
-    Use it for a state that no event of the graph gives::
+    ``values["events"]`` holds events that already happened. They join the
+    log with a ``None`` cause, and the reducers fold them. No handler runs for
+    them, and the next run does not dispatch them. A reducer name writes its
+    value with no event::
 
-        pre_seed(graph, config, {"my_reducer": value})
+        pre_seed(graph, config, {"events": [OrderPlaced()], "totals": [40]})
         graph.invoke(StartEvent(), config=config)
 
-    Each event in ``values["events"]`` gets a ``None`` cause.
+    When *values* holds both ``events`` and a reducer name, the value of the
+    reducer name is written, and the fold of that reducer is not.
 
-    The graph needs a checkpointer. Raises ``ValueError`` for a name that is
-    neither ``events`` nor a stored reducer, so for a ``Derived`` too. Raises
-    ``ThreadPausedError`` when the thread has an open interrupt.
+    Raises ``ValueError`` for a graph with no checkpointer, for a config with
+    no ``thread_id``, for a name that is neither ``events`` nor a stored
+    reducer, and for ``events`` on a thread that ``MaxRoundsExceeded`` halted.
+    Raises ``ThreadPausedError`` when the thread has an open interrupt.
     """
-    graph.require_checkpointer("pre_seed")
-    _refuse_names(graph, values, "pre_seed")
-    graph.refuse_paused(config)
-    graph.compiled.update_state(config, pad_causes(values, None), as_node="__seed__")
+    _refuse_call(graph, config, values, "pre_seed")
+    snapshot = graph.refuse_paused(config) or graph.compiled.get_state(config)
+    stored = snapshot.values
+    update = pre_seed_update(dict(graph.topology.reducers), stored, values)
+    graph.compiled.update_state(config, update, as_node="__seed__")
 
 
 async def apre_seed(
     graph: EventGraph, config: RunnableConfig, values: dict[str, Any]
 ) -> None:
     """Async version of :func:`pre_seed`."""
-    graph.require_checkpointer("apre_seed")
-    _refuse_names(graph, values, "apre_seed")
-    await graph.arefuse_paused(config, None)
-    await graph.compiled.aupdate_state(
-        config, pad_causes(values, None), as_node="__seed__"
+    _refuse_call(graph, config, values, "apre_seed")
+    snapshot = await graph.arefuse_paused(config) or (
+        await graph.compiled.aget_state(config)
     )
+    stored = snapshot.values
+    update = pre_seed_update(dict(graph.topology.reducers), stored, values)
+    await graph.compiled.aupdate_state(config, update, as_node="__seed__")
 
 
-def _refuse_names(graph: EventGraph, values: Mapping[str, Any], method: str) -> None:
+def _refuse_call(
+    graph: EventGraph, config: RunnableConfig, values: Mapping[str, Any], method: str
+) -> None:
+    graph.require_checkpointer(method)
+    if not (config.get("configurable") or {}).get("thread_id"):
+        raise ValueError(
+            f"{method}() needs a config with a thread_id, got {config!r}. Pass "
+            f"{{'configurable': {{'thread_id': ...}}}}."
+        )
     valid = ["events", *graph.topology.reducers]
     refused = sorted(set(values) - set(valid))
-    if refused:
-        raise ValueError(
-            f"{method}() cannot write {refused}. The valid names are {valid}. The "
-            f"checkpoint does not store a Derived, so write its input reducers."
+    if not refused:
+        return
+    message = f"{method}() cannot write {refused}. The valid names are {valid}."
+    if set(refused) & graph.topology.derived.keys():
+        message += (
+            " The checkpoint does not store a Derived, so write its input reducers."
         )
+    raise ValueError(message)

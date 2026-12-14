@@ -197,6 +197,37 @@ def make_seed_node(
     return seed
 
 
+def pre_seed_update(
+    reducers: dict[str, BaseReducer], stored: StateDict, values: Mapping[str, Any]
+) -> StateDict:
+    """The channel update that writes *values* into a thread that holds *stored*.
+
+    The events of ``values["events"]`` already happened. The seed node folds
+    them into the reducers, with no handler run, and leaves no event to
+    dispatch. Each event gets a ``None`` cause. A reducer name in *values*
+    writes its value in place of the fold of that reducer. Without
+    ``"events"``, the update is *values*.
+
+    Raises ``ValueError`` when *stored* holds events after its cursor, as a
+    thread that ``MaxRoundsExceeded`` halted does.
+    """
+    if "events" not in values:
+        return dict(values)
+    stored_events = stored.get("events", [])
+    left = stored_events[stored.get("_cursor", 0) :]
+    if left:
+        raise ValueError(
+            f"The thread holds events that no run dispatched: {left!r}. A thread "
+            f"that MaxRoundsExceeded halted keeps its halt there, and an event "
+            f"written after it would end the halt. Write the events into a new "
+            f"thread, or write reducer values with no events."
+        )
+    events = list(values["events"])
+    state = {**stored, "events": [*stored_events, *events]}
+    folded = make_seed_node(reducers)(state)
+    return pad_causes({**folded, "_pending": [], **values, "events": events}, None)
+
+
 def make_router_node(
     max_rounds: int,
 ) -> Callable[[StateDict, RunnableConfig], StateDict]:
