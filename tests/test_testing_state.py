@@ -6,15 +6,8 @@ from dataclasses import dataclass
 
 import pytest
 from _testing_fixtures import (
-    ApprovalRequested,
-    Approved,
     CardDeclinedError,
-    NoteAdded,
-    OrderPlaced,
     Payments,
-    PaymentTaken,
-    ReceiptSent,
-    StockReserved,
     ask_approval,
     graph_of,
     names,
@@ -23,7 +16,16 @@ from _testing_fixtures import (
     shop,
     take_payment,
 )
-from conftest import Order
+from conftest import (
+    ApprovalRequested,
+    Approved,
+    NoteAdded,
+    Order,
+    OrderPlaced,
+    PaymentTaken,
+    ReceiptSent,
+    StockReserved,
+)
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - the handler annotation resolves at graph build
 )
@@ -162,6 +164,14 @@ def describe_TestThread():
                 with pytest.raises(ValueError, match="already holds the thread 'a'"):
                     await TestThread.start(graph, thread_id="a")
 
+            def when_the_first_start_had_no_history():
+                async def it_refuses_the_start():
+                    graph = graph_of(_name_thread)
+                    await TestThread.start(graph, thread_id="a")
+
+                    with pytest.raises(ValueError, match="already holds the thread"):
+                        await TestThread.start(graph, thread_id="a")
+
     def describe_state():
         async def it_gives_each_reducer_and_Derived_by_name():
             def stage_of(total: float | None, log: EventLog) -> str:
@@ -228,6 +238,17 @@ def describe_TestThread():
                 assert thread.state == {"totals": [1, 2]}
                 assert thread.log.latest(OrderPlaced) == OrderPlaced(total=2)
                 assert [e.items for e in thread.log.filter(OrderPlaced)] == [[], []]
+
+            async def it_shows_the_value_of_LangGraph_at_the_next_read():
+                graph = graph_of(send_receipt, reducers=[_totals()])
+                thread = await TestThread.start(graph)
+                await thread.send(OrderPlaced(total=1))
+
+                thread.state["totals"].append(99)
+                thread.log[0].items.append("pen")
+
+                assert thread.state == {"totals": [1]}
+                assert thread.log.latest(OrderPlaced) == OrderPlaced(total=1)
 
         def when_a_fold_changes_its_state_in_place():
             async def it_gives_the_same_value_at_each_read():

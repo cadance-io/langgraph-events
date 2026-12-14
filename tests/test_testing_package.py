@@ -11,13 +11,15 @@ from typing import Any
 
 import pytest
 from _testing_fixtures import (
-    ItemNoted,
-    NoteAdded,
-    NoteRequested,
     Plain,
     echo_note,
     graph_of,
     send_receipt,
+)
+from conftest import (
+    ItemNoted,
+    NoteAdded,
+    NoteRequested,
 )
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer

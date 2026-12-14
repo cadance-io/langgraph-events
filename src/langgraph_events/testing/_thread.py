@@ -1,5 +1,6 @@
 """One thread of an ``EventGraph`` in a test."""
 
+import copy
 import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
@@ -103,12 +104,11 @@ class TestThread:
                 f"TestThread is a new thread. Pass another thread_id=, or build the "
                 f"graph with a new checkpointer."
             )
-        if history:
-            await graph.compiled.aupdate_state(
-                config,
-                pad_causes(_history_update(graph, history), None),
-                as_node="__seed__",
-            )
+        await graph.compiled.aupdate_state(
+            config,
+            pad_causes(_history_update(graph, history), None),
+            as_node="__seed__",
+        )
         thread = object.__new__(cls)
         thread._graph = graph
         thread._config = config
@@ -218,14 +218,20 @@ class TestThread:
         """The events of the thread, with their causes.
 
         While a question is open, it holds the events of the handlers that
-        finished. The question joins the log with its answer.
+        finished. The question joins the log with its answer. Each read gives
+        a new copy, so a change in place reaches no later read.
         """
-        return StateRead(self._values).log
+        return StateRead(copy.deepcopy(self._values)).log
 
     @property
     def state(self) -> dict[str, Any]:
-        """The value of each reducer and each ``Derived``, by name."""
-        return self._graph.topology.select_reducers(True).values(self._values)
+        """The value of each reducer and each ``Derived``, by name.
+
+        Each read gives a new copy, so a change in place reaches no later read.
+        """
+        return self._graph.topology.select_reducers(True).values(
+            copy.deepcopy(self._values)
+        )
 
 
 def _one_question(interrupts: Sequence[Interrupt]) -> Interrupted | None:
