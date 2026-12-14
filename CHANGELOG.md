@@ -14,6 +14,13 @@ Each row is one breaking change.
 | Before | Now | Fix |
 |---|---|---|
 | On a thread that answered a question and paused again, `get_state().interrupted` was the last answered question | It is the open question. It is `None` when each open interrupt holds a value that is not an `Interrupted`, for example after `langgraph.types.interrupt("text")` | To read the last answered question, call `state.events.latest(Interrupted)` |
+| `invoke()`, `ainvoke()`, `stream_events()` or `astream_events()` with a new event on a thread with an open interrupt ran the event. The open question left the thread, and the events of each handler that finished in the paused round left the log, with no error | The call raises `ThreadPausedError`, a `RuntimeError`, before it writes anything | Answer with `resume({id: answer})`, dismiss with `resume({id: Dismissed(interrupted=...)})`, or call `graph.event_store.abandon(config)`. Then send the event. See [A new event on a paused thread](docs/control-flow.md#a-new-event-on-a-paused-thread). See #271 |
+| `pre_seed()` or `apre_seed()` on a thread with an open interrupt wrote the values. The open question no longer showed, the events of each handler that finished in the paused round left the log, and a later `resume()` ran those handlers again | The call raises `ThreadPausedError` before it writes anything | Call `pre_seed()` before the first run, or close the question first. To add events to the answer of a resume, pass `seeds=` to `stream_resume()` or `astream_resume()` |
+| `AGUIAdapter.stream()` with a new message on a thread paused by `langgraph.types.interrupt(None)` ran the seed and dropped the pause | The run ends with `RUN_ERROR` | Pause with an `Interrupted` subclass |
+
+### Changed
+
+- `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, `pre_seed()` and `apre_seed()` load the checkpoint of the thread one more time, before they write. An AG-UI turn loads no more checkpoints than before.
 
 ### Fixed
 

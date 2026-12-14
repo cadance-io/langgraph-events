@@ -585,7 +585,6 @@ def describe_EventStore():
                 pass
 
             saver.serde = NamespaceAwareSerde(events=(Started, _OldNote))
-            _paused(saver, "store-rewrite")
             graph = EventGraph.of(
                 EventTopology(_HANDLERS),
                 services=_mailer_services(),

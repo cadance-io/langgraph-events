@@ -56,6 +56,7 @@ from langgraph_events._graph import (
     LLMStreamEnd,
     LLMToken,
     LLMToolCallChunk,
+    ThreadPausedError,
     UnresumableError,
 )
 from langgraph_events._handler import (
@@ -194,6 +195,7 @@ __all__ = [
     "SourceDropped",
     "SystemEvent",
     "SystemPromptSet",
+    "ThreadPausedError",
     "ThreadRewrite",
     "UnjudgedLoss",
     "UnknownCause",

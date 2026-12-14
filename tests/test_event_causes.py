@@ -550,12 +550,13 @@ def describe_abandon():
 
 
 def describe_pre_seed():
-    def when_events_are_written_to_a_paused_thread():
+    def when_events_are_written_to_a_finished_thread():
         def it_keeps_the_older_causes_aligned():
             graph, config, _saver = _paused("pre-seed")
+            graph.resume(Approved(), config=config)
 
             graph.pre_seed(config, {"events": [Noted()]})
-            log = graph.resume(Approved(), config=config)
+            log = graph.get_state(config).events
 
             assert log.cause(log.first(Noted)) is None
             assert log.cause(log.first(Processed)) == Cause(

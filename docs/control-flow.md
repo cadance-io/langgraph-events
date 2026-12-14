@@ -199,6 +199,25 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 
 `interrupted` can be an answered question in two cases. LangGraph older than 1.2.13 reports each question of a step until the step completes. With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
 
+### A new event on a paused thread
+
+A thread with an open interrupt takes no new event. `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, `pre_seed()` and `apre_seed()` raise [`ThreadPausedError`](api.md#warnings) before they write anything. Without this refusal, the call would drop the open question, and the events of each handler that finished in the paused round.
+
+Close each open question first, then make the call:
+
+- `resume({id: answer})` answers a question by its interrupt id. The message of the error gives each id. See [Answers by interrupt id](#answers-by-interrupt-id).
+- `resume({id: Dismissed(interrupted=...)})` closes a question without an answer, and the run goes on.
+- `abandon()` ends the pause without an answer. See [Ending a pause without answering it](#ending-a-pause-without-answering-it-abandon).
+
+A call is not refused in these cases:
+
+- The last run stopped on a failure, a cancel, a deadline or a signal, and no interrupt is open.
+- The graph no longer registers the paused handler.
+- The config names a `checkpoint_id`. The call then starts from that checkpoint.
+- The config has a `configurable` with no `thread_id`, and the call inherits the `thread_id` of a surrounding LangChain run.
+
+WARNING: After a failure, also in a resume, or with a removed paused handler, the run can still drop the events of a handler that finished in the last round. To keep them, call `abandon()` before you send the event. After a failure, pass `require_interrupt=False`.
+
 ### Answers by interrupt id
 
 When two handlers pause in parallel, one resume can answer both. Pass a mapping of LangGraph interrupt ids to answers to `resume()`, `aresume()`, `stream_resume()` or `astream_resume()`. Read the ids from `graph.compiled.get_state(config).interrupts`:

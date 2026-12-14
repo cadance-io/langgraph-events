@@ -6,6 +6,7 @@ import inspect
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+from langchain_core.runnables import ensure_config
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.pregel import Pregel
 
@@ -63,6 +64,25 @@ class UnresumableError(RuntimeError):
     Declare ``@on(previously=...)`` to recover a renamed handler, or set
     ``on_unresumable="halt"``/``"warn"`` to handle it non-fatally.
     """
+
+
+class ThreadPausedError(RuntimeError):
+    """A new event or a ``pre_seed()`` came to a thread with an open interrupt.
+
+    The call would drop the open question, and the events of each handler that
+    finished in the paused round. It is refused before it writes anything.
+    """
+
+    def __init__(self, thread_id: object, interrupts: list[Interrupt]) -> None:
+        questions = ", ".join(
+            f"{type(i.value).__qualname__} (id {i.id!r})" for i in interrupts
+        )
+        super().__init__(
+            f"Thread {thread_id!r} waits for an answer to: {questions}. This call "
+            "would drop each open question. Answer by id with "
+            "resume({id: answer}), or end the pause without an answer with "
+            "graph.event_store.abandon(config). Then make the call again."
+        )
 
 
 class GraphState(NamedTuple):
@@ -584,13 +604,13 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
-        return self._run(
-            self._prepare_input(seed),
-            _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None),
-            **kwargs,
-        )
+        signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None)
+        self._check_run(kwargs)
+        self._refuse_paused(kwargs.get("config"))
+        return self._run(self._prepare_input(seed), signals, **kwargs)
 
     async def ainvoke(
         self,
@@ -617,13 +637,13 @@ class EventGraph:
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
                 ``is_set``.
+            ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
-        return await self._arun(
-            self._prepare_input(seed),
-            _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on),
-            **kwargs,
-        )
+        signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
+        self._check_run(kwargs)
+        await self._arefuse_paused(kwargs.get("config"), None)
+        return await self._arun(self._prepare_input(seed), signals, **kwargs)
 
     def pre_seed(self, config: RunnableConfig, values: dict[str, Any]) -> None:
         """Inject external state into reducer channels before the first run.
@@ -638,16 +658,19 @@ class EventGraph:
         Each event in ``values["events"]`` gets a ``None`` cause.
 
         Requires a checkpointer. Raises ``ValueError`` for the name of a
-        :class:`Derived`, because the checkpoint does not store it.
+        :class:`Derived`, because the checkpoint does not store it. Raises
+        :class:`ThreadPausedError` when the thread has an open interrupt.
         """
         self._require_checkpointer("pre_seed")
         self._refuse_derived_seed(values)
+        self._refuse_paused(config)
         self.compiled.update_state(config, pad_causes(values, None), as_node="__seed__")
 
     async def apre_seed(self, config: RunnableConfig, values: dict[str, Any]) -> None:
         """Async version of :meth:`pre_seed`."""
         self._require_checkpointer("apre_seed")
         self._refuse_derived_seed(values)
+        await self._arefuse_paused(config, None)
         await self.compiled.aupdate_state(
             config, pad_causes(values, None), as_node="__seed__"
         )
@@ -720,11 +743,9 @@ class EventGraph:
         Then ``resume()`` does nothing: the paused handler is gone, the thread
         finished, or the thread was resumed twice.
 
-        ``next`` is read because a caller can ``pre_seed`` before it resumes,
-        for example ``AGUIAdapter`` commits a ``FrontendStateMutated``. That
-        write hides the pending interrupt, but ``next`` stays set. A Phase-1
-        ``@on(previously=...)`` alias keeps the node live, so a declared
-        rename still reports ``True``.
+        ``next`` is read because a failed run leaves a scheduled node and no
+        interrupt. A Phase-1 ``@on(previously=...)`` alias keeps the node
+        live, so a declared rename still reports ``True``.
 
         The interrupts are read because LangGraph before 1.2.13 drops from
         ``next`` a task that holds a saved resume write. A handler that pauses
@@ -737,6 +758,66 @@ class EventGraph:
         if config is None:
             return None
         return self.compiled.get_state(config)
+
+    def _run_thread(self, config: RunnableConfig | None) -> RunnableConfig | None:
+        """The config of the stored root thread that a run with *config* uses.
+
+        A call inside another LangChain run inherits the config of that run.
+        ``None`` with no checkpointer. ``None`` also for a config that the run
+        refuses with its own error: one with no ``thread_id``, or with a
+        ``checkpoint_ns``.
+        """
+        if not isinstance(self._checkpointer, BaseCheckpointSaver):
+            return None
+        thread = ensure_config(config)
+        configurable = thread["configurable"]
+        if "thread_id" not in configurable or configurable.get("checkpoint_ns"):
+            return None
+        return thread
+
+    def _refuse_paused(self, config: RunnableConfig | None) -> None:
+        """Raise :class:`ThreadPausedError` if the thread has an open interrupt.
+
+        See :meth:`_check_not_paused`.
+        """
+        thread = self._run_thread(config)
+        if thread is not None:
+            self._check_not_paused(thread, self.compiled.get_state(thread))
+
+    async def _arefuse_paused(
+        self, config: RunnableConfig | None, snapshot: StateSnapshot | None
+    ) -> StateSnapshot | None:
+        """Async version of :meth:`_refuse_paused`.
+
+        Checks *snapshot* when the caller already loaded it. Otherwise loads
+        it with ``aget_state``, so an async run never drives an async-only
+        checkpointer synchronously from the running event loop. Returns the
+        checked snapshot, or ``None`` when the run has no stored thread.
+        """
+        thread = self._run_thread(config)
+        if thread is None:
+            return None
+        if snapshot is None:
+            snapshot = await self.compiled.aget_state(thread)
+        self._check_not_paused(thread, snapshot)
+        return snapshot
+
+    @staticmethod
+    def _check_not_paused(thread: RunnableConfig, snapshot: StateSnapshot) -> None:
+        """Raise :class:`ThreadPausedError` if *snapshot* has an open interrupt.
+
+        A thread that a failure or a cancel stopped has none, also when its
+        ``next`` is set. A handler that this graph no longer registers shows
+        none either. See :meth:`_is_interrupted`.
+
+        A call that names a ``checkpoint_id`` is not refused. It starts from
+        that checkpoint on purpose, and an old checkpoint keeps its interrupt
+        after the thread answered it.
+        """
+        configurable = thread["configurable"]
+        interrupts = _snapshot_interrupts(snapshot)
+        if interrupts and not configurable.get("checkpoint_id"):
+            raise ThreadPausedError(configurable["thread_id"], interrupts)
 
     def _resume_is_pending(self, snapshot: StateSnapshot | None) -> bool:
         """Whether *snapshot* has work to resume into.
@@ -1084,8 +1165,8 @@ class EventGraph:
     ) -> AsyncIterator[StreamItem]:
         """Stream events using LangGraph's v2 event API with LLM token support.
 
-        *snapshot* is the checkpoint of ``config`` before the run, or ``None``
-        when the caller did not load it.
+        *snapshot* is the checkpoint of the thread before the run, or ``None``
+        when the caller did not load one.
         """
         compiled = self.compiled
 
@@ -1093,12 +1174,7 @@ class EventGraph:
         # the checkpoint, when one exists, so that it matches what the
         # compiled graph restored. The seeds then layer on top. On a resume,
         # the resume command writes them.
-        checkpoint_values: dict[str, Any] | None = None
-        config = kwargs.get("config")
-        if selection.names and self._checkpointer is not None and config is not None:
-            if snapshot is None:
-                snapshot = await compiled.aget_state(config)
-            checkpoint_values = snapshot.values or None
+        checkpoint_values = None if snapshot is None else snapshot.values or None
         shadow = StreamState.start(selection, checkpoint_values)
 
         for s in seeds:
@@ -1306,18 +1382,16 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
+        signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None)
+        self._check_run(kwargs)
+        self._refuse_paused(kwargs.get("config"))
         inp = self._prepare_input(seed)
         kwargs.pop("stream_mode", None)
         selection = self._topology.select_reducers(include_reducers)
-        yield from self._stream_sync(
-            inp,
-            inp["events"],
-            selection,
-            _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None),
-            **kwargs,
-        )
+        yield from self._stream_sync(inp, inp["events"], selection, signals, **kwargs)
 
     def stream_resume(
         self,
@@ -1400,8 +1474,7 @@ class EventGraph:
     ) -> AsyncIterator[StreamItem]:
         """Shared async-stream dispatcher — picks v2 vs core based on flags.
 
-        Only the v2 path uses *snapshot*, to seed its reducer state. The core
-        path loads no checkpoint, so it has no use for *snapshot*.
+        Only the v2 path uses *snapshot*, to seed its reducer state.
         """
         kwargs.pop("stream_mode", None)
         self._prepare_run(kwargs, signals)
@@ -1538,10 +1611,9 @@ class EventGraph:
                 from LangGraph.
             _snapshot: Private to ``AGUIAdapter``. Do not pass it. It is the
                 checkpoint of ``config`` that the adapter loaded for the turn.
-                The reducer seed uses it, so it does not load the checkpoint
-                again. Only the stream with ``include_llm_tokens`` or
-                ``include_custom_events`` uses it, because the other stream
-                loads no checkpoint.
+                The check for an open interrupt uses it, so it does not load
+                the checkpoint again. With ``include_llm_tokens`` or
+                ``include_custom_events``, the reducer seed uses it too.
             deadline: A ``time.monotonic()`` instant. At the first round
                 boundary past it, the router emits ``RunPausedOnDeadline``
                 and the run ends cleanly. ``None`` (default) disables.
@@ -1556,8 +1628,12 @@ class EventGraph:
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
                 ``is_set``.
+            ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
+        signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
+        self._check_run(kwargs)
+        snapshot = await self._arefuse_paused(kwargs.get("config"), _snapshot)
         inp = self._prepare_input(seed)
         async for item in self._astream_entry(
             inp,
@@ -1565,8 +1641,8 @@ class EventGraph:
             include_reducers=include_reducers,
             include_llm_tokens=include_llm_tokens,
             include_custom_events=include_custom_events,
-            snapshot=_snapshot,
-            signals=_RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on),
+            snapshot=snapshot,
+            signals=signals,
             **kwargs,
         ):
             yield item
