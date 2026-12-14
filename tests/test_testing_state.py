@@ -7,11 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from _testing_fixtures import (
-    ENGINES,
     ApprovalRequested,
     Approved,
     CardDeclinedError,
-    Engine,
     NoteAdded,
     OrderPlaced,
     Payments,
@@ -21,8 +19,8 @@ from _testing_fixtures import (
     ask_approval,
     graph_of,
     names,
-    on_each_engine,
     reserve_stock,
+    run_flow,
     send_receipt,
     sending,
     sending_new,
@@ -50,7 +48,7 @@ from langgraph_events import (
     ScalarReducer,
     on,
 )
-from langgraph_events.testing import OnLangGraph, TestThread
+from langgraph_events.testing import TestThread
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -87,7 +85,7 @@ def describe_TestThread():
                 await thread.send(Approved())
                 assert built == ["client", "client"]
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(take_payment, services=Scoped(RunScoped(client_for))),
                 flow,
             )
@@ -102,7 +100,7 @@ def describe_TestThread():
             def name_owner(event: OrderPlaced | Approved, owner: Owner) -> ReceiptSent:
                 return ReceiptSent(text=owner.name)
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(name_owner, context_schema=Owner),
                 sending(OrderPlaced(), Approved()),
                 context=Owner("ann"),
@@ -110,14 +108,13 @@ def describe_TestThread():
 
             assert [e.text for e in thread.log.filter(ReceiptSent)] == ["ann", "ann"]
 
-        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
-        def it_refuses_a_context_that_does_not_fit_the_schema(engine: Engine):
+        def it_refuses_a_context_that_does_not_fit_the_schema():
             @on(OrderPlaced)
             def name_owner(event: OrderPlaced, owner: Owner) -> ReceiptSent:
                 return ReceiptSent(text=owner.name)
 
             with pytest.raises(TypeError, match="requires a run context"):
-                TestThread(graph_of(name_owner, context_schema=Owner), engine=engine)
+                TestThread(graph_of(name_owner, context_schema=Owner))
 
         async def it_injects_the_store():
             @on(OrderPlaced)
@@ -127,15 +124,14 @@ def describe_TestThread():
                 assert item is not None
                 return ReceiptSent(text=str(item.value["total"]))
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(save, store=InMemoryStore()),
                 sending(OrderPlaced(total=4)),
             )
 
             assert thread.log.latest(ReceiptSent) == ReceiptSent(text="4")
 
-        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
-        async def it_injects_a_config_that_names_the_thread(engine: Engine):
+        async def it_injects_a_config_that_names_the_thread():
             seen: list[str] = []
 
             @on(OrderPlaced)
@@ -143,7 +139,7 @@ def describe_TestThread():
                 seen.append(config["configurable"]["thread_id"])
 
             graph = graph_of(read)
-            first, second = (TestThread(graph, engine=engine) for _ in range(2))
+            first, second = (TestThread(graph) for _ in range(2))
             await first.send(OrderPlaced())
             await first.send(OrderPlaced())
             await second.send(OrderPlaced())
@@ -157,7 +153,7 @@ def describe_TestThread():
 
         def when_the_test_gives_one():
             async def it_reaches_the_config_of_a_handler():
-                thread = await on_each_engine(
+                thread = await run_flow(
                     lambda: graph_of(_name_thread),
                     sending(OrderPlaced(), OrderPlaced()),
                     history=[StockReserved()],
@@ -168,27 +164,13 @@ def describe_TestThread():
                 assert [e.text for e in receipts] == ["order-7", "order-7"]
 
         def when_the_checkpointer_holds_the_thread():
-            async def it_refuses_the_first_event_on_langgraph():
+            async def it_refuses_the_first_event():
                 graph = graph_of(_name_thread)
-                engine = OnLangGraph()
-                await TestThread(graph, engine=engine, thread_id="a").send(
-                    OrderPlaced()
-                )
-                thread = TestThread(graph, engine=engine, thread_id="a")
+                await TestThread(graph, thread_id="a").send(OrderPlaced())
+                thread = TestThread(graph, thread_id="a")
 
                 with pytest.raises(ValueError, match="already holds the thread 'a'"):
                     await thread.send(OrderPlaced())
-
-            async def it_starts_empty_in_process():
-                graph = graph_of(_name_thread)
-                await TestThread(graph, engine=OnLangGraph(), thread_id="a").send(
-                    OrderPlaced()
-                )
-                thread = TestThread(graph, thread_id="a")
-
-                await thread.send(OrderPlaced())
-
-                assert names(thread) == ["OrderPlaced", "ReceiptSent"]
 
     def describe_state():
         async def it_gives_each_reducer_and_Derived_by_name():
@@ -221,7 +203,7 @@ def describe_TestThread():
                 await thread.send(OrderPlaced(total=1))
                 await thread.send(OrderPlaced(total=2))
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(reserve_stock, reducers=reducers), flow
             )
 
@@ -238,7 +220,7 @@ def describe_TestThread():
                 assert thread.state == {"current_status": "rejected"}
                 await thread.send(Order.Place(customer_id="ann"))
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: EventGraph.from_namespaces(Order, checkpointer=InMemorySaver()),
                 flow,
             )
@@ -257,7 +239,7 @@ def describe_TestThread():
                     thread.log[0].items.append("pen")
                     await thread.send(OrderPlaced(total=2))
 
-                thread = await on_each_engine(
+                thread = await run_flow(
                     lambda: graph_of(send_receipt, reducers=[_totals()]), flow
                 )
 
@@ -284,7 +266,7 @@ def describe_TestThread():
                     await thread.answer(Approved())
                     await thread.send(StockReserved())
 
-                thread = await on_each_engine(
+                thread = await run_flow(
                     lambda: graph_of(ask_approval, reserve_stock, reducers=[seen]),
                     flow,
                 )
@@ -313,7 +295,7 @@ def describe_TestThread():
                     with pytest.raises(CardDeclinedError, match="no merge"):
                         await thread.send(PaymentTaken())
 
-                thread = await on_each_engine(_reducing(PaymentTaken), flow)
+                thread = await run_flow(_reducing(PaymentTaken), flow)
 
                 assert names(thread) == ["OrderPlaced"]
                 assert thread.state == {"seen": []}
@@ -328,7 +310,7 @@ def describe_TestThread():
                             await thread.send(PaymentTaken())
                         assert names(thread) == ["OrderPlaced"]
 
-                    await on_each_engine(_reducing(ReceiptSent), flow)
+                    await run_flow(_reducing(ReceiptSent), flow)
 
                 async def it_raises_again_at_the_next_send():
                     async def flow(thread: TestThread) -> None:
@@ -336,7 +318,7 @@ def describe_TestThread():
                             with pytest.raises(CardDeclinedError, match="no merge"):
                                 await thread.send(event)
 
-                    await on_each_engine(_reducing(ReceiptSent), flow)
+                    await run_flow(_reducing(ReceiptSent), flow)
 
             def when_the_reducer_is_corrected():
                 def when_the_round_left_a_question():
@@ -366,7 +348,7 @@ def describe_TestThread():
                             assert thread.open_question == ApprovalRequested()
                             await thread.answer(Approved())
 
-                        thread = await on_each_engine(
+                        thread = await run_flow(
                             lambda: graph_of(
                                 ask_approval, reserve_stock, reducers=[reserved]
                             ),
@@ -386,12 +368,12 @@ def describe_TestThread():
                 totals.append(99)
                 return StockReserved()
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(ship, reducers=[_totals()]),
                 sending(OrderPlaced(total=1), OrderPlaced(total=2)),
             )
 
-            assert received == [[1], [1, 2]] * 2
+            assert received == [[1], [1, 2]]
             assert thread.state == {"totals": [1, 2]}
 
         async def it_keeps_a_change_of_the_event():
@@ -401,15 +383,12 @@ def describe_TestThread():
             def pack(event: OrderPlaced) -> None:
                 event.items.append("pen")
 
-            thread = await on_each_engine(
-                lambda: graph_of(pack), sending_new(OrderPlaced)
-            )
+            thread = await run_flow(lambda: graph_of(pack), sending_new(OrderPlaced))
 
             assert list(thread.log) == [OrderPlaced(items=["pen"])]
 
     def describe_two_threads_of_one_graph():
-        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
-        async def it_shares_no_state(engine: Engine):
+        async def it_shares_no_state():
             graph = graph_of(
                 ask_approval,
                 reserve_stock,
@@ -421,7 +400,7 @@ def describe_TestThread():
                     )
                 ],
             )
-            first, second = (TestThread(graph, engine=engine) for _ in range(2))
+            first, second = (TestThread(graph) for _ in range(2))
 
             await first.send(OrderPlaced(total=1))
             await second.send(OrderPlaced(total=2))
@@ -450,14 +429,14 @@ def describe_TestThread():
                 assert thread.state == {"totals": [40], "sum": 140}
                 assert thread.open_question is None
 
-            await on_each_engine(
+            await run_flow(
                 lambda: shop(reducers=[totals, total_sum]),
                 flow,
                 history=[OrderPlaced(total=40)],
             )
 
         async def it_starts_in_the_middle_and_runs_no_handler_for_it():
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: shop(reducers=[totals, total_sum]),
                 sending(Approved()),
                 history=[OrderPlaced(total=40)],
@@ -474,7 +453,7 @@ def describe_TestThread():
             assert thread.state == {"totals": [40], "sum": 140}
 
         async def it_adds_the_next_events_to_the_reducers():
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(reserve_stock, reducers=[totals, total_sum]),
                 sending(OrderPlaced(total=2)),
                 history=[OrderPlaced(total=40)],
@@ -483,13 +462,11 @@ def describe_TestThread():
             assert thread.state == {"totals": [40, 2], "sum": 142}
             assert thread.log.count(StockReserved) == 1
 
-        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
-        def it_takes_a_generator(engine: Engine):
+        def it_takes_a_generator():
             history = (OrderPlaced(total=n) for n in (1, 2))
 
             thread = TestThread(
                 graph_of(send_receipt),
-                engine=engine,
                 history=history,
             )
 
@@ -499,17 +476,15 @@ def describe_TestThread():
             async def flow(thread: TestThread) -> None:
                 assert thread.log[0] == NoteAdded(payload=["a", "b"])
 
-            await on_each_engine(
+            await run_flow(
                 lambda: graph_of(send_receipt),
                 flow,
                 history=[NoteAdded(payload=("a", "b"))],
             )
 
-        @pytest.mark.parametrize("engine", ENGINES, ids=repr)
-        def it_refuses_a_value_that_is_no_event(engine: Engine):
+        def it_refuses_a_value_that_is_no_event():
             with pytest.raises(TypeError, match="history="):
                 TestThread(
                     shop(),
-                    engine=engine,
                     history=[OrderPlaced(), "paid"],  # type: ignore[list-item]
                 )

@@ -1,20 +1,17 @@
-"""Tests for the engines of ``langgraph_events.testing``, its docs page and its
-imports.
+"""Tests for the checkpointer of a ``TestThread``, the docs page of
+``langgraph_events.testing`` and its imports.
 """
 
 import re
 import subprocess
 import sys
-from inspect import signature
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from _testing_fixtures import (
-    COMPARED,
     ApprovalRequested,
-    Engine,
     ItemNoted,
     NoteAdded,
     NoteRequested,
@@ -27,10 +24,9 @@ from _testing_fixtures import (
     echo_note,
     graph_of,
     names,
-    on_each_engine,
+    run_flow,
     send_receipt,
     sending,
-    shop,
 )
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -44,59 +40,59 @@ from langgraph_events import (
     ScalarReducer,
     on,
 )
-from langgraph_events.testing import InProcess, OnLangGraph, TestThread
+from langgraph_events.testing import TestThread
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 
-def describe_InProcess():
-    def describe_save_check():
+def describe_TestThread():
+    def describe_the_serde_of_the_checkpointer():
         def _unsaved() -> Any:
             return lambda: None
 
-        async def _returned(engine: Engine) -> None:
+        async def _returned() -> None:
             @on(OrderPlaced)
             def note(event: OrderPlaced) -> NoteAdded:
                 return NoteAdded(payload=_unsaved())
 
-            await TestThread(graph_of(note), engine=engine).send(OrderPlaced())
+            await TestThread(graph_of(note)).send(OrderPlaced())
 
-        async def _sent(engine: Engine) -> None:
-            thread = TestThread(graph_of(echo_note), engine=engine)
+        async def _sent() -> None:
+            thread = TestThread(graph_of(echo_note))
             await thread.send(NoteAdded(payload=_unsaved()))
 
-        async def _asked(engine: Engine) -> None:
+        async def _asked() -> None:
             @on(OrderPlaced)
             def ask(event: OrderPlaced) -> NoteRequested:
                 return NoteRequested(payload=_unsaved())
 
-            await TestThread(graph_of(ask), engine=engine).send(OrderPlaced())
+            await TestThread(graph_of(ask)).send(OrderPlaced())
 
-        async def _answered(engine: Engine) -> None:
-            thread = TestThread(graph_of(ask_approval), engine=engine)
+        async def _answered() -> None:
+            thread = TestThread(graph_of(ask_approval))
             await thread.send(OrderPlaced())
             await thread.answer(NoteAdded(payload=_unsaved()))
 
-        async def _in_history(engine: Engine) -> None:
+        async def _in_history() -> None:
             history = [NoteAdded(payload=_unsaved())]
-            TestThread(graph_of(echo_note), engine=engine, history=history)
+            TestThread(graph_of(echo_note), history=history)
 
-        async def _returned_by_a_finished_sibling(engine: Engine) -> None:
+        async def _returned_by_a_finished_sibling() -> None:
             @on(OrderPlaced)
             def note(event: OrderPlaced) -> NoteAdded:
                 return NoteAdded(payload=_unsaved())
 
             graph = graph_of(ask_approval, note)
-            await TestThread(graph, engine=engine).send(OrderPlaced())
+            await TestThread(graph).send(OrderPlaced())
 
-        async def _answered_a_direct_interrupt(engine: Engine) -> None:
+        async def _answered_a_direct_interrupt() -> None:
             @on(OrderPlaced)
             def ask(event: OrderPlaced) -> StockReserved:
                 interrupt(ApprovalRequested())
                 return StockReserved()
 
-            thread = TestThread(graph_of(ask), engine=engine)
+            thread = TestThread(graph_of(ask))
             await thread.send(OrderPlaced())
             await thread.answer(NoteAdded(payload=_unsaved()))
 
@@ -111,15 +107,13 @@ def describe_InProcess():
         ]
 
         @pytest.mark.parametrize("flow", flows)
-        @pytest.mark.parametrize("engine", COMPARED, ids=repr)
         async def it_refuses_an_event_that_the_serde_cannot_save(
-            flow: Callable[[Engine], Awaitable[None]], engine: Engine
+            flow: Callable[[], Awaitable[None]],
         ):
             with pytest.raises(TypeError, match="serializable"):
-                await flow(engine)
+                await flow()
 
-        @pytest.mark.parametrize("engine", COMPARED, ids=repr)
-        async def it_refuses_the_event_before_the_next_handler_runs(engine: Engine):
+        async def it_refuses_the_event_before_the_next_handler_runs():
             received: list[Event] = []
 
             @on(OrderPlaced)
@@ -130,18 +124,12 @@ def describe_InProcess():
             def receive(event: NoteAdded) -> None:
                 received.append(event)
 
-            thread = TestThread(graph_of(note, receive), engine=engine)
+            thread = TestThread(graph_of(note, receive))
 
             with pytest.raises(TypeError, match="serializable"):
                 await thread.send(OrderPlaced())
             assert received == []
             assert names(thread) == ["OrderPlaced"]
-
-        async def it_names_the_handler_that_gave_the_value():
-            with pytest.raises(TypeError) as refused:
-                await _returned(InProcess())
-
-            assert "'note'" in "".join(refused.value.__notes__)
 
         def describe_a_reducer():
             def _reducing(reducer: Any) -> Callable[[], EventGraph]:
@@ -162,28 +150,19 @@ def describe_InProcess():
             @pytest.mark.parametrize(
                 "reducer", [replaced, folded], ids=["last", "fold"]
             )
-            @pytest.mark.parametrize("engine", COMPARED, ids=repr)
-            async def it_refuses_a_value_that_the_serde_cannot_save(
-                reducer: Any, engine: Engine
-            ):
-                thread = TestThread(_reducing(reducer)(), engine=engine)
+            async def it_refuses_a_value_that_the_serde_cannot_save(reducer: Any):
+                thread = TestThread(_reducing(reducer)())
 
                 with pytest.raises(TypeError, match="serializable"):
                     await thread.send(PaymentTaken())
 
             async def it_shows_what_the_seed_merged_after_the_refusal():
                 """The seed finished, and the save of the merge failed."""
-                shown: list[bool] = []
+                thread = TestThread(_reducing(folded)())
 
-                async def flow(thread: TestThread) -> None:
-                    with pytest.raises(TypeError, match="serializable"):
-                        await thread.send(ReceiptSent())
-                    shown.append(callable(thread.state["fold"]))
-
-                for engine in COMPARED:
-                    await flow(TestThread(_reducing(folded)(), engine=engine))
-
-                assert shown == [True, True]
+                with pytest.raises(TypeError, match="serializable"):
+                    await thread.send(ReceiptSent())
+                assert callable(thread.state["fold"])
 
         async def it_shows_loaded_copies_to_the_test_and_to_a_resumed_handler():
             """The default serde loads an exception as its text."""
@@ -212,7 +191,7 @@ def describe_InProcess():
                 await thread.answer(ItemNoted(payload=ValueError("answered")))
                 assert seen == [ValueError, str]
 
-            thread = await on_each_engine(
+            thread = await run_flow(
                 lambda: graph_of(ask, reply, reducers=[notes]), flow
             )
 
@@ -227,41 +206,19 @@ def describe_InProcess():
                 "notes": ["ValueError('answered')", "ValueError('replied')"]
             }
 
-        @pytest.mark.parametrize("flow", flows)
-        async def it_takes_such_an_event_after_an_opt_out(
-            flow: Callable[[Engine], Awaitable[None]],
-        ):
-            await flow(InProcess(save_check=False))
-
         async def it_uses_the_serde_of_the_checkpointer():
             def pickling() -> EventGraph:
                 serde = JsonPlusSerializer(pickle_fallback=True)
                 return graph_of(echo_note, checkpointer=InMemorySaver(serde=serde))
 
-            thread = await on_each_engine(pickling, sending(NoteAdded(payload=Plain())))
+            thread = await run_flow(pickling, sending(NoteAdded(payload=Plain())))
 
             assert thread.log.latest(NoteAdded) == NoteAdded(payload=Plain())
 
-        async def it_falls_back_to_the_serde_of_the_topology():
-            thread = TestThread(EventGraph([echo_note]))
-
-            await thread.send(NoteAdded(payload="text"))
-            assert thread.log.latest(ReceiptSent) == ReceiptSent(text="noted")
-
-            with pytest.raises(TypeError, match="serializable"):
-                await thread.send(NoteAdded(payload=Plain()))
-
-    def describe_recursion_limit():
-        async def it_refuses_a_graph_that_sets_one():
-            with pytest.raises(ValueError, match="OnLangGraph"):
-                TestThread(shop(recursion_limit=9))
-
-
-def describe_OnLangGraph():
     def when_the_graph_has_no_checkpointer():
         def it_refuses_at_construction():
             with pytest.raises(ValueError, match="InMemorySaver"):
-                TestThread(EventGraph([send_receipt]), engine=OnLangGraph())
+                TestThread(EventGraph([send_receipt]))
 
 
 def describe_the_docs_page():
@@ -274,10 +231,9 @@ def describe_the_docs_page():
         exec("\n".join(fences), module.__dict__)  # noqa: S102 - the code of the page
 
         tests = [v for k, v in vars(module).items() if k.startswith("test_")]
-        assert len(tests) >= 4
+        assert len(tests) >= 3
         for test in tests:
-            for engine in [InProcess(), OnLangGraph()]:
-                await (test(engine) if signature(test).parameters else test())
+            await test()
 
 
 def describe_the_package():

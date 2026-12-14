@@ -883,7 +883,7 @@ def describe_partial_hint_resolution():
                 services=typed_services(dep=(LateService, dep)),
             )
 
-            (bound,) = graph.handlers
+            (bound,) = graph._handlers
             assert [(p.name, p.source) for p in bound.services] == [
                 ("dep", ValueInput(dep))
             ]
