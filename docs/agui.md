@@ -602,7 +602,7 @@ The adapter also sends the `interrupted` custom event, as before. A client that 
 
 A `FrontendToolCallRequested` is a frontend tool call, not an interrupt. AG-UI 1.0 ends such a run as a success. The client answers the call with a tool message in the next input, and it finds the open call in the `TOOL_CALL_START` events. So the outcome does not name it. When a real interrupt is also open, the outcome names only the real interrupt.
 
-A run on a paused thread with no answer runs no handler. It ends with the interrupt outcome again, so the client gets another chance to answer. A cancelled run waits for nothing, so a 1.0 client clears its pending interrupts. The next run then sends no answer and gets the interrupt outcome again.
+A run on a paused thread with no answer runs no handler. It ends with the interrupt outcome again, so the client gets another chance to answer. One exception: when each open interrupt is a `langgraph.types.interrupt(None)`, the run ends with `RUN_ERROR`, and the thread stays paused. To free such a thread, call [`abandon()`](control-flow.md#ending-a-pause-without-answering-it-abandon). A cancelled run waits for nothing, so a 1.0 client clears its pending interrupts. The next run then sends no answer and gets the interrupt outcome again.
 
 A run can answer a thread that is not paused. A thread is paused while its checkpoint has a scheduled node or an open interrupt, as for `astream_resume()`. Examples are a double submit of one answer, two views that answer the same question, and a thread that `abandon()` closed. The rule is the same for a resume list and for the `resume_factory`:
 

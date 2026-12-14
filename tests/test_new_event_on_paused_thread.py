@@ -17,6 +17,7 @@ from langgraph_events import (
     Reducer,
     RunPaused,
     ThreadPausedError,
+    UnresumableError,
     on,
 )
 
@@ -179,11 +180,29 @@ def describe_new_event():
                 graph.invoke(_NOTE, config=_CONFIG)
 
         def when_the_call_inherits_the_thread_from_a_surrounding_run():
-            def it_refuses():
+            @pytest.mark.parametrize(
+                "config",
+                [None, {"configurable": {}}, {"configurable": {"other": 1}}],
+                ids=["no_config", "empty_configurable", "other_key"],
+            )
+            def it_refuses(config):
                 graph = _paused(ask_address)
-                surrounding = RunnableLambda(lambda _: graph.invoke(_NOTE))
+                surrounding = RunnableLambda(
+                    lambda _: graph.invoke(_NOTE, config=config)
+                )
                 with pytest.raises(ThreadPausedError):
                     surrounding.invoke(None, config=_CONFIG)
+
+        def when_a_surrounding_run_names_a_checkpoint_of_another_thread():
+            @pytest.mark.parametrize("key", ["checkpoint_id", "checkpoint_ns"])
+            def it_refuses(key):
+                graph = _paused(ask_address)
+                surrounding = RunnableLambda(
+                    lambda _: graph.invoke(_NOTE, config=_CONFIG)
+                )
+                other: typing.Any = {"configurable": {"thread_id": "order-2", key: "x"}}
+                with pytest.raises(ThreadPausedError):
+                    surrounding.invoke(None, config=other)
 
         def when_the_run_call_is_bad():
             def it_reports_the_bad_call():
@@ -315,13 +334,15 @@ def describe_stream_resume():
                     ({}, KeyError, "thread_id"),
                     (
                         {"thread_id": "order-1", "checkpoint_ns": "sub"},
-                        ValueError,
-                        "Subgraph sub not found",
+                        # LangGraph before 1.3 raises ValueError. A later one
+                        # reads a namespace with no stored run.
+                        (ValueError, UnresumableError),
+                        "Subgraph sub not found|not awaiting input",
                     ),
                 ],
                 ids=["no_thread_id", "checkpoint_ns"],
             )
-            def it_keeps_the_error_of_langgraph(resume, configurable, error, match):
+            def it_refuses_the_resume(resume, configurable, error, match):
                 with pytest.raises(error, match=match):
                     resume(_paused(ask_address), {"configurable": configurable})
 

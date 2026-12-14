@@ -197,7 +197,11 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 | Waits on two or more `Interrupted` | `True` | The first in checkpoint task order. Read every open question and its id from `graph.compiled.get_state(config).interrupts` |
 | Waits only on values that are not an `Interrupted`, for example after `langgraph.types.interrupt("text")` | `True` | `None`. Read the values from `graph.compiled.get_state(config).interrupts` |
 
-`interrupted` can be an answered question in two cases. LangGraph older than 1.2.13 reports each question of a step until the step completes. With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
+`interrupted` can be an answered question in three cases:
+
+- LangGraph older than 1.2.13 reports each question of a step until the step completes.
+- With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
+- A resume failed after LangGraph stored the answer. A later `resume()` applies the stored answer and ignores its own value, a `Dismissed` too. To discard the stored answer, call `abandon()`. See [issue 277](https://github.com/cadance-io/langgraph-events/issues/277).
 
 ### A new event on a paused thread
 
@@ -214,11 +218,15 @@ A call is not refused in these cases:
 - The last run stopped on a failure, a cancel, a deadline or a signal, and no interrupt is open.
 - The graph no longer registers the paused handler.
 - The config names a `checkpoint_id`. The call then starts from that checkpoint.
-- The config has a `configurable` with no `thread_id`, and the call inherits the `thread_id` of a surrounding LangChain run.
 
 WARNING: After a failure, also in a resume, or with a removed paused handler, the run can still drop the events of a handler that finished in the last round. To keep them, call `abandon()` before you send the event. After a failure, pass `require_interrupt=False`.
 
-A reducer that raises on the events of a finished round raises again at each new event, and at `get_state()` and `abandon()`. The thread keeps those events. Correct the reducer, then call `abandon(config, require_interrupt=False)` before you send the event.
+When the merge function (`reducer=`) of a reducer raises on the events of a finished round, it raises again at each new event, and at `get_state()` and `abandon()`. The thread keeps those events. Correct the reducer, then read `get_state(config)`:
+
+- If a question is open, answer it. `abandon()` drops that question, also with `require_interrupt=False`.
+- If no question is open, call `abandon(config, require_interrupt=False)` before you send the event.
+
+This does not hold in two cases. A run with `durability="exit"` can store a new event while the merge function still raises. When `fn=` raises, the handler fails and its result is lost, as after any failed handler.
 
 ### Answers by interrupt id
 
@@ -266,9 +274,12 @@ for config in paused:
 
 WARNING: A release older than 0.29.0 cannot read an `Abandoned` event. A deployment rolled back below 0.29.0 raises `Cannot revive` on every read of an abandoned thread. Before you call `abandon()` in production, confirm that the previous production image also runs 0.29.0 or later.
 
-WARNING: A run that is running on the thread overwrites what `abandon()` did, or the reverse, depending on ordering. Call `abandon()` only on a thread that is that no run uses.
+WARNING: A run that is running on the thread overwrites what `abandon()` did, or the reverse, depending on ordering. Call `abandon()` only on a thread that no run uses.
 
-`abandon()` raises `ValueError` if the thread has no events to settle (never run, or only `pre_seed()`ed), or if the thread has no pending interrupt, naming the thread. Pass `require_interrupt=False` to settle such a thread anyway. It records `Abandoned(discarded="")`.
+`abandon()` raises `ValueError` that names the thread in two cases:
+
+- The thread has no events to settle: it never ran, or it was only pre-seeded with reducer values. `require_interrupt=False` does not change this.
+- The thread has no pending interrupt. Pass `require_interrupt=False` to settle such a thread anyway. It records `Abandoned(discarded="")`.
 
 `abandon()` does not consult [`on_unresumable`](api.md#graph-execution). That setting governs an accidental no-op `resume()`, not a deliberate abandonment. A later `resume()` on an abandoned thread still raises [`UnresumableError`](api.md#warnings) under the default setting, naming the abandonment.
 
@@ -298,7 +309,7 @@ Rules, shared with the signal pause:
 - Set `deadline` strictly tighter than any hard cancellation the caller already has, such as `asyncio.wait_for` or LangGraph's `timeout=`, so that the pause fires first.
 - Events emitted in the paused round are persisted in the event log but not dispatched, the same drop-on-pause semantic as `MaxRoundsExceeded`. Write handlers so that a stop at a round boundary leaves recoverable state.
 - The first round of a run always dispatches, also with `deadline=0.0`. The resume round always dispatches: the router dispatches the resume value before it checks the deadline or the signal, so a pause does not lose the answer.
-- `RunPaused` is emitted **at most once per run**, even when many parallel handlers are that is running when the deadline fires. A downstream projection can rely on one entry per pause.
+- `RunPaused` is emitted **at most once per run**, even when many parallel handlers are running when the deadline fires. A downstream projection can rely on one entry per pause.
 - The check happens **only between rounds**, never inside a handler, so a handler that blocks cannot be preempted. The one exception is a [`RetryPolicy`](#retries) backoff, which reads the deadline and the signal before every wait and gives up instead of sleeping past them.
 
 `RunPaused` has no default AG-UI wire mapping. See [Deadline and signal pauses](agui.md#deadline-and-signal-pauses).
