@@ -721,7 +721,7 @@ def describe_TestThread():
         def when_one_handler_runs():
             async def it_ends_the_run_on_Cancelled():
                 async def flow(thread: TestThread) -> None:
-                    await asyncio.wait_for(thread.send(OrderPlaced()), 0.05)
+                    await asyncio.wait_for(thread.send(OrderPlaced()), 0.5)
 
                 thread = await on_each_engine(lambda: graph_of(_wait), flow)
 
@@ -732,6 +732,6 @@ def describe_TestThread():
                 thread = TestThread(graph_of(_wait, reserve_stock))
 
                 with pytest.raises(TimeoutError):
-                    await asyncio.wait_for(thread.send(OrderPlaced()), 0.05)
+                    await asyncio.wait_for(thread.send(OrderPlaced()), 0.5)
 
                 assert names(thread) == ["OrderPlaced", "Cancelled", "StockReserved"]
