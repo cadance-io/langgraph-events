@@ -1,6 +1,7 @@
 """Tests for the runs of a ``TestThread``: what each call starts, and how it ends."""
 
 import asyncio
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -469,6 +470,20 @@ def describe_TestThread():
                 thread = await on_each_engine(lambda: graph_of(ask), flow)
 
                 assert list(thread.log)[1:] == [CountGiven(count=3)]
+
+            def when_the_handler_catches_the_first():
+                async def it_takes_the_next_question():
+                    @on(OrderPlaced)
+                    def ask(event: OrderPlaced) -> CountRequested:
+                        with suppress(Exception):
+                            interrupt(CountRequested(sku="a"))
+                        return CountRequested(sku="b")
+
+                    async def flow(thread: TestThread) -> None:
+                        await thread.send(OrderPlaced())
+                        assert thread.open_question == CountRequested(sku="b")
+
+                    await on_each_engine(lambda: graph_of(ask), flow)
 
         def when_a_nested_langgraph_graph_asks():
             def _nested(*nodes: str, asks_first: bool = False) -> EventGraph:

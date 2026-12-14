@@ -197,7 +197,7 @@ Keep some tests on `OnLangGraph()` or on the production checkpointer for these p
 - The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere.
 - `deadline=`, `pause_on=` and `stop_on=`. `TestThread` has no argument for them on either engine.
 - The LangGraph entries in the config of a handler, such as `metadata["langgraph_step"]`. The config holds the `thread_id`.
-- A nested LangGraph graph that calls `interrupt()` inside a handler. `InProcess()` refuses it at the question.
+- A nested LangGraph graph that calls `interrupt()` inside a handler. `InProcess()` refuses it at the question. When the handler caught an interrupt of its own before, it refuses the answer.
 - The end of a failed round. When a handler raises, both engines cancel its siblings. `InProcess()` waits until each sibling ends. LangGraph does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
 - The log after a cancel of a round that runs two or more handlers. `InProcess()` keeps the result of each handler that ends, also a `Cancelled`. LangGraph does not wait until the checkpointer stored that `Cancelled`, so the log can miss it.
 - Which error a round raises when two handlers raise. LangGraph can raise either one.

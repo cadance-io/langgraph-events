@@ -233,7 +233,7 @@ class InProcessRun:
             question = interrupt.args[0][0]
             # The node itself asks after it read each earlier answer. A nested
             # graph counts its calls on a scratchpad of its own.
-            if scratchpad.interrupt_counter() != len(answers) + 1:
+            if scratchpad.interrupt_counter() <= len(answers):
                 raise NotImplementedError(
                     f"A nested LangGraph graph in the handler {name!r} asked "
                     f"{question.value!r}. InProcess() cannot resume a nested "
