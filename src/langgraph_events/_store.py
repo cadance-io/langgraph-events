@@ -297,7 +297,7 @@ class EventStore:
         :class:`_PendingInterrupts`.
 
         Reads a checkpoint's raw ``pending_writes``, topology-
-        independent unlike :meth:`_pending_interrupt_events`. A thread
+        independent unlike :meth:`EventGraph.get_state`. A thread
         paused on a handler the current graph no longer registers still
         carries this write: ``StateSnapshot.tasks`` would not show it.
         This is the mechanism behind discovery and ``abandon()``.

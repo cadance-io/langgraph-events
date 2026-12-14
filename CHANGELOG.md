@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+Each row is one breaking change.
+
+| Before | Now | Fix |
+|---|---|---|
+| On a thread that answered a question and paused again, `get_state().interrupted` was the last answered question | It is the open question. It is `None` when each open interrupt holds a value that is not an `Interrupted`, for example after `langgraph.types.interrupt("text")` | To read the last answered question, call `state.events.latest(Interrupted)` |
+
+### Fixed
+
+- **`get_state().interrupted` and `aget_state().interrupted` give the open question at each pause.** Before, they read the event log first. A question joins the log only with its answer. So from the second pause on, they gave a question that already had its answer. The same occurred when a resume by interrupt id answered one of two open questions. For that case, the fix needs LangGraph 1.2.13 or later, because an older version still reports the answered question. When two or more questions are open, the value is the first in checkpoint task order, as before on a first pause. The docs now state this. See [Reading the open question](docs/control-flow.md#reading-the-open-question). See #270.
+
 ## [0.60.0] - 2026-12-10
 
 ### Breaking

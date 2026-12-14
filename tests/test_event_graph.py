@@ -1198,10 +1198,8 @@ def describe_EventGraph():
             assert log.latest(Ended) == Ended(result="done")
 
     def describe_get_state():
-        # get_state().interrupted must expose the paused Interrupted instance
-        # on a first pause, not only after a resume re-adds it to the log —
-        # the published docs/control-flow.md example reads it before any
-        # resume() call.
+        # An Interrupted joins the log only with its answer. So the log never
+        # holds the open question, and get_state().interrupted must not read it.
 
         def when_the_thread_is_on_its_first_pause():
             def it_exposes_the_interrupted_instance():
@@ -1222,13 +1220,7 @@ def describe_EventGraph():
                 assert state.interrupted.order_id == "A1"
 
         def when_the_thread_has_resumed_and_paused_again():
-            def it_keeps_reading_from_the_log():
-                # Today's behaviour, unchanged by the first-pause fix: once
-                # an Interrupted has joined the log (via a resume), a later
-                # pause is read from the log, not the snapshot fallback —
-                # the fallback only applies when the log has none at all.
-                from langgraph.checkpoint.memory import MemorySaver
-
+            def it_exposes_the_open_question_not_the_answered_one():
                 @on(Started)
                 def need_input(event: Started) -> _PauseRequested:
                     return _PauseRequested(order_id=event.data)
@@ -1244,11 +1236,49 @@ def describe_EventGraph():
                 graph.invoke(Started(data="A1"), config=config)
 
                 graph.resume(_Go(), config=config)
+
+                assert graph.get_state(config).interrupted == _PauseRequested(
+                    order_id="A2"
+                )
+
+        def when_the_second_pause_is_a_raw_interrupt():
+            def it_has_no_interrupted_to_expose():
+                @on(Started)
+                def need_input(event: Started) -> _PauseRequested:
+                    return _PauseRequested(order_id=event.data)
+
+                @on(_Go)
+                def pause_raw(event: _Go) -> None:
+                    lg_interrupt("raw payload")
+
+                graph = EventGraph([need_input, pause_raw], checkpointer=MemorySaver())
+                config = {"configurable": {"thread_id": "get-state-raw-pause"}}
+                graph.invoke(Started(data="A1"), config=config)
+
+                graph.resume(_Go(), config=config)
                 state = graph.get_state(config)
 
                 assert state.is_interrupted
-                assert isinstance(state.interrupted, _PauseRequested)
-                assert state.interrupted.order_id == "A1"
+                assert state.interrupted is None
+
+        def when_two_questions_are_open():
+            async def it_exposes_the_first_in_task_order():
+                graph, config, _ = await _two_open("get-state-two-open")
+
+                state = await graph.aget_state(config)
+
+                assert state.interrupted == ApprovalRequested(draft="first")
+
+        def when_one_of_two_open_questions_got_its_answer():
+            async def it_exposes_the_question_that_stays_open():
+                graph, config, ids = await _two_open("get-state-one-answered")
+
+                await graph.aresume(
+                    {ids[ApprovalRequested]: ReviewApproved()}, config=config
+                )
+                state = await graph.aget_state(config)
+
+                assert state.interrupted == SecondQuestion(draft="second")
 
     def describe_field_matchers():
 
