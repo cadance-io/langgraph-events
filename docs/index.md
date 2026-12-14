@@ -60,6 +60,7 @@ graph LR
 - [Patterns](patterns.md)
 - [Streaming](streaming.md)
 - [AG-UI Adapter](agui.md)
+- [Testing](testing.md) — run one behaviour in a test, with or without LangGraph
 - [Reflection](reflection.md) — `graph.reflect(log)` and the `query_log` tool: an LLM queries the run's facts lazily instead of holding the log in context
 - [Event Migrations](event-migrations.md) — keep old checkpoints working after a rename
 - [Migration Gate and Deploys](migration-gate.md) — the release gate, the deploy steps and the store rewrite

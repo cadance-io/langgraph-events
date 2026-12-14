@@ -5,9 +5,13 @@ the causes, the state or the open question differ.
 """
 
 import asyncio
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from inspect import signature
+from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1069,6 +1073,22 @@ def describe_OnLangGraph():
         def it_refuses_at_construction():
             with pytest.raises(ValueError, match="InMemorySaver"):
                 TestThread(EventGraph([send_receipt]), engine=OnLangGraph())
+
+
+def describe_the_docs_page():
+    async def it_holds_tests_that_pass(monkeypatch: pytest.MonkeyPatch):
+        page = Path(__file__).parents[1] / "docs" / "testing.md"
+        fences = re.findall(r"```python\n(.*?)```", page.read_text(), re.DOTALL)
+        module = ModuleType("docs_testing_page")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        exec("\n".join(fences), module.__dict__)  # noqa: S102 - the code of the page
+
+        tests = [v for k, v in vars(module).items() if k.startswith("test_")]
+        assert len(tests) >= 4
+        for test in tests:
+            for engine in [InProcess(), OnLangGraph()]:
+                await (test(engine) if signature(test).parameters else test())
 
 
 def describe_the_package():

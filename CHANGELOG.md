@@ -23,6 +23,10 @@ Each row is one breaking change.
 
 - `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, `pre_seed()` and `apre_seed()` load the checkpoint of the thread one more time, before they write. An AG-UI turn loads no more checkpoints than before.
 
+### Added
+
+- **`langgraph_events.testing` runs one behaviour of a graph in a test.** `TestThread(graph)` sends an event and runs until the thread waits for an answer or ends. The default engine, `InProcess()`, runs the nodes of the graph in a plain loop, with no checkpointer. `OnLangGraph()` runs the graph as it was built. The test body stays the same on both. `history=` starts a thread after events that already happened. `InProcess()` saves and loads in memory what a checkpointer stores, so a value that the serde cannot save fails the test. See [Testing](docs/testing.md). See #272.
+
 ### Fixed
 
 - **`get_state().interrupted` and `aget_state().interrupted` give the open question at each pause.** Before, they read the event log first. A question joins the log only with its answer. So from the second pause on, they gave a question that already had its answer. The same occurred when a resume by interrupt id answered one of two open questions. For that case, the fix needs LangGraph 1.2.13 or later, because an older version still reports the answered question. When two or more questions are open, the value is the first in checkpoint task order, as before on a first pause. The docs now state this. See [Reading the open question](docs/control-flow.md#reading-the-open-question). See #270.
