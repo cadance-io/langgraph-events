@@ -1,8 +1,4 @@
-"""The events, the handlers and the graphs that the ``test_testing*`` modules share.
-
-Each behaviour runs on both engines. :func:`on_each_engine` fails when the events,
-the causes, the state or the open question differ.
-"""
+"""The events, the handlers and the graphs that the ``test_testing*`` modules share."""
 
 import asyncio
 from dataclasses import dataclass, field
@@ -11,7 +7,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from langgraph.checkpoint.memory import InMemorySaver
 
 from langgraph_events import (
-    Event,
     EventGraph,
     EventLog,
     Halted,
@@ -20,17 +15,9 @@ from langgraph_events import (
     Invariant,
     on,
 )
-from langgraph_events.testing import InProcess, OnLangGraph, TestThread
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
-type Engine = InProcess | OnLangGraph
-
-ENGINES: list[Engine] = [InProcess(), InProcess(save_check=False), OnLangGraph()]
-COMPARED: list[Engine] = [InProcess(), OnLangGraph()]
-"""Without the save check, the log keeps each live value, such as an exception.
-LangGraph shows the loaded one."""
+    from langgraph_events.testing import TestThread
 
 
 class OrderPlaced(IntegrationEvent):
@@ -188,11 +175,6 @@ def send_receipt(event: PaymentTaken) -> ReceiptSent:
     return ReceiptSent(text=f"Paid: {event.reference}")
 
 
-@on(ItemAdded)
-def ask_count(event: ItemAdded) -> CountRequested:
-    return CountRequested(sku=event.sku)
-
-
 @on(NoteAdded)
 def echo_note(event: NoteAdded) -> ReceiptSent:
     return ReceiptSent(text="noted")
@@ -214,41 +196,3 @@ def graph_of(*handlers: Any, **options: Any) -> EventGraph:
 
 def names(thread: TestThread) -> list[str]:
     return [type(event).__name__ for event in thread.log]
-
-
-async def on_each_engine(
-    build: Callable[[], EventGraph],
-    flow: Callable[[TestThread], Awaitable[None]],
-    **options: Any,
-) -> TestThread:
-    """Run *flow* on a new thread of a new graph per engine, and compare.
-
-    The log is compared by its text, because an exception equals only itself.
-    """
-    in_process, on_langgraph = [
-        TestThread(build(), engine=engine, **options) for engine in COMPARED
-    ]
-    await flow(in_process)
-    await flow(on_langgraph)
-    assert repr(list(in_process.log)) == repr(list(on_langgraph.log))
-    assert repr(in_process.log.causes) == repr(on_langgraph.log.causes)
-    assert in_process.state == on_langgraph.state
-    assert in_process.open_question == on_langgraph.open_question
-    return in_process
-
-
-def sending(*events: Event) -> Callable[[TestThread], Awaitable[None]]:
-    async def flow(thread: TestThread) -> None:
-        for event in events:
-            await thread.send(event)
-
-    return flow
-
-
-def sending_new(event_type: type[Event]) -> Callable[[TestThread], Awaitable[None]]:
-    """Send an event that no other thread holds."""
-
-    async def flow(thread: TestThread) -> None:
-        await thread.send(event_type())
-
-    return flow

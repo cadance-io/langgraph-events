@@ -9,7 +9,7 @@ Import it only in tests. The package has no dependency on pytest. Its methods ar
 asyncio_mode = "auto"
 ```
 
-Without the setting, put `@pytest.mark.asyncio` on each `async` test.
+The setting works only when pytest takes that `pyproject.toml` as its configuration file. A `pytest.ini` file, or the `-c` option of pytest, replaces it. Without the setting, put `@pytest.mark.asyncio` on each `async` test, as [Without the setting](#without-the-setting) shows.
 
 ## The example
 
@@ -19,8 +19,17 @@ from dataclasses import dataclass
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from langgraph_events import EventGraph, EventLog, IntegrationEvent, Interrupted, on
-from langgraph_events.testing import InProcess, OnLangGraph, TestThread
+from langgraph_events import (
+    Cause,
+    EventGraph,
+    EventLog,
+    IntegrationEvent,
+    Interrupted,
+    Reducer,
+    Resumed,
+    on,
+)
+from langgraph_events.testing import TestThread
 
 
 class OrderPlaced(IntegrationEvent):
@@ -78,9 +87,11 @@ def send_receipt(event: PaymentTaken) -> ReceiptSent:
 async def test_an_approved_order_is_paid():
     payments = Payments()
     graph = EventGraph(
-        [ask_approval, take_payment, send_receipt], services=Services(payments)
+        [ask_approval, take_payment, send_receipt],
+        services=Services(payments),
+        checkpointer=InMemorySaver(),
     )
-    thread = TestThread(graph)
+    thread = await TestThread.start(graph)
 
     await thread.send(OrderPlaced(total=40))
     assert thread.open_question == ApprovalRequested(total=40)
@@ -88,70 +99,115 @@ async def test_an_approved_order_is_paid():
     await thread.answer(Approved())
     assert payments.charged == [40]
     assert thread.log.latest(ReceiptSent) == ReceiptSent(text="Paid: pay-1")
+    assert thread.log.latest(Resumed) == Resumed(
+        value=Approved(), interrupted=ApprovalRequested(total=40)
+    )
 ```
 
 | Member | Gives |
 |---|---|
+| `await TestThread.start(graph)` | A new thread of the graph. It is the only way to make a `TestThread` |
 | `await thread.send(event)` | Runs until the thread waits or ends. It raises while a question is open |
 | `await thread.answer(event)` | Answers the open question, and runs until the thread waits or ends. It raises when no question is open |
 | `thread.open_question` | The `Interrupted` that the thread waits on, or `None` |
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
+When a handler returns the question as an `Interrupted`, the log after `answer()` holds the question, the answer event and a `Resumed`, in this order. The events of the handlers that ran after the answer come next.
+
+When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
+
 One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
 
 Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
 
-`thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, the first `send()` on `OnLangGraph()` raises. `InProcess()` does not read the checkpointer, so it starts an empty thread.
+`thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, `start()` raises `ValueError`.
 
-## The three choices
+### Without the setting
 
-A test chooses how much of the application is real.
+Without `asyncio_mode = "auto"`, mark each `async` test:
+
+```python
+@pytest.mark.asyncio
+async def test_a_new_thread_waits_on_no_question():
+    graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
+    thread = await TestThread.start(graph)
+
+    assert thread.open_question is None
+```
+
+## Read the state
+
+`thread.state` gives the value of each reducer by name:
+
+```python
+totals = Reducer[OrderPlaced, float](
+    name="totals", event_type=OrderPlaced, fn=lambda e: [e.total]
+)
+
+
+async def test_the_totals_hold_each_order():
+    graph = EventGraph([ask_approval], reducers=[totals], checkpointer=InMemorySaver())
+    thread = await TestThread.start(graph)
+
+    await thread.send(OrderPlaced(total=40))
+
+    assert thread.state["totals"] == [40]
+```
+
+## What runs a test
+
+A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. The graph needs one, for example `EventGraph(checkpointer=InMemorySaver())`.
+
+An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
+
+`start()` writes the `history` into the new thread with no handler run, and then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
+
+A test chooses how much of the application is real:
 
 | Choice | Where | Example |
 |---|---|---|
 | The handlers | The first argument of `EventGraph` | `[take_payment]` for one handler, or each handler of the flow |
 | The services | `services=` of `EventGraph` | A fake `Payments`, or the real one |
-| What runs them | `engine=` of `TestThread` | `InProcess()` or `OnLangGraph()` |
 
-The test body does not change when the engine changes:
+### A graph with part of the handlers
 
-```python
-@pytest.mark.parametrize("engine", [InProcess(), OnLangGraph()], ids=repr)
-async def test_a_payment_gives_a_receipt(engine):
-    graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
-    thread = TestThread(graph, engine=engine)
+A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
 
-    await thread.send(PaymentTaken(reference="pay-1"))
-
-    assert thread.log.latest(ReceiptSent) == ReceiptSent(text="Paid: pay-1")
+```toml
+[tool.pytest.ini_options]
+filterwarnings = ["ignore::langgraph_events.OrphanedEventWarning"]
 ```
 
-| Engine | What it does |
-|---|---|
-| `InProcess()` | The default. A plain loop runs the handlers, the reducers, the invariants and the retries of the library. It stores no checkpoint |
-| `OnLangGraph()` | Runs the graph as it was built, with its own checkpointer |
-
-`InMemorySaver` goes into `EventGraph(checkpointer=...)`. `OnLangGraph()` refuses a graph with no checkpointer. `InProcess()` needs none. When the graph has one, `InProcess()` uses only its serde.
+Keep the warning for the graph of the application. There it finds an event that no handler takes.
 
 ## Start in the middle
 
-`history=` gives events that already happened. They fill the log and the reducers. No handler runs for them, and each one has no cause.
+`history=` gives events that already happened. They fill the log and the reducers. No handler runs for them.
 
 ```python
 async def test_an_approval_charges_the_total_of_the_order():
     payments = Payments()
-    graph = EventGraph([take_payment], services=Services(payments))
-    thread = TestThread(graph, history=[OrderPlaced(total=40)])
+    graph = EventGraph(
+        [take_payment], services=Services(payments), checkpointer=InMemorySaver()
+    )
+    thread = await TestThread.start(graph, history=[OrderPlaced(total=40)])
 
     await thread.send(Approved())
 
     assert payments.charged == [40]
+    assert list(thread.log)[:2] == [OrderPlaced(total=40), Approved()]
+    assert thread.log.causes[:2] == (None, None)
+    assert thread.log.cause(thread.log.latest(PaymentTaken)) == Cause(
+        Approved(), "take_payment"
+    )
 ```
+
+The `history` events come first in `thread.log`, in their order. Each one has the cause `None`, as a sent event has. `thread.log.cause(event)` gives the cause of one event. `thread.log.causes` gives the cause of each event, in the order of the log.
 
 WARNING: `history` can hold a log that no run of the graph gives. The test then passes on a state that the application never reaches. Copy the events from a real log, or cover the path from the first event with one other test.
 
-A value in `history` that the serde cannot save raises when the test builds the `TestThread`.
+A value in `history` that the serde cannot save makes `start()` raise.
 
 `history` opens no question. A thread waits only after a handler asked.
 
@@ -187,19 +243,11 @@ Prefer `history=`. A `TestThread` is a new thread, so it does not start from a p
 - A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A thread with an open interrupt raises `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
-## What the save check covers
+## What the checkpointer covers
 
-With a checkpointer, a thread exists only as saved values between two runs. `InProcess()` keeps this rule in memory:
+A thread exists only as saved values between two runs. So a value that the serde of the checkpointer cannot save raises, and the test reads loaded copies.
 
-- Each `send()` and each `answer()` starts from freshly loaded values.
-- After each round, the loop saves each channel that the round wrote. A channel holds the log or the value of one reducer.
-- What one handler returns is saved as soon as the handler finishes. An answer is saved before the handler runs again.
-
-So a value that the serde cannot save raises before the next round. A note on the error names what gave it: the handler, `answer()`, `events` for a sent event or `history=`, or `__seed__` for a reducer value of a sent event. The test reads loaded copies.
-
-A change in place has the same effect as on LangGraph. When a handler appends to an injected reducer value, no later run sees the change, unless the same run writes that reducer later. A handler that changes a field of its event changes the log, because the end of the round saves the whole log again.
-
-The check uses the serde of the checkpointer of the graph. For a graph with no checkpointer, it uses `graph.topology.serde()`.
+A change in place does not reach a later run. When a handler appends to an injected reducer value, no later run sees the change, unless the same run writes that reducer later. A handler that changes a field of its event changes the log, because the end of the round saves the whole log again.
 
 ```python
 class PhotoAdded(IntegrationEvent):
@@ -207,43 +255,44 @@ class PhotoAdded(IntegrationEvent):
 
 
 async def test_a_function_is_no_event_value():
-    thread = TestThread(EventGraph([send_receipt]))
+    thread = await TestThread.start(
+        EventGraph([send_receipt], checkpointer=InMemorySaver())
+    )
 
     with pytest.raises(TypeError, match="not msgpack serializable"):
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
 
-The check saves the whole log after each round, so its time grows with the length of the log.
+A merge function (`reducer=`) that changes its left value in place gets each write two times on LangGraph. Return a new value from it.
 
-`InProcess(save_check=False)` gives up this rule. The thread then keeps the live objects, and a test loses three checks:
+## What a TestThread does not cover
 
-- A value that the serde cannot save raises nothing.
-- The test and a resumed handler read the objects that the handlers returned. They see a tuple where a checkpointer gives a list.
-- A change in place stays in the thread. This includes a change to an injected value, and a change that the test makes to `thread.state`.
+Keep some tests on the production checkpointer, or on the stream, for these points:
 
-## What the plain loop does not check
-
-Keep some tests on `OnLangGraph()` or on the production checkpointer for these points:
-
-- The database of the checkpointer, and a checkpoint that an older release stored.
+- The database of the production checkpointer, and a checkpoint that an older release stored.
 - The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere.
-- `deadline=`, `pause_on=` and `stop_on=`. `TestThread` has no argument for them on either engine.
-- The LangGraph entries in the config of a handler, such as `metadata["langgraph_step"]`. The config holds the `thread_id`.
-- A nested LangGraph graph that calls `interrupt()` inside a handler. `InProcess()` refuses it at the question. When the handler caught an interrupt of its own before, it refuses the answer.
-- The end of a failed round. When a handler raises, both engines cancel its siblings. `InProcess()` waits until each sibling ends. LangGraph does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
-- The log after a cancel of a round that runs two or more handlers. `InProcess()` keeps the result of each handler that ends, also a `Cancelled`. LangGraph does not wait until the checkpointer stored that `Cancelled`, so the log can miss it.
+- `deadline=`, `pause_on=` and `stop_on=`. `TestThread` has no argument for them.
+
+A run on LangGraph is not fully deterministic in these points:
+
+- The end of a failed round. When a handler raises, LangGraph cancels its siblings. It does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
+- The log after a cancel of a round that runs two or more handlers. LangGraph does not wait until the checkpointer stored a `Cancelled`, so the log can miss it.
 - Which error a round raises when two handlers raise. LangGraph can raise either one.
-- When the error of an unsavable value comes. `InProcess()` raises at once. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
-- A reducer whose merge function changes its left value in place, with `history=`. The two engines can give different values. Return a new value from the merge function.
-- `recursion_limit=`. `InProcess()` refuses a graph that sets it.
+- When the error of an unsavable value comes. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
 
 ## What a TestThread refuses
 
-Both engines refuse these cases with an error that names the next step:
+A `TestThread` refuses these cases with an error that names the next step:
 
+- A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
+- A graph with no checkpointer, and a `thread_id` that the checkpointer already holds.
 - `send()` while a question is open, and `answer()` with no open question.
-- Two questions open at the same time. `InProcess()` raises when the handlers ask. `OnLangGraph()` raises when the test reads `open_question` or calls `answer()`.
-- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The two engines raise at the same points as for two questions.
+- Two questions open at the same time. The run that opens them raises `NotImplementedError`.
+- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
 - A value that is not an `Event`.
+
+After a `NotImplementedError`, `log` and `open_question` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+
+When a handler raises in the run that opens these questions, the error of the handler reaches the test. The refusal is a note of that error.
 
 When a reducer raises while it merges, `log` and `state` can stay as they were before the `send()` or the `answer()`. No value can show the round that did not merge.
