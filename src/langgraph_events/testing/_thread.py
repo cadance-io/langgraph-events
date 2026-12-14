@@ -45,6 +45,7 @@ class TestThread:
     _context: object
     _active: bool
     _values: dict[str, Any]
+    _log: EventLog
     _question: Interrupted | None
     _refusal: str | None
 
@@ -191,8 +192,10 @@ class TestThread:
         """Read the thread from LangGraph, and refuse a question that a
         ``TestThread`` cannot answer.
 
-        After a refusal, the thread keeps its last read, and each later
-        ``send()`` and ``answer()`` raises the same refusal.
+        The read keeps a copy of the loaded values, so a change in place
+        reaches LangGraph only through a later run. After a refusal, the
+        thread keeps its last read, and each later ``send()`` and ``answer()``
+        raises the same refusal.
         """
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
@@ -200,7 +203,8 @@ class TestThread:
         except NotImplementedError as refusal:
             self._refusal = str(refusal)
             raise
-        self._values = snapshot.values
+        self._values = copy.deepcopy(snapshot.values)
+        self._log = StateRead(self._values).log
         self._question = question
 
     @property
@@ -214,19 +218,27 @@ class TestThread:
 
         While a question is open, it holds the events of the handlers that
         finished. The question joins the log with its answer. Each read gives
-        a new copy, so a change in place reaches no later read.
+        the same events until the next ``send()`` or ``answer()``, so an event
+        of one read is in the next. A change in place of an event stays in
+        each read until that run, and LangGraph does not see it.
         """
-        return StateRead(copy.deepcopy(self._values)).log
+        return self._log
 
     @property
     def state(self) -> dict[str, Any]:
         """The value of each reducer and each ``Derived``, by name.
 
-        Each read gives a new copy, so a change in place reaches no later read.
+        Each read gives a new copy of each reducer value, so a change in place
+        reaches no later read. The copy leaves out the events: an event that a
+        ``Derived`` gives is an event of :attr:`log`.
         """
-        return self._graph.topology.select_reducers(True).values(
-            copy.deepcopy(self._values)
-        )
+        selection = self._graph.topology.select_reducers(True)
+        stored = {
+            name: copy.deepcopy(self._values[name])
+            for name in selection.channels
+            if name in self._values
+        }
+        return selection.values({**self._values, **stored})
 
 
 def _one_question(interrupts: Sequence[Interrupt]) -> Interrupted | None:

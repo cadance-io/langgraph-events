@@ -170,7 +170,7 @@ A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. 
 
 An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
 
-`start()` writes the new thread and its `history` through `EventGraph.apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again. `state`, `log` and `open_question` show only what LangGraph returned.
+`start()` writes the new thread and its `history` through `EventGraph.apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_question` show only what LangGraph returned, and a change in place that the test made after the read.
 
 A test chooses how much of the application is real:
 
@@ -239,6 +239,12 @@ async def test_a_function_is_no_event_value():
     with pytest.raises(TypeError, match="not msgpack serializable"):
         await thread.send(PhotoAdded(read=lambda: b""))
 ```
+
+A test that changes a value in place sees this:
+
+- `thread.state` gives a new copy of each reducer value at each read. A change in place shows in no later read.
+- `thread.log` gives the same events at each read, until the next `send()` or `answer()`. A change in place of an event shows in each read until that run. LangGraph does not see the change, and the run reads the thread again.
+- An event of one read of `thread.log` is thus in the next read, so `thread.log.cause()` finds it. An event that a `Derived` gives in `thread.state` is an event of `thread.log` too.
 
 A merge function (`reducer=`) that changes its left value in place gets each write two times on LangGraph. Return a new value from it.
 

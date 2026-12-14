@@ -9,6 +9,7 @@ from _testing_fixtures import (
     CardDeclinedError,
     Payments,
     ask_approval,
+    echo_note,
     graph_of,
     names,
     reserve_stock,
@@ -239,7 +240,7 @@ def describe_TestThread():
                 assert thread.log.latest(OrderPlaced) == OrderPlaced(total=2)
                 assert [e.items for e in thread.log.filter(OrderPlaced)] == [[], []]
 
-            async def it_shows_the_value_of_LangGraph_at_the_next_read():
+            async def it_gives_a_new_state_and_the_same_log_until_the_next_run():
                 graph = graph_of(send_receipt, reducers=[_totals()])
                 thread = await TestThread.start(graph)
                 await thread.send(OrderPlaced(total=1))
@@ -248,7 +249,31 @@ def describe_TestThread():
                 thread.log[0].items.append("pen")
 
                 assert thread.state == {"totals": [1]}
-                assert thread.log.latest(OrderPlaced) == OrderPlaced(total=1)
+                assert thread.log[0] == OrderPlaced(total=1, items=["pen"])
+
+    def describe_the_log():
+        def when_it_holds_two_equal_events():
+            async def it_finds_the_cause_of_an_event_of_an_earlier_read():
+                thread = await TestThread.start(graph_of(echo_note))
+                await thread.send(NoteAdded(payload="a"))
+                await thread.send(NoteAdded(payload="b"))
+
+                second = thread.log.filter(ReceiptSent)[1]
+
+                assert thread.log.cause(second).source == NoteAdded(payload="b")
+
+            async def it_finds_the_cause_of_an_event_that_a_Derived_gives():
+                def last(log: EventLog) -> Event | None:
+                    return log.latest(ReceiptSent)
+
+                graph = graph_of(echo_note, reducers=[Derived(name="last", fn=last)])
+                thread = await TestThread.start(graph)
+                await thread.send(NoteAdded(payload="a"))
+                await thread.send(NoteAdded(payload="b"))
+
+                cause = thread.log.cause(thread.state["last"])
+
+                assert cause.source == NoteAdded(payload="b")
 
         def when_a_fold_changes_its_state_in_place():
             async def it_gives_the_same_value_at_each_read():
