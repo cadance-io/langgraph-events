@@ -14,6 +14,7 @@ from langgraph_events import (
     EventGraph,
     IntegrationEvent,
     Interrupted,
+    Reducer,
     RunPaused,
     ThreadPausedError,
     on,
@@ -244,6 +245,37 @@ def describe_new_event():
             assert log.latest(RunPaused) is not None
             graph.invoke(_NOTE, config=_CONFIG)
             assert _names(graph)[-1] == "NoteStored"
+
+    def when_a_reducer_raised_on_the_events_of_the_last_round():
+        def it_raises_again_and_keeps_the_events_for_a_corrected_reducer():
+            saver = InMemorySaver()
+
+            def graph_with(merge: typing.Any) -> EventGraph:
+                names = Reducer[StockReserved, str](
+                    name="names",
+                    event_type=StockReserved,
+                    fn=lambda event: [event.order_id],
+                    reducer=merge,
+                )
+                return EventGraph(
+                    [reserve_stock, store_note], reducers=[names], checkpointer=saver
+                )
+
+            def refuse(left: list[str], right: list[str]) -> list[str]:
+                if right:
+                    raise ValueError("no merge")
+                return left
+
+            graph = graph_with(refuse)
+            for event in (_PLACED, _NOTE):
+                with pytest.raises(ValueError, match="no merge"):
+                    graph.invoke(event, config=_CONFIG)
+
+            graph = graph_with(lambda left, right: left + right)
+            graph.event_store.abandon(_CONFIG, require_interrupt=False)
+            graph.invoke(_NOTE, config=_CONFIG)
+            assert _names(graph)[:2] == ["OrderPlaced", "StockReserved"]
+            assert _names(graph)[-2:] == ["NoteAdded", "NoteStored"]
 
     def when_the_graph_no_longer_has_the_paused_handler():
         def it_runs_the_event():

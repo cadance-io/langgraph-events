@@ -218,6 +218,8 @@ A call is not refused in these cases:
 
 WARNING: After a failure, also in a resume, or with a removed paused handler, the run can still drop the events of a handler that finished in the last round. To keep them, call `abandon()` before you send the event. After a failure, pass `require_interrupt=False`.
 
+A reducer that raises on the events of a finished round raises again at each new event, and at `get_state()` and `abandon()`. The thread keeps those events. Correct the reducer, then call `abandon(config, require_interrupt=False)` before you send the event.
+
 ### Answers by interrupt id
 
 When two handlers pause in parallel, one resume can answer both. Pass a mapping of LangGraph interrupt ids to answers to `resume()`, `aresume()`, `stream_resume()` or `astream_resume()`. Read the ids from `graph.compiled.get_state(config).interrupts`:
