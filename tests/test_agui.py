@@ -2868,8 +2868,8 @@ def describe_async_checkpoint_reads():
 
 def describe_checkpoint_loads_per_turn():
     # Each test runs the same turn twice on one saver: once as a plain
-    # LangGraph run, and once through the adapter. The difference is the
-    # number of loads that the adapter adds.
+    # LangGraph run or graph call, and once through the adapter. The
+    # difference is the number of loads that the adapter adds.
 
     async def _plain_resume_loads(saver: LoadCountingSaver, graph: Any) -> int:
         config = _config("t-plain")
@@ -2951,7 +2951,7 @@ def describe_checkpoint_loads_per_turn():
                 assert state["focus"] == "x"
 
     def when_the_turn_runs_a_seed():
-        async def it_adds_one_load_to_the_run():
+        async def it_adds_no_load_to_the_run():
             saver = LoadCountingSaver()
             graph = _graph(reply, checkpointer=saver)
             _, run_loads = await saver.count_loads(
@@ -2962,7 +2962,7 @@ def describe_checkpoint_loads_per_turn():
                 _stream(graph, _make_input(thread_id="t-loads-seed"))
             )
 
-            assert loads == run_loads + 1
+            assert loads == run_loads
             assert _last_snapshot(events).messages[-1].content == "ok"
 
         def when_the_run_pauses():
@@ -2977,7 +2977,7 @@ def describe_checkpoint_loads_per_turn():
                     _stream(graph, _make_input(thread_id="t-loads-pause"))
                 )
 
-                assert loads == run_loads + 1
+                assert loads == run_loads
                 assert [e.value["draft"] for e in _custom(events, "interrupted")] == [
                     "needs approval"
                 ]

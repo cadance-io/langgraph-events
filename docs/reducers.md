@@ -370,6 +370,8 @@ graph.pre_seed(config, {"my_reducer": value})  # or: await graph.apre_seed(...)
 graph.invoke(SeedEvent(), config=config)
 ```
 
+On a thread with an open interrupt, `pre_seed()` and `apre_seed()` raise `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+
 A pre-seeded value bypasses the event log. `log.filter()` does not reflect it.
 
 ## Recovering from projection changes { #replay_reducer }
