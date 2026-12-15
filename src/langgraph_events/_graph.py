@@ -1383,7 +1383,9 @@ class EventGraph:
                 (default) disables.
 
         Raises:
-            TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            TypeError: *pause_on* is a class, or has no callable ``is_set``,
+                or *include_reducers* is a ``str``, or an element of
+                *include_reducers* is not a ``str``.
             ValueError: A name in *include_reducers* is not a reducer or a
                 ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.
@@ -1440,9 +1442,12 @@ class EventGraph:
                 (default) disables.
 
         Raises:
-            TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            TypeError: *pause_on* is a class, or has no callable ``is_set``,
+                or *include_reducers* is a ``str``, or an element of
+                *include_reducers* is not a ``str``.
             ValueError: A name in *include_reducers* is not a reducer or a
-                ``Derived`` of the graph. It comes before the paused-thread check.
+                ``Derived`` of the graph. It comes before the check that the
+                thread is paused, and before the ``on_unresumable`` policy.
         """
         kwargs["context"] = context
         self._require_checkpointer("stream_resume")
@@ -1559,9 +1564,11 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
-                ``is_set``.
+                ``is_set``, or *include_reducers* is a ``str``, or an element
+                of *include_reducers* is not a ``str``.
             ValueError: A name in *include_reducers* is not a reducer or a
-                ``Derived`` of the graph. It comes before the paused-thread check.
+                ``Derived`` of the graph. It comes before the check that the
+                thread is paused, and before the ``on_unresumable`` policy.
         """
         kwargs["context"] = context
         self._require_checkpointer("astream_resume")
@@ -1635,7 +1642,8 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
-                ``is_set``.
+                ``is_set``, or *include_reducers* is a ``str``, or an element
+                of *include_reducers* is not a ``str``.
             ValueError: A name in *include_reducers* is not a reducer or a
                 ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.

@@ -136,9 +136,16 @@ class ReducerRegistry:
 
         ``True`` selects every name in registration order. ``False`` or
         ``[]`` selects none. A list selects its names in its order. Raises
-        ``TypeError`` for an element that is not a ``str``, then ``ValueError``
-        for a name that is not a reducer or a ``Derived``.
+        ``TypeError`` for a bare ``str`` or for an element that is not a
+        ``str``, then ``ValueError`` for a name that is not a reducer or a
+        ``Derived``.
         """
+        if isinstance(include_reducers, str):
+            raise TypeError(
+                f"include_reducers must be a bool or a list of str names, got "
+                f"the str {include_reducers!r}. Pass a list, for example "
+                f"[{include_reducers!r}]."
+            )
         if include_reducers is True:
             return ReducerSelection(tuple(self.readables), self.readables)
         if not include_reducers:

@@ -2724,6 +2724,30 @@ def describe_EventGraph():
                         )
                     )
 
+        def when_include_reducers_is_a_bare_str():
+
+            @pytest.mark.parametrize("value", ["data_items", ""])
+            def it_raises_typeerror_that_asks_for_a_list(value):
+                graph = _echo_graph(reducers=[_data_reducer()])
+                with pytest.raises(TypeError) as info:
+                    next(graph.stream_events(Started(data="x"), include_reducers=value))
+
+                assert str(info.value) == (
+                    f"include_reducers must be a bool or a list of str names, "
+                    f"got the str {value!r}. Pass a list, for example "
+                    f"[{value!r}]."
+                )
+
+            @pytest.mark.asyncio
+            async def it_raises_typeerror_async():
+                graph = _echo_graph(reducers=[_data_reducer()])
+                with pytest.raises(TypeError, match="got the str 'data_items'"):
+                    await _adrain(
+                        graph.astream_events(
+                            Started(data="x"), include_reducers="data_items"
+                        )
+                    )
+
         def when_include_reducers_false():
 
             def it_yields_bare_event_objects():
