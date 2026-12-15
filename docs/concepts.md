@@ -525,7 +525,7 @@ A graph run records the origin of each event. `log.cause(e)` states it, one case
 | `NotRecorded()` | `e` comes from history written before causes existed. |
 | `SourceDropped(via, source_type)` | A handler produced `e`, but `rewrite_store(drop=...)` deleted its source. The handler and the type of the deleted event stay known. |
 | `FrameworkEvent()` | The library wrote `e`: `RunPaused`, `MaxRoundsExceeded`, `Cancelled`, `Abandoned` or `Unresumable`. |
-| `None` | A seed: `e` came from outside, through the `invoke()` input or, in a test, [`pre_seed()`](testing.md#a-state-that-no-event-gives). |
+| `None` | A seed: `e` came from outside, through the `invoke()` input or, in a test, the [`history=`](testing.md#start-in-the-middle) of `TestThread.start()`. |
 
 `NotRecorded` and `SourceDropped` are subclasses of `UnknownCause`, and each has a `reason`
 sentence. A thread that starts on this release, and that `rewrite_store(drop=...)` never
@@ -572,7 +572,7 @@ never as `None`, because `None` claims that the event is a seed.
 
 A direct `graph.compiled.update_state()` or `graph.compiled.invoke()` that writes `events` must
 write one `causes` entry per event too. Otherwise every older cause shifts by one position, and
-no check can detect it. In a test, `pre_seed()` writes the causes of the events that it writes into a new thread.
+no check can detect it. In a test, `TestThread.start(history=...)` writes the causes of its events.
 
 ## `Namespace` as the declaration point
 

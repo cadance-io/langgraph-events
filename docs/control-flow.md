@@ -207,7 +207,7 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 
 A thread with an open interrupt takes no new event. `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, [`pre_seed()`](testing.md#a-state-that-no-event-gives) and `apre_seed()` raise [`ThreadPausedError`](api.md#warnings) before they write anything. Without this refusal, the call would drop the open question, and the events of each handler that finished in the paused round.
 
-Close each open question first, then make the call. For `pre_seed()` and `apre_seed()`, this holds only for a reducer value. They write `events` only into a new thread, so pass a new `thread_id` for `events`.
+Close each open question first, then make the call.
 
 To close an open question, use one of these calls:
 

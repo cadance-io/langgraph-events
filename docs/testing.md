@@ -220,7 +220,7 @@ A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. 
 
 An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
 
-`start()` writes the new thread and its `history` through `apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
+`start()` writes the new thread and its `history`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
 
 A test chooses how much of the application is real:
 
@@ -282,9 +282,9 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 ## A state that no event gives
 
-`pre_seed(graph, config, values)` writes values into the stored thread of `config`. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
+`pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
 
-`values["events"]` holds events that already happened, as `history=` does. They join the log of a new thread, and the reducers fold them. No handler runs for them, and the next run does not dispatch them. A reducer name writes its value with no event:
+Each name of `values` is a stored reducer:
 
 ```python
 from langgraph_events import Reducer
@@ -310,14 +310,12 @@ async def test_a_payment_keeps_the_stored_references():
 
 Prefer `history=`. A `TestThread` is a new thread, so it does not start from a pre-seeded one. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
 
-- Each event in `values["events"]` gets a `None` cause.
-- When `values` holds both `events` and a reducer name, the value of the reducer name is written. The fold of the events does not reach that reducer.
-- A name that is neither `events` nor a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
+- `events` in `values` raises `ValueError`. To start a test after events that already happened, pass them to `TestThread.start(graph, history=[...])`.
+- A name that is not a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A config that names no thread raises `ValueError`: no `thread_id` and no surrounding run, or a `checkpoint_ns`.
 - A config that names a `checkpoint_id` raises `ValueError`. Drop `checkpoint_id` from the config.
-- `events` go only into a new thread. When the checkpointer holds a checkpoint of the thread, `events` raise `ValueError`. Pass a new `thread_id`, or send the events through a run, so that the handlers see them.
 - Each call raises `ValueError` when LangGraph still has a step to run on the thread, as after a failed run. Call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events of the failed run.
-- A thread with an open interrupt raises `ThreadPausedError`. This check comes before the check of a step to run and of `events`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+- A thread with an open interrupt raises `ThreadPausedError`. This check comes before the check of a step to run. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## The scope of a TestThread
 
