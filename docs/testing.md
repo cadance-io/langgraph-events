@@ -326,6 +326,8 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 ## A state that no event gives
 
+`pre_seed()` writes reducer values into a raw graph thread, for example the thread of a test server. A `TestThread` takes `history=` instead.
+
 `pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
 
 Each name of `values` is a stored reducer:
