@@ -2774,6 +2774,41 @@ def describe_EventGraph():
             assert all(isinstance(f, StreamFrame) for f in frames)
             assert any("data_items" in f.reducers for f in frames)
 
+        def _halting_graph(thread_id):
+            """A graph with ``on_unresumable="halt"`` and a thread never paused."""
+            return _interruptible_graph(
+                thread_id, reducers=[_data_reducer()], on_unresumable="halt"
+            )
+
+        def it_refuses_an_unknown_reducer_name_on_a_thread_not_paused():
+            graph, config = _halting_graph("sr-unknown-halt")
+
+            with pytest.raises(ValueError, match="'nonexistent'"):
+                list(
+                    graph.stream_resume(
+                        Completed(result="done"),
+                        include_reducers=["nonexistent"],
+                        config=config,
+                    )
+                )
+
+            assert list(graph.get_state(config).events) == []
+
+        @pytest.mark.asyncio
+        async def it_refuses_an_unknown_reducer_name_on_a_thread_not_paused_async():
+            graph, config = _halting_graph("sr-unknown-halt-async")
+
+            with pytest.raises(ValueError, match="'nonexistent'"):
+                await _adrain(
+                    graph.astream_resume(
+                        Completed(result="done"),
+                        include_reducers=["nonexistent"],
+                        config=config,
+                    )
+                )
+
+            assert list((await graph.aget_state(config)).events) == []
+
         @pytest.mark.asyncio
         async def it_yields_resume_events_async():
             graph, config = _interruptible_graph("sr-async")
