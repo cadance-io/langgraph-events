@@ -8,6 +8,7 @@ import pytest
 from _testing_fixtures import (
     CardDeclinedError,
     Payments,
+    Services,
     ask_approval,
     echo_note,
     graph_of,
@@ -43,6 +44,7 @@ from langgraph_events import (
     EventLog,
     FoldReducer,
     Reducer,
+    Resumed,
     RunScoped,
     ScalarReducer,
     on,
@@ -370,7 +372,7 @@ def describe_TestThread():
                         broken = False
                         with pytest.raises(RuntimeError):
                             await thread.send(ReceiptSent())
-                        assert thread.open_question == ApprovalRequested()
+                        assert thread.open_questions == (ApprovalRequested(),)
                         await thread.answer(Approved())
 
                         assert "ReceiptSent" not in names(thread)
@@ -430,8 +432,8 @@ def describe_TestThread():
 
             assert first.state == {"seen": ["OrderPlaced", "StockReserved"]}
             assert second.state == {"seen": ["OrderPlaced", "StockReserved"]}
-            assert first.open_question is None
-            assert second.open_question == ApprovalRequested(total=2)
+            assert first.open_questions == ()
+            assert second.open_questions == (ApprovalRequested(total=2),)
 
         async def it_shares_no_history_through_a_merge_that_changes_its_left_list():
             """LangGraph merges the seed a second time to route it."""
@@ -466,62 +468,133 @@ def describe_TestThread():
             fold=lambda state, event: state + event.total,
         )
 
-        async def it_fills_the_log_and_the_reducers_before_the_first_event():
-            thread = await TestThread.start(
-                shop(reducers=[totals, total_sum]), history=[OrderPlaced(total=40)]
+        def _after_the_order() -> EventGraph:
+            return graph_of(
+                take_payment,
+                send_receipt,
+                services=Services(Payments()),
+                reducers=[totals, total_sum],
             )
 
-            assert list(thread.log) == [OrderPlaced(total=40)]
-            assert thread.state == {"totals": [40], "sum": 140}
-            assert thread.open_question is None
-
-        async def it_starts_in_the_middle_and_runs_no_handler_for_it():
-            thread = await TestThread.start(
-                shop(reducers=[totals, total_sum]), history=[OrderPlaced(total=40)]
-            )
-
-            await thread.send(Approved())
-
-            assert names(thread) == [
-                "OrderPlaced",
-                "Approved",
-                "PaymentTaken",
-                "ReceiptSent",
-            ]
-            assert thread.log.causes is not None
-            assert thread.log.causes[:2] == (None, None)
-            assert thread.state == {"totals": [40], "sum": 140}
-
-        async def it_adds_the_next_events_to_the_reducers():
-            thread = await TestThread.start(
-                graph_of(reserve_stock, reducers=[totals, total_sum]),
-                history=[OrderPlaced(total=40)],
-            )
-
-            await thread.send(OrderPlaced(total=2))
-
-            assert thread.state == {"totals": [40, 2], "sum": 142}
-            assert thread.log.count(StockReserved) == 1
-
-        async def it_takes_a_generator():
-            history = (OrderPlaced(total=n) for n in (1, 2))
-
-            thread = await TestThread.start(graph_of(send_receipt), history=history)
-
-            assert [e.total for e in thread.log.filter(OrderPlaced)] == [1, 2]
-
-        async def it_shows_loaded_copies_before_the_first_event():
-            thread = await TestThread.start(
-                graph_of(send_receipt), history=[NoteAdded(payload=("a", "b"))]
-            )
-
-            assert thread.log[0] == NoteAdded(payload=["a", "b"])
-
-        async def it_refuses_a_value_that_is_no_event():
-            with pytest.raises(
-                TypeError, match="Put only events of the graph in history="
-            ):
-                await TestThread.start(
-                    shop(),
-                    history=[OrderPlaced(), "paid"],  # type: ignore[list-item]
+        def when_no_handler_of_the_graph_takes_an_event():
+            async def it_fills_the_log_and_the_reducers_before_the_first_event():
+                thread = await TestThread.start(
+                    _after_the_order(), history=[OrderPlaced(total=40)]
                 )
+
+                assert list(thread.log) == [OrderPlaced(total=40)]
+                assert thread.state == {"totals": [40], "sum": 140}
+                assert thread.open_questions == ()
+
+            async def it_starts_in_the_middle_and_runs_no_handler_for_it():
+                thread = await TestThread.start(
+                    _after_the_order(), history=[OrderPlaced(total=40)]
+                )
+
+                await thread.send(Approved())
+
+                assert names(thread) == [
+                    "OrderPlaced",
+                    "Approved",
+                    "PaymentTaken",
+                    "ReceiptSent",
+                ]
+                assert thread.log.causes is not None
+                assert thread.log.causes[:2] == (None, None)
+                assert thread.state == {"totals": [40], "sum": 140}
+
+            async def it_adds_the_next_events_to_the_reducers():
+                thread = await TestThread.start(
+                    _after_the_order(), history=[OrderPlaced(total=40)]
+                )
+
+                await thread.send(OrderPlaced(total=2))
+
+                assert thread.state == {"totals": [40, 2], "sum": 142}
+
+            async def it_takes_a_generator():
+                history = (OrderPlaced(total=n) for n in (1, 2))
+
+                thread = await TestThread.start(graph_of(send_receipt), history=history)
+
+                assert [e.total for e in thread.log.filter(OrderPlaced)] == [1, 2]
+
+            async def it_shows_loaded_copies_before_the_first_event():
+                thread = await TestThread.start(
+                    graph_of(send_receipt), history=[NoteAdded(payload=("a", "b"))]
+                )
+
+                assert thread.log[0] == NoteAdded(payload=["a", "b"])
+
+        def when_an_item_is_no_event():
+            async def it_refuses():
+                with pytest.raises(
+                    TypeError, match="Put only events of the graph in history="
+                ):
+                    await TestThread.start(
+                        shop(),
+                        history=[StockReserved(), "paid"],  # type: ignore[list-item]
+                    )
+
+        def when_a_handler_of_the_graph_takes_an_event():
+            async def it_refuses_and_names_the_index_and_the_handler():
+                with pytest.raises(ValueError) as raised:
+                    await TestThread.start(
+                        shop(), history=[StockReserved(), OrderPlaced(total=40)]
+                    )
+
+                assert str(raised.value) == (
+                    "history[1] is OrderPlaced(total=40, items=[]), and the "
+                    "handler(s) ['ask_approval'] of the graph take it. history= "
+                    "holds only events that no handler of the graph takes. Send "
+                    "it, so that the handler runs."
+                )
+
+            async def it_writes_nothing():
+                graph = shop()
+                with pytest.raises(ValueError, match="Send it"):
+                    await TestThread.start(
+                        graph, history=[OrderPlaced()], thread_id="a"
+                    )
+
+                thread = await TestThread.start(graph, thread_id="a")
+
+                assert list(thread.log) == []
+
+            def when_a_field_matcher_of_the_handler_refuses_the_event():
+                async def it_takes_the_event():
+                    @on(NoteAdded, payload="urgent")
+                    def escalate(event: NoteAdded) -> ReceiptSent:
+                        return ReceiptSent(text="escalated")
+
+                    thread = await TestThread.start(
+                        graph_of(escalate), history=[NoteAdded(payload="later")]
+                    )
+
+                    assert list(thread.log) == [NoteAdded(payload="later")]
+
+                    with pytest.raises(ValueError, match=r"\['escalate'\]"):
+                        await TestThread.start(
+                            graph_of(escalate), history=[NoteAdded(payload="urgent")]
+                        )
+
+        def when_an_event_is_a_question():
+            async def it_refuses_and_names_the_next_step():
+                with pytest.raises(
+                    ValueError,
+                    match=r"history\[0\] is ApprovalRequested.*an Interrupted.*"
+                    r"Send the event that makes the handler ask",
+                ):
+                    await TestThread.start(
+                        graph_of(send_receipt), history=[ApprovalRequested()]
+                    )
+
+        def when_an_event_is_a_Resumed():
+            async def it_refuses_and_names_the_next_step():
+                resumed = Resumed(value=Approved(), interrupted=ApprovalRequested())
+
+                with pytest.raises(
+                    ValueError,
+                    match=r"history\[0\] is Resumed.*a Resumed.*call answer\(\)",
+                ):
+                    await TestThread.start(graph_of(send_receipt), history=[resumed])
