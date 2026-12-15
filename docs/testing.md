@@ -133,10 +133,33 @@ async def test_an_approved_order_is_paid():
 
 A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test:
 
-- `send()` while a question is open raises `ThreadPausedError`.
-- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
+- `send()` while a question is open raises `ThreadPausedError`. Answer the open question with `thread.answer(...)` first.
+- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. No question is open, so send the event with `thread.send(...)`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
+- `answer()` with no `question=` while two or more questions are open raises the `RuntimeError` of LangGraph. Pass `question=` with one object of `open_questions`.
 
-`deadline=`, `pause_on=` and `stop_on=` go to `ainvoke()` or `aresume()` unchanged. A `deadline` in the past ends the run on `RunPausedOnDeadline`. See [Soft-timeout](control-flow.md#soft-timeout-runpaused).
+`deadline=`, `pause_on=` and `stop_on=` go to `ainvoke()` or `aresume()` unchanged. See [Soft-timeout](control-flow.md#soft-timeout-runpaused).
+
+`deadline` is an instant of `time.monotonic()`. The first round of a run always dispatches. So a `deadline` in the past ends the run after its first round, on `RunPausedOnDeadline`:
+
+```python
+import time
+
+from langgraph_events import RunPausedOnDeadline
+
+
+async def test_a_past_deadline_ends_the_run_after_its_first_round():
+    thread = await TestThread.start(
+        EventGraph([send_receipt], checkpointer=InMemorySaver())
+    )
+
+    await thread.send(PaymentTaken(reference="pay-1"), deadline=time.monotonic() - 1)
+
+    assert [type(event) for event in thread.log] == [
+        PaymentTaken,
+        ReceiptSent,
+        RunPausedOnDeadline,
+    ]
+```
 
 One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
 
@@ -193,7 +216,7 @@ async def test_the_payment_waits_for_each_answer():
     assert payments.charged == [40]
 ```
 
-`question=` must be one of the objects of the current `open_questions`. An equal object is not enough. Each run reads the questions again, so take the object after the last run. Another value raises `ValueError`, and the message names the open questions.
+`question=` must be the same object as one of `open_questions`. An equal object is refused. An object stays valid while its question is open, also after a refused `send()` or `answer()`. Another value raises `ValueError`, and the message names the open questions.
 
 ## Read the state
 
@@ -270,7 +293,8 @@ The `history` events come first in `thread.log`, in their order. Each one has th
 
 - An `Interrupted`. A question opens only when a handler asks.
 - A `Resumed`. It comes only from an answer.
-- An event that a handler of the test graph takes. The check matches as dispatch does, field matchers included.
+- A `Halted`, for example `MaxRoundsExceeded`, `Cancelled` or a subclass of your own. A halt is terminal. It ends the run that gives it, and a `MaxRoundsExceeded` also ends each later run. Start `history` from the events before it.
+- An event that a handler of the test graph takes. The check calls `EventTopology.handlers_taking()`, so it matches as a router round does, field matchers included.
 
 The message names the index, the event, the handler when there is one, and the next step. For an event that a handler takes, the next step is to send it, so that the handler runs.
 
@@ -331,9 +355,30 @@ A `TestThread` is one kind of test among others:
 
 Build the test graph with the builder that production uses. Inject only what differs: the services, and the storage of the checkpointer.
 
-The checkpointer must hold the serde of production. It is the `NamespaceAwareSerde` that `EventGraph.from_namespaces(..., checkpointer=...)` or `topology.serde()` gives.
+The serde of the checkpointer depends on the builder:
 
-WARNING: With the default serde of LangGraph, an unknown class loads as `None`, with no error. The test then passes on a value that production does not load. Set `saver.serde = topology.serde()` on the checkpointer of the test.
+| Builder | Serde of the checkpointer |
+|---|---|
+| `EventGraph(handlers, checkpointer=saver)` | The default serde of LangGraph. The builder keeps it |
+| `EventGraph.from_namespaces(..., checkpointer=saver)` | The `NamespaceAwareSerde` of the topology. The builder sets it |
+
+With a plain `EventGraph`, set the serde of the topology before the first run:
+
+```python
+async def test_the_receipt_loads_with_the_serde_of_the_topology():
+    saver = InMemorySaver()
+    graph = EventGraph([send_receipt], checkpointer=saver)
+    saver.serde = graph.topology.serde()
+    thread = await TestThread.start(graph)
+
+    await thread.send(PaymentTaken(reference="pay-1"))
+
+    assert thread.log.latest(ReceiptSent) == ReceiptSent(text="Paid: pay-1")
+```
+
+The other examples on this page use a plain `InMemorySaver()`. Each one saves and loads in one release, and reads no data that an older release stored.
+
+WARNING: With the default serde of LangGraph, an unknown class loads as `None`, with no error. The test then passes on a value that production does not load. An application test must use the builder and the serde of production.
 
 ## What the checkpointer covers
 
@@ -370,7 +415,7 @@ Keep other tests for these points:
 
 - A checkpoint that an older release stored. A `TestThread` runs on the checkpointer of the graph, with any saver, but it starts a new thread. See [Testing your migrations](event-migrations.md#testing-your-migrations).
 - The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere. See [AG-UI Adapter](agui.md).
-- A timeout. `send()` runs `ainvoke()`, which logs `Cancelled` and, with one running handler, raises no `TimeoutError`.
+- A timeout. When `asyncio.timeout(...)` wraps `send()`, `ainvoke()` logs `Cancelled`. With one running handler, it raises no `TimeoutError`.
 
 A run on LangGraph is not fully deterministic in some points, also in a `TestThread`. See [Handler Exceptions](control-flow.md#handler-exceptions).
 
@@ -379,9 +424,10 @@ A run on LangGraph is not fully deterministic in some points, also in a `TestThr
 A `TestThread` refuses these cases with an error that names the next step:
 
 - A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
-- A graph with no checkpointer, and a `thread_id` that the checkpointer already holds.
-- An item of `history` that is an `Interrupted` or a `Resumed`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
-- `answer(question=...)` with a value that is not one of the current `open_questions`. It raises `ValueError`.
+- A graph with no checkpointer. It raises `ValueError`.
+- A `thread_id` that the checkpointer already holds. It raises `ValueError`.
+- An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
+- `answer(question=...)` with a value that is not the same object as one of `open_questions`. It raises `ValueError`.
 - A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
 - A value that is not an `Event`.
 

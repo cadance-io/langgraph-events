@@ -38,11 +38,14 @@ from langgraph.store.base import (
 from langgraph.store.memory import InMemoryStore
 
 from langgraph_events import (
+    Cancelled,
     Derived,
     Event,
     EventGraph,
     EventLog,
     FoldReducer,
+    Halted,
+    MaxRoundsExceeded,
     Reducer,
     Resumed,
     RunScoped,
@@ -55,6 +58,10 @@ from langgraph_events.testing import TestThread
 @dataclass
 class Owner:
     name: str
+
+
+class _Blocked(Halted):
+    pass
 
 
 def _totals() -> Reducer[OrderPlaced, float]:
@@ -486,7 +493,7 @@ def describe_TestThread():
                 assert thread.state == {"totals": [40], "sum": 140}
                 assert thread.open_questions == ()
 
-            async def it_starts_in_the_middle_and_runs_no_handler_for_it():
+            async def it_gives_the_next_event_no_cause_from_it():
                 thread = await TestThread.start(
                     _after_the_order(), history=[OrderPlaced(total=40)]
                 )
@@ -588,6 +595,22 @@ def describe_TestThread():
                     await TestThread.start(
                         graph_of(send_receipt), history=[ApprovalRequested()]
                     )
+
+        def when_an_event_is_a_halt():
+            @pytest.mark.parametrize(
+                "halt", [MaxRoundsExceeded(rounds=3), Cancelled(), _Blocked()]
+            )
+            async def it_refuses_and_names_the_next_step(halt: Halted):
+                with pytest.raises(ValueError) as raised:
+                    await TestThread.start(
+                        graph_of(send_receipt), history=[StockReserved(), halt]
+                    )
+
+                assert str(raised.value) == (
+                    f"history[1] is {halt!r}, a Halted. A halt is terminal. It "
+                    f"ends the run that gives it, and a MaxRoundsExceeded also "
+                    f"ends each later run. Start history= from the events before it."
+                )
 
         def when_an_event_is_a_Resumed():
             async def it_refuses_and_names_the_next_step():
