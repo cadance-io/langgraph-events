@@ -926,9 +926,16 @@ class EventTopology:
 
         ``True`` selects every stored reducer and every :class:`Derived`, in
         registration order. ``False`` or ``[]`` selects none. A list selects
-        its known names in its order. An unknown name gets a warning and is
-        skipped. :meth:`ReducerSelection.values` reads each selected value
-        from a state, with an empty default for an unset channel.
+        its names in its order. :meth:`ReducerSelection.values` reads each
+        selected value from a state, with an empty default for an unset
+        channel.
+
+        Raises:
+            TypeError: *include_reducers* is a ``str``, or an element of the
+                list is not a ``str``.
+            ValueError: A name in the list is not a reducer or a
+                :class:`Derived` of the graph. The message names the nearest
+                valid name, when one is close, and the valid names.
         """
         return self._registry.select(include_reducers)
 

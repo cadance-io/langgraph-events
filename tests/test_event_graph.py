@@ -2669,45 +2669,106 @@ def describe_EventGraph():
                 assert all(isinstance(f, StreamFrame) for f in frames)
                 assert "data_items" in frames[0].reducers
 
-        def when_include_reducers_partial_overlap():
+        def when_include_reducers_names_an_unknown_name():
 
-            def it_includes_only_valid_reducer_names():
+            def it_raises_before_the_first_frame():
                 graph = _echo_graph(reducers=[_data_reducer()])
-                frames = list(
-                    graph.stream_events(
-                        Started(data="x"),
-                        include_reducers=["data_items", "nonexistent"],
-                    )
+                frames = graph.stream_events(
+                    Started(data="x"),
+                    include_reducers=["data_items", "nonexistent"],
                 )
-                assert all(isinstance(f, StreamFrame) for f in frames)
-                # Only the valid reducer appears in snapshots
-                assert "data_items" in frames[0].reducers
-                assert "nonexistent" not in frames[0].reducers
+                with pytest.raises(ValueError) as info:
+                    next(frames)
 
-        def when_include_reducers_unknown_name():
+                assert str(info.value) == (
+                    "include_reducers has unknown name(s): 'nonexistent'. A "
+                    "name must be a reducer or a Derived of the graph. Correct "
+                    "the name or register it. Valid names: data_items."
+                )
 
-            def it_warns_about_unknown_reducer_names():
+            def it_names_the_nearest_valid_name():
                 graph = _echo_graph(reducers=[_data_reducer()])
-                with pytest.warns(
-                    UserWarning,
-                    match="Unknown reducer name.*nonexistent",
-                ):
+                with pytest.raises(ValueError, match="did you mean 'data_items'"):
                     list(
                         graph.stream_events(
                             Started(data="x"),
-                            include_reducers=["nonexistent"],
+                            include_reducers=["data_itme"],
                         )
                     )
 
-            def it_falls_back_to_bare_events():
-                graph = _echo_graph(reducers=[_data_reducer()])
-                frames = list(
-                    graph.stream_events(
-                        Started(data="x"),
-                        include_reducers=["nonexistent"],
+            def when_the_thread_is_paused():
+
+                def it_raises_valueerror_not_threadpausederror():
+                    graph, config = _interruptible_graph(
+                        "se-unknown-paused", reducers=[_data_reducer()]
                     )
+                    graph.invoke(Started(data="x"), config=config)
+
+                    with pytest.raises(ValueError, match="'nonexistent'"):
+                        next(
+                            graph.stream_events(
+                                Started(data="y"),
+                                include_reducers=["nonexistent"],
+                                config=config,
+                            )
+                        )
+
+                @pytest.mark.asyncio
+                async def it_raises_valueerror_not_threadpausederror_async():
+                    graph, config = _interruptible_graph(
+                        "ae-unknown-paused", reducers=[_data_reducer()]
+                    )
+                    await graph.ainvoke(Started(data="x"), config=config)
+
+                    with pytest.raises(ValueError, match="'nonexistent'"):
+                        await _adrain(
+                            graph.astream_events(
+                                Started(data="y"),
+                                include_reducers=["nonexistent"],
+                                config=config,
+                            )
+                        )
+
+        def when_include_reducers_holds_a_name_that_is_not_a_str():
+
+            @pytest.mark.parametrize(
+                ("element", "type_name"), [(None, "NoneType"), (1, "int")]
+            )
+            def it_raises_typeerror_naming_the_element_and_its_type(element, type_name):
+                graph = _echo_graph(reducers=[_data_reducer()])
+                with pytest.raises(
+                    TypeError, match=rf"got {element!r} of type {type_name}\."
+                ):
+                    next(
+                        graph.stream_events(
+                            Started(data="x"),
+                            include_reducers=["data_items", element],
+                        )
+                    )
+
+        def when_include_reducers_is_a_bare_str():
+
+            @pytest.mark.parametrize("value", ["data_items", ""])
+            def it_raises_typeerror_that_asks_for_a_list(value):
+                graph = _echo_graph(reducers=[_data_reducer()])
+                with pytest.raises(TypeError) as info:
+                    next(graph.stream_events(Started(data="x"), include_reducers=value))
+
+                assert str(info.value) == (
+                    f"include_reducers must be a bool or a list of str names, "
+                    f"got the str {value!r}. Pass a list, for example "
+                    f"[{value!r}]."
                 )
-                assert all(isinstance(f, Event) for f in frames)
+
+            @pytest.mark.asyncio
+            async def it_raises_typeerror_async():
+                graph = _echo_graph(reducers=[_data_reducer()])
+                with pytest.raises(TypeError, match="got the str 'data_items'"):
+                    await _adrain(
+                        graph.astream_events(
+                            Started(data="x"), include_reducers="data_items"
+                        )
+                    )
 
         def when_include_reducers_false():
 
@@ -2808,6 +2869,41 @@ def describe_EventGraph():
             )
             assert all(isinstance(f, StreamFrame) for f in frames)
             assert any("data_items" in f.reducers for f in frames)
+
+        def _halting_graph(thread_id):
+            """A graph with ``on_unresumable="halt"`` and a thread never paused."""
+            return _interruptible_graph(
+                thread_id, reducers=[_data_reducer()], on_unresumable="halt"
+            )
+
+        def it_refuses_an_unknown_reducer_name_on_a_thread_not_paused():
+            graph, config = _halting_graph("sr-unknown-halt")
+
+            with pytest.raises(ValueError, match="'nonexistent'"):
+                list(
+                    graph.stream_resume(
+                        Completed(result="done"),
+                        include_reducers=["nonexistent"],
+                        config=config,
+                    )
+                )
+
+            assert list(graph.get_state(config).events) == []
+
+        @pytest.mark.asyncio
+        async def it_refuses_an_unknown_reducer_name_on_a_thread_not_paused_async():
+            graph, config = _halting_graph("sr-unknown-halt-async")
+
+            with pytest.raises(ValueError, match="'nonexistent'"):
+                await _adrain(
+                    graph.astream_resume(
+                        Completed(result="done"),
+                        include_reducers=["nonexistent"],
+                        config=config,
+                    )
+                )
+
+            assert list((await graph.aget_state(config)).events) == []
 
         @pytest.mark.asyncio
         async def it_yields_resume_events_async():

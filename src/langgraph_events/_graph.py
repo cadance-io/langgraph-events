@@ -1364,16 +1364,20 @@ class EventGraph:
                 (default) disables.
 
         Raises:
-            TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            TypeError: *pause_on* is a class, or has no callable ``is_set``,
+                or *include_reducers* is a ``str``, or an element of
+                *include_reducers* is not a ``str``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=None)
         self._check_run(kwargs)
+        selection = self._topology.select_reducers(include_reducers)
         self._refuse_paused(kwargs.get("config"))
         inp = self._prepare_input(seed)
         kwargs.pop("stream_mode", None)
-        selection = self._topology.select_reducers(include_reducers)
         yield from self._stream_sync(inp, inp["events"], selection, signals, **kwargs)
 
     def stream_resume(
@@ -1419,12 +1423,18 @@ class EventGraph:
                 (default) disables.
 
         Raises:
-            TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            TypeError: *pause_on* is a class, or has no callable ``is_set``,
+                or *include_reducers* is a ``str``, or an element of
+                *include_reducers* is not a ``str``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the check that the
+                thread is paused, and before the ``on_unresumable`` policy.
         """
         kwargs["context"] = context
         require_checkpointer(self, "stream_resume")
         self._require_resume_event(value)
         self._check_run(kwargs)
+        selection = self._topology.select_reducers(include_reducers)
         snapshot = self._resume_snapshot(kwargs)
         if not self._resume_is_pending(snapshot):
             log = self._apply_unresumable_policy(value, kwargs)  # raises for raise
@@ -1434,7 +1444,6 @@ class EventGraph:
                     yield latest
             return
         kwargs.pop("stream_mode", None)
-        selection = self._topology.select_reducers(include_reducers)
         yield from self._stream_sync(
             resume_command(self._with_seeds(value, seeds or [], snapshot), snapshot),
             [],
@@ -1448,7 +1457,7 @@ class EventGraph:
         inp: _GraphInput,
         seeds: list[Event],
         *,
-        include_reducers: bool | list[str],
+        selection: ReducerSelection,
         include_llm_tokens: bool,
         include_custom_events: bool,
         snapshot: StateSnapshot | None,
@@ -1461,7 +1470,6 @@ class EventGraph:
         """
         kwargs.pop("stream_mode", None)
         kwargs["config"] = signals.apply(kwargs.get("config"))
-        selection = self._topology.select_reducers(include_reducers)
         delegate = (
             self._astream_v2(
                 inp,
@@ -1537,7 +1545,11 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
-                ``is_set``.
+                ``is_set``, or *include_reducers* is a ``str``, or an element
+                of *include_reducers* is not a ``str``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the check that the
+                thread is paused, and before the ``on_unresumable`` policy.
         """
         kwargs["context"] = context
         require_checkpointer(self, "astream_resume")
@@ -1545,6 +1557,7 @@ class EventGraph:
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         signals.refuse_set_stop(kwargs.get("config"))
         self._check_run(kwargs)
+        selection = self._topology.select_reducers(include_reducers)
         snapshot = await self._aresume_snapshot(kwargs, _snapshot)
         if not self._resume_is_pending(snapshot):
             # raises for the 'raise' policy; warn/halt return a log to adapt
@@ -1557,7 +1570,7 @@ class EventGraph:
         async for item in self._astream_entry(
             resume_command(self._with_seeds(value, seeds or [], snapshot), snapshot),
             [],
-            include_reducers=include_reducers,
+            selection=selection,
             include_llm_tokens=include_llm_tokens,
             include_custom_events=include_custom_events,
             snapshot=snapshot,
@@ -1610,18 +1623,22 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
-                ``is_set``.
+                ``is_set``, or *include_reducers* is a ``str``, or an element
+                of *include_reducers* is not a ``str``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
         signals = _RunSignals(deadline=deadline, pause_on=pause_on, stop_on=stop_on)
         self._check_run(kwargs)
+        selection = self._topology.select_reducers(include_reducers)
         snapshot = await self._arefuse_paused(kwargs.get("config"), _snapshot)
         inp = self._prepare_input(seed)
         async for item in self._astream_entry(
             inp,
             inp["events"],
-            include_reducers=include_reducers,
+            selection=selection,
             include_llm_tokens=include_llm_tokens,
             include_custom_events=include_custom_events,
             snapshot=snapshot,
