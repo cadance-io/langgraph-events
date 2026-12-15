@@ -12,6 +12,7 @@ from langgraph_events._graph import (
     ThreadPausedError,
     UnresumableError,
     named_interrupts,
+    require_checkpointer,
 )
 from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
@@ -101,7 +102,7 @@ class TestThread:
             )
             _refuse_history_event(graph, index, event)
         context = graph.topology.require_context(context)
-        checkpointer = graph.require_checkpointer("TestThread.start")
+        checkpointer = require_checkpointer(graph, "TestThread.start")
         if thread_id is None:
             thread_id = uuid.uuid4().hex
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}

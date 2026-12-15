@@ -256,7 +256,7 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 ## A state that no event gives
 
-`pre_seed()` writes reducer values into a raw graph thread, for example the thread of a test server. A `TestThread` takes `history=` instead.
+A `TestThread` cannot start from a state that no event gives. Put an event that the reducer folds in `history=`. Or write the reducer values with `pre_seed()` into a raw graph thread, for example the thread of a test server.
 
 `pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
 
@@ -286,7 +286,8 @@ async def test_a_payment_keeps_the_stored_references():
 
 Prefer `history=`. A `TestThread` is a new thread, so it does not start from a pre-seeded one. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
 
-- `events` in `values` raises `ValueError`. To start a test after events that already happened, pass them to `TestThread.start(graph, history=[...])`.
+- `events` in `values` raises `ValueError`. To start a test after events that already happened, pass them to `TestThread.start(graph, history=[...])`. A test that wrote `events` into a raw graph thread now writes, with `pre_seed()`, the reducer values that those events give.
+- `None` for a `ScalarReducer` whose default is not `None` raises `ValueError`, because the next run reads the default in place of `None`.
 - A name that is not a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
 - A config that names no thread raises `ValueError`: no `thread_id` and no surrounding run, or a `checkpoint_ns`.
 - A config that names a `checkpoint_id` raises `ValueError`. Drop `checkpoint_id` from the config.

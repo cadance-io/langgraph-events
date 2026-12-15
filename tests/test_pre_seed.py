@@ -19,7 +19,14 @@ from conftest import (
 )
 from langchain_core.runnables import RunnableLambda
 
-from langgraph_events import Derived, EventGraph, Reducer, ThreadPausedError, on
+from langgraph_events import (
+    Derived,
+    EventGraph,
+    Reducer,
+    ScalarReducer,
+    ThreadPausedError,
+    on,
+)
 from langgraph_events.testing import apre_seed, pre_seed
 
 _CONFIG: Any = {"configurable": {"thread_id": "order-1"}}
@@ -103,6 +110,38 @@ def describe_pre_seed():
                 seed(graph, {"count": 2})
 
             assert "does not store a Derived" in str(e.value)
+
+    def when_a_ScalarReducer_gets_None():
+        def _last(default: str | None) -> ScalarReducer[PaymentTaken, str | None]:
+            return ScalarReducer[PaymentTaken, str | None](
+                name="last",
+                event_type=PaymentTaken,
+                fn=lambda e: e.reference,
+                default=default,
+            )
+
+        def when_its_default_is_not_None():
+            def it_refuses_the_call_and_names_the_default(seed, call):
+                graph = graph_of(send_receipt, reducers=[_last("pay-0")])
+
+                with pytest.raises(ValueError) as excinfo:
+                    seed(graph, {"last": None})
+
+                assert str(excinfo.value) == (
+                    f"{call} cannot write None into the ScalarReducer 'last', "
+                    f"because its default is 'pay-0'. The next run reads the "
+                    f"default in place of None. Write a value that is not None."
+                )
+                assert not graph.compiled.get_state(_CONFIG).values
+
+        def when_its_default_is_None():
+            def it_writes_None(seed, call):
+                graph = graph_of(send_receipt, reducers=[_last(None)])
+                graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
+
+                seed(graph, {"last": None})
+
+                assert graph.compiled.get_state(_CONFIG).values["last"] is None
 
     def when_the_config_names_no_thread():
         @pytest.mark.parametrize(
