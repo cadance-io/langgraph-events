@@ -29,7 +29,7 @@ async def test_a_new_thread_waits_on_no_question():
     assert thread.open_questions == {}
 ```
 
-A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A terminal event that no handler takes issues this warning in any graph, the full graph of the application included. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
+A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A terminal `IntegrationEvent` that no handler takes issues this warning in any graph, the full graph of the application included. A `Halted`, an `Interrupted` and the outcome of a command never issue it. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
 
 ```toml
 [tool.pytest.ini_options]
@@ -194,7 +194,7 @@ The events of the handlers that ran after the answer come next. The events of a 
 
 When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
 
-While a question stays open, the log is provisional. The events of an earlier answer can move when a later answer finishes. The final order follows the node names of the handlers that asked, not the order of the answers. Assert the position of an event in the log only after the last answer.
+While a question stays open, the log is provisional. The events of an earlier answer can move when a later answer finishes. The final order is the sorted order of the node names of the handlers that asked, not the order of the answers. The events of the handlers that take the answers also come in the sorted order of their node names. Assert the position of an event in the log only after the last answer.
 
 ## Read the state
 
