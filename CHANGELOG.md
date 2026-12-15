@@ -26,6 +26,7 @@ Each row is one breaking change.
 ### Added
 
 - **`langgraph_events.testing` runs one behaviour of a graph in a test.** `await TestThread.start(graph)` makes a new thread. Its `send()` sends an event and runs until the thread waits for an answer or ends. It runs the graph on LangGraph, with the checkpointer of the graph, so a value that the serde cannot save fails the test. A graph with no checkpointer is refused. `history=` starts a thread after events that already happened. `start()` writes them through `apre_seed()`, and then reads the thread from LangGraph. `thread_id=` sets the id that a handler reads from its config. See [Testing](docs/testing.md). See #272.
+- **`EventTopology.handlers_taking(event)` gives the graph-node name of each handler that dispatch gives the event to.** It matches as dispatch does, field matchers included.
 
 ### Fixed
 

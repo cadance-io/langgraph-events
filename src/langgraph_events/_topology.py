@@ -804,6 +804,17 @@ class EventTopology:
         """
         return frozenset(meta.node_name for meta in self._handler_metas)
 
+    def handlers_taking(self, event: Event) -> tuple[str, ...]:
+        """The graph-node name of each handler that dispatch gives *event* to.
+
+        It matches as dispatch does: the subscribed types, then each field
+        matcher. The names come in registration order. An empty tuple means
+        that no handler takes *event*.
+        """
+        return tuple(
+            meta.node_name for meta in self._handler_metas if meta.matches(event)
+        )
+
     def returns_interrupt(self, node_name: str, value: object) -> bool:
         """Whether the handler of *node_name* paused by returning *value*.
 
