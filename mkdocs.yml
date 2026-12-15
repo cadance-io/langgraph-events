@@ -20,6 +20,7 @@ nav:
   - Patterns: patterns.md
   - Streaming: streaming.md
   - AG-UI Adapter: agui.md
+  - Testing: testing.md
   - Reflection: reflection.md
   - Event Migrations: event-migrations.md
   - Migration Gate and Deploys: migration-gate.md

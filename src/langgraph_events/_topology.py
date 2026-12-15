@@ -49,6 +49,7 @@ from langgraph_events._internal import (
     make_handler_node,
     make_router_node,
     make_seed_node,
+    router_dispatches,
 )
 from langgraph_events._labels import distinct_labels, escalating_labels
 from langgraph_events._namespace import NamespaceModel
@@ -803,6 +804,23 @@ class EventTopology:
         (stable, order-independent), not the method name.
         """
         return frozenset(meta.node_name for meta in self._handler_metas)
+
+    def handlers_taking(self, event: Event) -> tuple[str, ...]:
+        """The graph-node name of each handler that a router round gives
+        *event* to.
+
+        It matches as dispatch does: the subscribed types, then each field
+        matcher. A router round gives no handler a ``Halted``, a
+        ``HandlerAbandonedOnSignal`` or a ``HandlerCutOnSignal``, so each of
+        these gives an empty tuple. A seed of the last two still reaches a
+        handler. The names come in registration order. An empty tuple means
+        that no handler takes *event*.
+        """
+        if not router_dispatches(event):
+            return ()
+        return tuple(
+            meta.node_name for meta in self._handler_metas if meta.matches(event)
+        )
 
     def returns_interrupt(self, node_name: str, value: object) -> bool:
         """Whether the handler of *node_name* paused by returning *value*.

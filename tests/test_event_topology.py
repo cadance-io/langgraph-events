@@ -22,10 +22,15 @@ from langgraph_events import (
     EventGraph,
     EventStore,
     EventTopology,
+    Halted,
+    HandlerAbandonedOnSignal,
+    HandlerCutOnSignal,
+    HandlerRaised,
     IntegrationEvent,
     Interrupted,
     Namespace,
     OrphanedEventWarning,
+    Resumed,
     ScalarReducer,
     ServiceRequirement,
     on,
@@ -130,7 +135,70 @@ def _paused(saver: MemorySaver, tid: str) -> EventTopology:
     return topology
 
 
+@on(Resumed, interrupted=_Approval)
+def _after_approval(event: Resumed) -> None:
+    return None
+
+
+class _OtherQuestion(Interrupted):
+    pass
+
+
+class _Blocked(Halted):
+    pass
+
+
+@on(_Blocked)
+def _after_block(event: _Blocked) -> None:
+    pass
+
+
+@on(HandlerRaised, HandlerCutOnSignal)
+def _after_failure(event: HandlerRaised | HandlerCutOnSignal) -> None:
+    pass
+
+
 def describe_EventTopology():
+    def describe_handlers_taking():
+        topology = EventTopology([_ask, _count, _finish, _after_approval])
+
+        def when_handlers_subscribe_to_the_type():
+            def it_gives_each_node_name_in_registration_order():
+                assert topology.handlers_taking(Started(data="x")) == (
+                    "_ask",
+                    "_count",
+                )
+
+        def when_a_field_matcher_takes_the_event():
+            def it_gives_the_handler():
+                resumed = Resumed(value=_Approved(), interrupted=_Approval())
+
+                assert topology.handlers_taking(resumed) == ("_after_approval",)
+
+        def when_a_field_matcher_refuses_the_event():
+            def it_gives_no_handler():
+                resumed = Resumed(value=_Approved(), interrupted=_OtherQuestion())
+
+                assert topology.handlers_taking(resumed) == ()
+
+        def when_no_handler_subscribes():
+            def it_gives_no_handler():
+                assert topology.handlers_taking(Ended(result="r")) == ()
+
+        def when_dispatch_gives_the_event_to_no_handler():
+            @pytest.mark.parametrize(
+                "event",
+                [
+                    _Blocked(),
+                    HandlerAbandonedOnSignal(handler="h"),
+                    HandlerCutOnSignal(handler="h"),
+                ],
+            )
+            def it_gives_no_handler(event: Event):
+                topology = EventTopology([_after_block, _after_failure])
+
+                assert topology.handlers_taking(event) == ()
+
     def when_a_handler_needs_a_service():
         def it_lists_the_parameter_as_a_requirement():
             topology = EventTopology(_HANDLERS)

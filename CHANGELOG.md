@@ -23,6 +23,17 @@ Each row is one breaking change.
 
 - `invoke()`, `ainvoke()`, `stream_events()`, `astream_events()`, `pre_seed()` and `apre_seed()` load the checkpoint of the thread one more time, before they write. One exception: `astream_events()` with `include_reducers` together with `include_llm_tokens` or `include_custom_events` already loaded it, so it loads as many checkpoints as before. An AG-UI turn loads no more checkpoints than before either.
 
+### Added
+
+- **`langgraph_events.testing` runs one behaviour of a graph in a test.** See [Testing](docs/testing.md). See #272.
+  - `await TestThread.start(graph)` makes a new thread. `thread_id=` sets the id that a handler reads from its config. A graph with no checkpointer is refused.
+  - `send()` sends an event and runs `ainvoke()` until the thread waits for an answer or ends. `answer()` runs `aresume()`. Both pass `deadline=`, `pause_on=` and `stop_on=` unchanged.
+  - `open_questions` is a read-only mapping of each open `Interrupted`, by the node name of the handler that asked. It is empty when no question is open. `answer(event, asked_by=name)` answers the question of that handler by its interrupt id. A name that is not a key of `open_questions` raises `ValueError`, and the message names the open keys. Two open questions of one handler node raise `NotImplementedError`.
+  - Where the library has a rule, its error reaches the test with a note that names the next step: `ThreadPausedError` for `send()` while a question is open, the `RuntimeError` of LangGraph for `answer()` with no `asked_by=` while two or more questions are open, and the `on_unresumable` policy for `answer()` with no open question.
+  - It runs the graph on LangGraph, with the checkpointer of the graph, so a value that the serde cannot save fails the test.
+  - `history=` starts a thread after events that already happened. It takes only events that no handler of the graph takes. An `Interrupted`, a `Resumed`, a `Halted` or an event that a handler takes raises `ValueError` before the start writes. `start()` writes the history through `apre_seed()`, and then reads the thread from LangGraph.
+- **`EventTopology.handlers_taking(event)` gives the graph-node name of each handler that a router round gives the event to.** It matches as dispatch does, field matchers included. A `Halted`, a `HandlerAbandonedOnSignal` and a `HandlerCutOnSignal` give an empty tuple, because a router round gives them to no handler. A seed of the last two still reaches a handler.
+
 ### Fixed
 
 - **`get_state().interrupted` and `aget_state().interrupted` give the open question at each pause.** Before, they read the event log first. A question joins the log only with its answer. So from the second pause on, they gave a question that already had its answer. The same occurred when a resume by interrupt id answered one of two open questions. For that case, the fix needs LangGraph 1.2.13 or later, because an older version still reports the answered question. When two or more questions are open, the value is the first in checkpoint task order, as before on a first pause. The docs now state this. See [Reading the open question](docs/control-flow.md#reading-the-open-question). See #270.
