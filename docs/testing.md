@@ -26,7 +26,7 @@ async def test_a_new_thread_waits_on_no_question():
     graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
     thread = await TestThread.start(graph)
 
-    assert thread.open_questions == ()
+    assert thread.open_questions == {}
 ```
 
 ## The example
@@ -112,7 +112,7 @@ async def test_an_approved_order_is_paid():
     thread = await TestThread.start(graph)
 
     await thread.send(OrderPlaced(total=40))
-    assert thread.open_questions == (ApprovalRequested(total=40),)
+    assert thread.open_questions == {"ask_approval": ApprovalRequested(total=40)}
 
     await thread.answer(Approved())
     assert payments.charged == [40]
@@ -125,17 +125,38 @@ async def test_an_approved_order_is_paid():
 | Member | Gives |
 |---|---|
 | `await TestThread.start(graph)` | A new thread of the graph. It is the only way to make a `TestThread` |
-| `await thread.send(event, *, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.ainvoke()` until the thread waits or ends |
-| `await thread.answer(event, *, question=None, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.aresume()` with the answer, until the thread waits or ends. `question=` names one open question |
-| `thread.open_questions` | Each `Interrupted` that the thread waits on. It is empty when no question is open |
+| `await thread.send(event, *, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.ainvoke()` until the thread waits or ends. Returns `None` |
+| `await thread.answer(event, *, asked_by=None, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.aresume()` with the answer, until the thread waits or ends. `asked_by=` names the handler of one open question. Returns `None` |
+| `thread.open_questions` | A read-only mapping of each open question, by the node name of the handler that asked. It is empty when no question is open |
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
-A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test:
+On this page, a question is the `Interrupted` that LangGraph calls an interrupt. A thread with an open question is paused.
 
-- `send()` while a question is open raises `ThreadPausedError`. Answer the open question with `thread.answer(...)` first.
-- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. No question is open, so send the event with `thread.send(...)`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
-- `answer()` with no `question=` while two or more questions are open raises the `RuntimeError` of LangGraph. Pass `question=` with one object of `open_questions`.
+The key of `open_questions` is the node name of the handler: its function name. A handler that the graph holds two times gets `_2` the second time. An inline `Command` handler has the qualname of its `Command`, for example `Order.Place`.
+
+### What a TestThread refuses
+
+A `TestThread` refuses these cases with an error that names the next step:
+
+- A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
+- A graph with no checkpointer. It raises `ValueError`.
+- A `thread_id` that the checkpointer already holds. It raises `ValueError`.
+- An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
+- `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
+- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
+- Two or more open questions of one handler node, for example from two nodes of a LangGraph graph that the handler runs. The run that opens them raises `NotImplementedError`.
+- A value that is not an `Event`.
+
+After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+
+When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
+
+A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test. The error gets a note with the next step of a `TestThread`:
+
+- `send()` while a question is open raises `ThreadPausedError`. The note names the open keys: answer one with `thread.answer(event, asked_by=name)` first.
+- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. The note says that no question is open, so send the event with `thread.send()`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
+- `answer()` with no `asked_by=` while two or more questions are open raises the `RuntimeError` of LangGraph. The note names the open keys to pass as `asked_by=`.
 
 `deadline=`, `pause_on=` and `stop_on=` go to `ainvoke()` or `aresume()` unchanged. See [Soft-timeout](control-flow.md#soft-timeout-runpaused).
 
@@ -169,7 +190,9 @@ Each `TestThread` is a new thread. Two threads of one graph share no state. They
 
 ### The log after an answer
 
-When a handler returns the question as an `Interrupted`, the log after `answer()` holds the question, the answer event and a `Resumed`, in this order. The cause of the answer event and of the `Resumed` is the question, from the handler that asked.
+When a handler returns the question as an `Interrupted`, the log holds the question, the answer event and a `Resumed`, in this order. They join the log only when the node of the handler that asked finishes. The cause of the answer event and of the `Resumed` is the question, from the handler that asked.
+
+A handler can ask again in the same run, for example when a `Scatter` gives it two events. The log then holds none of these events until its last answer.
 
 The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
 
@@ -177,7 +200,7 @@ When a handler calls `langgraph.types.interrupt()` directly, the call returns th
 
 ### Two open questions
 
-When two handlers ask in one round, `open_questions` holds both. `answer(event)` with no `question=` then raises the `RuntimeError` of LangGraph. Pass `question=` with one object of `open_questions`. The answer then goes to that question by its interrupt id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
+When two handlers ask in one round, `open_questions` holds both. `answer(event)` with no `asked_by=` then raises the `RuntimeError` of LangGraph. Pass `asked_by=` with one key of `open_questions`. The answer then goes to the question of that handler by its interrupt id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
 
 The handlers of the answers run only after the last open question has its answer:
 
@@ -204,19 +227,16 @@ async def test_the_payment_waits_for_each_answer():
     )
     thread = await TestThread.start(graph)
     await thread.send(OrderPlaced(total=40))
-    approval = next(
-        q for q in thread.open_questions if isinstance(q, ApprovalRequested)
-    )
+    assert set(thread.open_questions) == {"ask_approval", "ask_address"}
 
-    await thread.answer(Approved(), question=approval)
+    await thread.answer(Approved(), asked_by="ask_approval")
     assert payments.charged == []
 
-    (address,) = thread.open_questions
-    await thread.answer(AddressGiven(street="Main"), question=address)
+    await thread.answer(AddressGiven(street="Main"), asked_by="ask_address")
     assert payments.charged == [40]
 ```
 
-`question=` must be the same object as one of `open_questions`. An equal object is refused. An object stays valid while its question is open, also after a refused `send()` or `answer()`. Another value raises `ValueError`, and the message names the open questions.
+A handler node has one open question at a time, because its first question stops it. A handler that asks again after its answer keeps its key. Two questions of one handler node, from a LangGraph graph that the handler runs, are refused. See [What a TestThread refuses](#what-a-testthread-refuses).
 
 ## Read the state
 
@@ -418,19 +438,3 @@ Keep other tests for these points:
 - A timeout. When `asyncio.timeout(...)` wraps `send()`, `ainvoke()` logs `Cancelled`. With one running handler, it raises no `TimeoutError`.
 
 A run on LangGraph is not fully deterministic in some points, also in a `TestThread`. See [Handler Exceptions](control-flow.md#handler-exceptions).
-
-## What a TestThread refuses
-
-A `TestThread` refuses these cases with an error that names the next step:
-
-- A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
-- A graph with no checkpointer. It raises `ValueError`.
-- A `thread_id` that the checkpointer already holds. It raises `ValueError`.
-- An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
-- `answer(question=...)` with a value that is not the same object as one of `open_questions`. It raises `ValueError`.
-- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
-- A value that is not an `Event`.
-
-After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
-
-When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
