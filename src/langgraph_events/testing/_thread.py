@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
-from langgraph_events._event import Event, Interrupted, Resumed
+from langgraph_events._event import Event, Halted, Interrupted, Resumed
 from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
 
@@ -80,7 +80,8 @@ class TestThread:
         Raises ``TypeError`` for an item of *history* that is not an
         ``Event``, and for a context that does not fit the ``context_schema``.
         Raises ``ValueError`` for an item of *history* that is an
-        ``Interrupted`` or a ``Resumed``, or that a handler of *graph* takes.
+        ``Interrupted``, a ``Resumed`` or a ``Halted``, or that a handler of
+        *graph* takes.
         Raises it for a graph with no checkpointer, and when the checkpointer
         already holds the thread. Each check runs before the start writes.
         """
@@ -115,6 +116,7 @@ class TestThread:
         thread._context = context
         thread._active = False
         thread._refusal = None
+        thread._questions = {}
         await thread._read()
         return thread
 
@@ -168,9 +170,9 @@ class TestThread:
         The handlers of the answers run after the last open question has its
         answer. The handler that asked runs again from its start.
 
-        Raises ``ValueError`` when *question* is not one of
-        :attr:`open_questions`, and ``RuntimeError`` while a run of the thread
-        is active.
+        Raises ``ValueError`` when *question* is not the same object as one
+        of :attr:`open_questions`, so an equal object is refused. Raises
+        ``RuntimeError`` while a run of the thread is active.
         """
         _require_event(
             "the value of answer()",
@@ -198,8 +200,8 @@ class TestThread:
                 return {interrupt_id: event}
         raise ValueError(
             f"answer() got question={question!r}, which is not one of the open "
-            f"questions: {self.open_questions!r}. Pass one of the objects that "
-            f"thread.open_questions gives after the last run."
+            f"questions: {self.open_questions!r}. Pass one of the objects of "
+            f"thread.open_questions."
         )
 
     @asynccontextmanager
@@ -253,14 +255,18 @@ class TestThread:
             raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
-        self._questions = questions
+        self._questions = {
+            interrupt_id: _held(self._questions.get(interrupt_id), question)
+            for interrupt_id, question in questions.items()
+        }
 
     @property
     def open_questions(self) -> tuple[Interrupted, ...]:
         """Each question that the thread waits on, in the order of LangGraph.
 
         It is empty when no question is open. Pass one of these objects as
-        ``answer(question=...)``.
+        ``answer(question=...)``. An object stays the same while its question
+        is open, also across a refused run.
         """
         return tuple(self._questions.values())
 
@@ -312,6 +318,15 @@ def _questions(interrupts: Sequence[Interrupt]) -> dict[str, Interrupted]:
     return questions
 
 
+def _held(held: Interrupted | None, question: Interrupted) -> Interrupted:
+    """The object that the test holds for *question*, when it equals it.
+
+    An interrupt id can stay while its question changes, for example at a
+    second ``interrupt()`` call of one handler.
+    """
+    return held if held is not None and held == question else question
+
+
 def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:
     """Raise ``ValueError`` when no run of *graph* can leave *event* in a log
     with no handler run for it."""
@@ -320,6 +335,12 @@ def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:
             f"history[{index}] is {event!r}, an Interrupted. A question opens "
             f"only when a handler asks. Send the event that makes the handler "
             f"ask, so that the handler runs."
+        )
+    if isinstance(event, Halted):
+        raise ValueError(
+            f"history[{index}] is {event!r}, a Halted. A halt is terminal. It "
+            f"ends the run that gives it, and a MaxRoundsExceeded also ends each "
+            f"later run. Start history= from the events before it."
         )
     if isinstance(event, Resumed):
         raise ValueError(

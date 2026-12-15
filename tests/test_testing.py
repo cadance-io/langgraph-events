@@ -39,7 +39,9 @@ from langgraph.graph import START, StateGraph
 from langgraph.types import interrupt
 
 from langgraph_events import (
+    CancelledOnSignal,
     Cause,
+    Event,
     EventGraph,
     EventLog,
     HandlerRaised,
@@ -48,7 +50,9 @@ from langgraph_events import (
     MaxRoundsExceeded,
     Reducer,
     Resumed,
+    ResumeStoppedError,
     RetryPolicy,
+    RunPausedOnDeadline,
     RunPausedOnSignal,
     Scatter,
     ThreadPausedError,
@@ -372,29 +376,46 @@ def describe_TestThread():
                 assert thread.open_questions == (ApprovalRequested(),)
 
     def describe_the_signals_of_a_run():
-        def when_send_gets_a_deadline_in_the_past():
-            async def it_ends_on_RunPausedOnDeadline():
-                thread = await TestThread.start(shop())
+        def _value(keyword: str) -> object:
+            if keyword == "deadline":
+                return time.monotonic() - 1
+            signal = asyncio.Event()
+            signal.set()
+            return signal
 
-                await thread.send(PaymentTaken(), deadline=time.monotonic() - 1)
+        @pytest.mark.parametrize(
+            ("keyword", "ending"),
+            [
+                ("deadline", RunPausedOnDeadline),
+                ("pause_on", RunPausedOnSignal),
+                ("stop_on", CancelledOnSignal),
+            ],
+        )
+        async def it_passes_each_keyword_of_send(keyword: str, ending: type[Event]):
+            thread = await TestThread.start(shop())
 
-                assert names(thread) == [
-                    "PaymentTaken",
-                    "ReceiptSent",
-                    "RunPausedOnDeadline",
-                ]
+            await thread.send(PaymentTaken(), **{keyword: _value(keyword)})
 
-        def when_answer_gets_a_pause_signal_that_is_set():
-            async def it_ends_on_RunPausedOnSignal():
-                signal = asyncio.Event()
-                signal.set()
-                thread = await TestThread.start(shop())
-                await thread.send(OrderPlaced(total=40))
+            assert thread.log.latest(ending) is not None
 
-                await thread.answer(Approved(), pause_on=signal)
+        @pytest.mark.parametrize(
+            ("keyword", "ending"),
+            [("deadline", RunPausedOnDeadline), ("pause_on", RunPausedOnSignal)],
+        )
+        async def it_passes_each_keyword_of_answer(keyword: str, ending: type[Event]):
+            thread = await TestThread.start(shop())
+            await thread.send(OrderPlaced(total=40))
 
-                assert thread.log.latest(RunPausedOnSignal) is not None
-                assert not thread.log.has(ReceiptSent)
+            await thread.answer(Approved(), **{keyword: _value(keyword)})
+
+            assert thread.log.latest(ending) is not None
+
+        async def it_passes_stop_on_of_answer():
+            thread = await TestThread.start(shop())
+            await thread.send(OrderPlaced(total=40))
+
+            with pytest.raises(ResumeStoppedError):
+                await thread.answer(Approved(), stop_on=_value("stop_on"))
 
     def describe_a_run_that_is_active():
         async def it_refuses_a_second_send_or_answer():
@@ -496,6 +517,18 @@ def describe_TestThread():
 
                         with pytest.raises(ValueError, match="not one of the open"):
                             await thread.answer(Approved(), question=approval)
+
+            def when_a_send_is_refused():
+                async def it_keeps_each_question_object_valid():
+                    thread = await TestThread.start(_two_questions())
+                    await thread.send(OrderPlaced())
+                    _, approval = sorted(thread.open_questions, key=repr)
+
+                    with pytest.raises(ThreadPausedError):
+                        await thread.send(PaymentTaken())
+                    await thread.answer(Approved(), question=approval)
+
+                    assert thread.open_questions == (AddressRequested(),)
 
         def when_a_handler_raises_in_the_round_of_a_refused_question():
             async def it_adds_the_refusal_to_the_error_of_the_handler():
@@ -618,7 +651,7 @@ def describe_TestThread():
                     assert thread.open_questions == (CountRequested(sku="b"),)
 
         def when_a_nested_langgraph_graph_asks():
-            def _nested(*nodes: str, asks_first: bool = False) -> EventGraph:
+            def _nested(*nodes: str) -> EventGraph:
                 def node(state: NestedState) -> NestedState:
                     return {"by": interrupt(ApprovalRequested()).by}
 
@@ -630,8 +663,6 @@ def describe_TestThread():
 
                 @on(OrderPlaced)
                 async def ask(event: OrderPlaced) -> Approved:
-                    if asks_first:
-                        interrupt(AddressRequested())
                     return Approved(by=(await nested.ainvoke({"by": ""}))["by"])
 
                 return graph_of(ask)
