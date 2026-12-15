@@ -5,9 +5,10 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Self
 
+from langgraph_events._causes import pad_causes
 from langgraph_events._event import Event, Interrupted, Resumed
+from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
-from langgraph_events.testing._pre_seed import apre_seed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Sequence
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 
     from langgraph_events._event_log import EventLog
     from langgraph_events._graph import EventGraph
-    from langgraph_events._types import PauseSignal
+    from langgraph_events._types import PauseSignal, StateDict
 
 
 class TestThread:
@@ -101,7 +102,9 @@ class TestThread:
                 f"TestThread is a new thread. Pass another thread_id=, or build the "
                 f"graph with a new checkpointer."
             )
-        await apre_seed(graph, config, {"events": history})
+        await graph.compiled.aupdate_state(
+            config, _history_update(graph, history), as_node="__seed__"
+        )
         thread = object.__new__(cls)
         thread._graph = graph
         thread._config = config
@@ -327,6 +330,17 @@ def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:
             f"of the graph take it. history= holds only events that no handler "
             f"of the graph takes. Send it, so that the handler runs."
         )
+
+
+def _history_update(graph: EventGraph, history: Sequence[Event]) -> StateDict:
+    """The channel update after which *history* has happened.
+
+    The seed node folds *history* into the reducers, with no handler run. The
+    update leaves no event to dispatch, so LangGraph schedules no step. Each
+    event gets a ``None`` cause.
+    """
+    seeded = make_seed_node(dict(graph.topology.reducers))({"events": history})
+    return pad_causes({**seeded, "events": history, "_pending": []}, None)
 
 
 def _require_event(what: str, value: object, next_step: str) -> None:

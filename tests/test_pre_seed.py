@@ -15,7 +15,6 @@ from conftest import (
     ApprovalRequested,
     OrderPlaced,
     PaymentTaken,
-    ReceiptSent,
     StockReserved,
 )
 from langchain_core.runnables import RunnableLambda
@@ -79,16 +78,16 @@ def describe_pre_seed():
                 seed(graph, {"references": ["pay-0"], name: []})
 
             assert str(excinfo.value).startswith(call)
-            assert "['events', 'references']" in str(excinfo.value)
+            assert "valid names are ['references']" in str(excinfo.value)
             assert "Derived" not in str(excinfo.value)
             assert not graph.compiled.get_state(_CONFIG).values
 
     def when_the_graph_has_no_checkpointer():
         def it_refuses_the_call(seed, call):
-            graph = EventGraph([send_receipt])
+            graph = EventGraph([send_receipt], reducers=[_references()])
 
             with pytest.raises(ValueError, match="checkpointer") as excinfo:
-                seed(graph, {"events": [PaymentTaken()]})
+                seed(graph, {"references": ["pay-0"]})
 
             assert str(excinfo.value).startswith(call)
 
@@ -115,10 +114,10 @@ def describe_pre_seed():
             ],
         )
         def it_refuses_the_call_and_names_the_thread_id(seed, call, config):
-            graph = graph_of(send_receipt)
+            graph = graph_of(send_receipt, reducers=[_references()])
 
             with pytest.raises(ValueError, match="thread_id") as excinfo:
-                seed(graph, {"events": []}, config)
+                seed(graph, {"references": ["pay-0"]}, config)
 
             assert str(excinfo.value).startswith(call)
             assert "checkpoint_ns" in str(excinfo.value)
@@ -136,11 +135,11 @@ def describe_pre_seed():
 
     def when_the_thread_waits_for_an_answer():
         def it_refuses_and_keeps_the_question_and_the_finished_result(seed, call):
-            graph = graph_of(ask_approval, reserve_stock)
+            graph = graph_of(ask_approval, reserve_stock, reducers=[_references()])
             graph.invoke(OrderPlaced(total=40), config=_CONFIG)
 
             with pytest.raises(ThreadPausedError):
-                seed(graph, {"events": [StockReserved()]})
+                seed(graph, {"references": ["pay-0"]})
 
             state = graph.get_state(_CONFIG)
             assert [type(e).__name__ for e in state.events] == [
@@ -150,17 +149,6 @@ def describe_pre_seed():
             assert state.interrupted == ApprovalRequested(total=40)
 
     def when_the_thread_has_a_checkpoint():
-        def it_refuses_events_and_names_a_new_thread_id(seed, call):
-            graph = graph_of(send_receipt, reducers=[_references()])
-            graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
-
-            with pytest.raises(ValueError, match="new thread_id") as excinfo:
-                seed(graph, {"events": [PaymentTaken(reference="pay-2")]})
-
-            assert str(excinfo.value).startswith(call)
-            assert "send the events through a run" in str(excinfo.value)
-            assert _references_of(graph) == ["pay-1"]
-
         def it_writes_a_reducer_value(seed, call):
             graph = graph_of(send_receipt, reducers=[_references()])
             graph.invoke(PaymentTaken(reference="pay-1"), config=_CONFIG)
@@ -185,21 +173,12 @@ def describe_pre_seed():
             }
 
             with pytest.raises(ValueError, match="Drop checkpoint_id") as excinfo:
-                seed(graph, {"events": [PaymentTaken(reference="pay-2")]}, config)
+                seed(graph, {"references": ["pay-2"]}, config)
 
             assert str(excinfo.value).startswith(call)
             assert graph.compiled.get_state(_CONFIG).config == head
 
     def when_a_failed_run_left_a_step_to_run():
-        def it_refuses_events_and_names_abandon(seed, call):
-            graph = _failed_graph()
-
-            with pytest.raises(ValueError, match="step to run") as excinfo:
-                seed(graph, {"events": [PaymentTaken(reference="pay-9")]})
-
-            assert str(excinfo.value).startswith(call)
-            assert "abandon(config, require_interrupt=False)" in str(excinfo.value)
-
         def it_refuses_the_call_until_the_thread_is_abandoned(seed, call):
             graph = _failed_graph()
 
@@ -215,33 +194,10 @@ def describe_pre_seed():
             assert graph.get_state(_CONFIG).events.latest(StockReserved)
 
     def when_values_hold_events():
-        def it_folds_them_into_the_reducers(seed, call):
+        def it_refuses_the_call_and_names_the_history_of_a_TestThread(seed, call):
             graph = graph_of(send_receipt, reducers=[_references()])
 
-            seed(graph, {"events": [PaymentTaken(reference="pay-0")]})
-
-            assert _references_of(graph) == ["pay-0"]
-
-        def it_runs_no_handler_and_leaves_nothing_to_dispatch(seed, call):
-            graph = graph_of(send_receipt, reducers=[_references()])
-
-            seed(graph, {"events": [PaymentTaken(reference="pay-0")]})
-            log = graph.invoke(StockReserved(), config=_CONFIG)
-
-            assert not log.has(ReceiptSent)
-            assert _references_of(graph) == ["pay-0"]
-
-        def it_gives_each_event_no_cause(seed, call):
-            graph = graph_of(send_receipt)
-
-            seed(graph, {"events": [PaymentTaken(), StockReserved()]})
-
-            assert graph.get_state(_CONFIG).events.causes == (None, None)
-
-        def when_values_also_name_the_reducer():
-            def it_writes_the_value_of_the_reducer_name(seed, call):
-                graph = graph_of(send_receipt, reducers=[_references()])
-
+            with pytest.raises(ValueError) as excinfo:
                 seed(
                     graph,
                     {
@@ -250,4 +206,6 @@ def describe_pre_seed():
                     },
                 )
 
-                assert _references_of(graph) == ["pay-9"]
+            assert str(excinfo.value).startswith(f"{call} writes only reducer values")
+            assert "TestThread.start(graph, history=[...])" in str(excinfo.value)
+            assert not graph.compiled.get_state(_CONFIG).values
