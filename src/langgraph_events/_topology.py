@@ -913,6 +913,7 @@ class EventTopology:
         channel.
 
         Raises:
+            TypeError: An element of the list is not a ``str``.
             ValueError: A name in the list is not a reducer or a
                 :class:`Derived` of the graph. The message names the nearest
                 valid name, when one is close, and the valid names.

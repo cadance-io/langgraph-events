@@ -136,12 +136,20 @@ class ReducerRegistry:
 
         ``True`` selects every name in registration order. ``False`` or
         ``[]`` selects none. A list selects its names in its order. Raises
-        ``ValueError`` for a name that is not a reducer or a ``Derived``.
+        ``TypeError`` for an element that is not a ``str``, then ``ValueError``
+        for a name that is not a reducer or a ``Derived``.
         """
         if include_reducers is True:
             return ReducerSelection(tuple(self.readables), self.readables)
         if not include_reducers:
             return ReducerSelection((), self.readables)
+        for element in include_reducers:
+            if not isinstance(element, str):
+                raise TypeError(
+                    f"include_reducers must hold only str names, got "
+                    f"{element!r} of type {type(element).__name__}. Pass the "
+                    f"name of a reducer or a Derived as a str."
+                )
         unknown = [
             n for n in dict.fromkeys(include_reducers) if n not in self.readables
         ]
@@ -154,7 +162,7 @@ class ReducerRegistry:
                     f"{name!r} (did you mean {near[0]!r}?)" if near else repr(name)
                 )
             raise ValueError(
-                f"include_reducers names unknown name(s): {', '.join(named)}. A "
+                f"include_reducers has unknown name(s): {', '.join(named)}. A "
                 f"name must be a reducer or a Derived of the graph. Correct the "
                 f"name or register it. Valid names: {', '.join(valid) or 'none'}."
             )

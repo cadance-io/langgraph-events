@@ -1384,6 +1384,8 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context
@@ -1439,6 +1441,8 @@ class EventGraph:
 
         Raises:
             TypeError: *pause_on* is a class, or has no callable ``is_set``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
         """
         kwargs["context"] = context
         self._require_checkpointer("stream_resume")
@@ -1556,6 +1560,8 @@ class EventGraph:
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
                 ``is_set``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
         """
         kwargs["context"] = context
         self._require_checkpointer("astream_resume")
@@ -1630,6 +1636,8 @@ class EventGraph:
         Raises:
             TypeError: *pause_on* or *stop_on* is a class, or has no callable
                 ``is_set``.
+            ValueError: A name in *include_reducers* is not a reducer or a
+                ``Derived`` of the graph. It comes before the paused-thread check.
             ThreadPausedError: The thread has an open interrupt.
         """
         kwargs["context"] = context

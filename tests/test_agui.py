@@ -2079,7 +2079,7 @@ def describe_AGUIAdapter():
         def when_include_reducers_list_excludes_messages():
             @pytest.mark.asyncio
             async def it_auto_adds_messages():
-                """include_reducers=['other'] auto-adds 'messages'."""
+                """include_reducers=[] auto-adds 'messages'."""
 
                 events = await _emit(
                     AIMessage(content="list-fix"),
@@ -2092,7 +2092,9 @@ def describe_AGUIAdapter():
         def when_include_reducers_names_an_unknown_name():
             def it_raises_at_construction():
                 graph = _graph(reply)
-                with pytest.raises(ValueError, match=r"unknown name\(s\): 'mesages'"):
+                with pytest.raises(
+                    ValueError, match=r"has unknown name\(s\): 'mesages'"
+                ):
                     _adapter(
                         graph, seed_factory=_ask("hi"), include_reducers=["mesages"]
                     )
@@ -2105,6 +2107,16 @@ def describe_AGUIAdapter():
                 graph = _graph(reply)
                 with pytest.raises(TypeError, match="include_reducers"):
                     _adapter(graph, seed_factory=_ask("hi"), include_reducers=42)
+
+            @pytest.mark.parametrize(
+                ("element", "type_name"), [(None, "NoneType"), (1, "int")]
+            )
+            def it_rejects_an_element_that_is_not_a_str(element, type_name):
+                graph = _graph(reply)
+                with pytest.raises(
+                    TypeError, match=rf"got {element!r} of type {type_name}\."
+                ):
+                    _adapter(graph, seed_factory=_ask("hi"), include_reducers=[element])
 
             def it_rejects_a_callable():
                 """Bare callables aren't a supported include_reducers shape —
