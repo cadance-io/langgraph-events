@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-15
+
 ### Breaking
 
 Each row is one breaking change.
@@ -2863,7 +2865,8 @@ stale pending state. Any completed sibling write from a fanned-out superstep sur
 - BDD-style test suite with pytest-describe
 - CI workflow (lint, typecheck, test)
 
-[Unreleased]: https://github.com/cadance-io/langgraph-events/compare/v0.60.0...HEAD
+[Unreleased]: https://github.com/cadance-io/langgraph-events/compare/v0.61.0...HEAD
+[0.61.0]: https://github.com/cadance-io/langgraph-events/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/cadance-io/langgraph-events/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/cadance-io/langgraph-events/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/cadance-io/langgraph-events/compare/v0.57.0...v0.58.0
