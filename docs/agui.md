@@ -110,7 +110,7 @@ Outside the chain, the adapter also emits:
 | Value | Behaviour |
 |---|---|
 | `True` (default) | Each user reducer and each [`Derived`](reducers.md#derived), in registration order |
-| `list[str]` | Allow-list only (e.g. `["focus", "scene"]`). A list can name a `Derived` |
+| `list[str]` | Allow-list only (e.g. `["focus", "scene"]`). A list can name a `Derived`. An unknown name raises `ValueError` when you build the adapter |
 | `False` | No user reducers (`MessagesSnapshot` is still sent) |
 
 The value applies to outbound state and to the inbound `RunAgentInput.state` echo, so a client cannot inject a key you keep internal. Every framework channel, and the `messages` key, is stripped first, whatever `include_reducers` holds. The allow-list also gates **which reducers `EventGraph` computes during streaming**. A `Derived` value is computed on the server, so the adapter drops a `Derived` key from the inbound client state. Each selected value reads the empty default of its reducer while its channel is unset. On a thread with no checkpoint, `connect()` and `snapshot()` send these defaults, and each `Derived` computed from them. The `fn` of a selected `Derived` must accept these defaults. If it raises, the replay ends with `RUN_ERROR`. For redaction or value transformation, write a custom `EventMapper`.

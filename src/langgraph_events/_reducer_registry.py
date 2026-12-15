@@ -1,6 +1,7 @@
 """The reducers and ``Derived`` values of a graph, and the values a stream shows."""
 
 import dataclasses
+import difflib
 import functools
 import types
 from typing import TYPE_CHECKING, Any
@@ -8,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from langgraph_events._inputs import bind_derived
 from langgraph_events._internal import _BASE_FIELDS
 from langgraph_events._reducer import BaseReducer, Derived, StateRead
-from langgraph_events._warn import warn_user
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -135,20 +135,30 @@ class ReducerRegistry:
         """The values that *include_reducers* selects.
 
         ``True`` selects every name in registration order. ``False`` or
-        ``[]`` selects none. A list selects its known names in its order.
-        An unknown name gets a warning and is skipped.
+        ``[]`` selects none. A list selects its names in its order. Raises
+        ``ValueError`` for a name that is not a reducer or a ``Derived``.
         """
         if include_reducers is True:
             return ReducerSelection(tuple(self.readables), self.readables)
         if not include_reducers:
             return ReducerSelection((), self.readables)
-        unknown = set(include_reducers) - self.readables.keys()
+        unknown = [
+            n for n in dict.fromkeys(include_reducers) if n not in self.readables
+        ]
         if unknown:
-            warn_user(
-                f"Unknown reducer name(s) {unknown} in include_reducers; "
-                f"available: {set(self.readables)}",
+            valid = sorted(self.readables)
+            named = []
+            for name in unknown:
+                near = difflib.get_close_matches(name, valid, n=1)
+                named.append(
+                    f"{name!r} (did you mean {near[0]!r}?)" if near else repr(name)
+                )
+            raise ValueError(
+                f"include_reducers names unknown name(s): {', '.join(named)}. A "
+                f"name must be a reducer or a Derived of the graph. Correct the "
+                f"name or register it. Valid names: {', '.join(valid) or 'none'}."
             )
-        names = tuple(n for n in include_reducers if n in self.readables)
+        names = tuple(include_reducers)
         return ReducerSelection(names, self.readables)
 
 

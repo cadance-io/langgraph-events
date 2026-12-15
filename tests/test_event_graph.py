@@ -2647,45 +2647,32 @@ def describe_EventGraph():
                 assert all(isinstance(f, StreamFrame) for f in frames)
                 assert "data_items" in frames[0].reducers
 
-        def when_include_reducers_partial_overlap():
+        def when_include_reducers_names_an_unknown_name():
 
-            def it_includes_only_valid_reducer_names():
+            def it_raises_before_the_first_frame():
                 graph = _echo_graph(reducers=[_data_reducer()])
-                frames = list(
-                    graph.stream_events(
-                        Started(data="x"),
-                        include_reducers=["data_items", "nonexistent"],
-                    )
+                frames = graph.stream_events(
+                    Started(data="x"),
+                    include_reducers=["data_items", "nonexistent"],
                 )
-                assert all(isinstance(f, StreamFrame) for f in frames)
-                # Only the valid reducer appears in snapshots
-                assert "data_items" in frames[0].reducers
-                assert "nonexistent" not in frames[0].reducers
+                with pytest.raises(ValueError) as info:
+                    next(frames)
 
-        def when_include_reducers_unknown_name():
+                assert str(info.value) == (
+                    "include_reducers names unknown name(s): 'nonexistent'. A "
+                    "name must be a reducer or a Derived of the graph. Correct "
+                    "the name or register it. Valid names: data_items."
+                )
 
-            def it_warns_about_unknown_reducer_names():
+            def it_names_the_nearest_valid_name():
                 graph = _echo_graph(reducers=[_data_reducer()])
-                with pytest.warns(
-                    UserWarning,
-                    match="Unknown reducer name.*nonexistent",
-                ):
+                with pytest.raises(ValueError, match="did you mean 'data_items'"):
                     list(
                         graph.stream_events(
                             Started(data="x"),
-                            include_reducers=["nonexistent"],
+                            include_reducers=["data_itme"],
                         )
                     )
-
-            def it_falls_back_to_bare_events():
-                graph = _echo_graph(reducers=[_data_reducer()])
-                frames = list(
-                    graph.stream_events(
-                        Started(data="x"),
-                        include_reducers=["nonexistent"],
-                    )
-                )
-                assert all(isinstance(f, Event) for f in frames)
 
         def when_include_reducers_false():
 

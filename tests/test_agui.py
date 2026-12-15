@@ -2084,10 +2084,18 @@ def describe_AGUIAdapter():
                 events = await _emit(
                     AIMessage(content="list-fix"),
                     seed_factory=_ask("hi"),
-                    include_reducers=["nonexistent"],
+                    include_reducers=[],
                 )
                 snapshots = _of_type(events, EventType.MESSAGES_SNAPSHOT)
                 assert len(snapshots) >= 1
+
+        def when_include_reducers_names_an_unknown_name():
+            def it_raises_at_construction():
+                graph = _graph(reply)
+                with pytest.raises(ValueError, match=r"unknown name\(s\): 'mesages'"):
+                    _adapter(
+                        graph, seed_factory=_ask("hi"), include_reducers=["mesages"]
+                    )
 
         def when_include_reducers_is_malformed():
             def it_raises_typeerror_at_construction():
