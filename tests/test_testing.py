@@ -1,6 +1,7 @@
 """Tests for the runs of a ``TestThread``: what each call starts, and how it ends."""
 
 import asyncio
+import time
 from contextlib import suppress
 
 import pytest
@@ -48,7 +49,11 @@ from langgraph_events import (
     Reducer,
     Resumed,
     RetryPolicy,
+    RunPausedOnSignal,
     Scatter,
+    ThreadPausedError,
+    Unresumable,
+    UnresumableError,
     aemit_custom,
     emit_custom,
     on,
@@ -67,7 +72,7 @@ def describe_TestThread():
                 paid = PaymentTaken(reference="r1")
                 assert list(thread.log) == [paid, ReceiptSent(text="Paid: r1")]
                 assert thread.log.causes == (None, Cause(paid, "send_receipt"))
-                assert thread.open_question is None
+                assert thread.open_questions == ()
 
         def when_no_handler_matches():
             async def it_keeps_the_event():
@@ -215,14 +220,14 @@ def describe_TestThread():
                     await thread.send([OrderPlaced()])  # type: ignore[arg-type]
 
         def when_a_question_is_open():
-            async def it_refuses_and_keeps_the_question():
+            async def it_raises_the_error_of_the_graph_and_keeps_the_question():
                 thread = await TestThread.start(shop())
                 await thread.send(OrderPlaced(total=40))
 
-                with pytest.raises(RuntimeError, match=r"answer\(\)"):
+                with pytest.raises(ThreadPausedError):
                     await thread.send(OrderPlaced(total=50))
 
-                assert thread.open_question == ApprovalRequested(total=40)
+                assert thread.open_questions == (ApprovalRequested(total=40),)
                 assert names(thread) == ["OrderPlaced"]
 
     def describe_answer():
@@ -231,7 +236,7 @@ def describe_TestThread():
                 thread = await TestThread.start(shop())
 
                 await thread.send(OrderPlaced(total=40))
-                assert thread.open_question == ApprovalRequested(total=40)
+                assert thread.open_questions == (ApprovalRequested(total=40),)
                 await thread.answer(Approved(by="ann"))
 
                 asked = ApprovalRequested(total=40)
@@ -291,11 +296,11 @@ def describe_TestThread():
                 thread = await TestThread.start(graph_of(split, ask))
 
                 await thread.send(OrderPlaced())
-                assert thread.open_question == CountRequested(sku="a")
+                assert thread.open_questions == (CountRequested(sku="a"),)
                 await thread.answer(CountGiven(count=1))
-                assert thread.open_question == CountRequested(sku="b")
+                assert thread.open_questions == (CountRequested(sku="b"),)
                 await thread.answer(CountGiven(count=2))
-                assert thread.open_question is None
+                assert thread.open_questions == ()
                 assert asked == ["a", "a", "b", "a", "b"]
 
                 assert [e.count for e in thread.log.filter(CountGiven)] == [1, 2]
@@ -333,18 +338,28 @@ def describe_TestThread():
 
                 await thread.send(OrderPlaced(total=3))
                 await thread.answer(Approved())
-                assert thread.open_question == AddressRequested()
+                assert thread.open_questions == (AddressRequested(),)
                 await thread.answer(AddressGiven(street="Main"))
-                assert thread.open_question is None
+                assert thread.open_questions == ()
 
                 assert thread.log.count(Resumed) == 2
 
         def when_no_question_is_open():
-            async def it_refuses():
+            async def it_raises_the_error_of_the_graph():
                 thread = await TestThread.start(shop())
 
-                with pytest.raises(RuntimeError, match=r"send\(\)"):
+                with pytest.raises(UnresumableError):
                     await thread.answer(Approved())
+
+            def when_the_graph_halts_on_an_unresumable_answer():
+                async def it_stores_Unresumable_in_the_log():
+                    thread = await TestThread.start(shop(on_unresumable="halt"))
+
+                    await thread.answer(Approved())
+
+                    assert thread.log.latest(Unresumable) == Unresumable(
+                        resume_value="Approved"
+                    )
 
         def when_the_value_is_no_event():
             async def it_refuses():
@@ -354,7 +369,32 @@ def describe_TestThread():
                 with pytest.raises(TypeError, match="must be an Event"):
                     await thread.answer("yes")  # type: ignore[arg-type]
 
-                assert thread.open_question == ApprovalRequested()
+                assert thread.open_questions == (ApprovalRequested(),)
+
+    def describe_the_signals_of_a_run():
+        def when_send_gets_a_deadline_in_the_past():
+            async def it_ends_on_RunPausedOnDeadline():
+                thread = await TestThread.start(shop())
+
+                await thread.send(PaymentTaken(), deadline=time.monotonic() - 1)
+
+                assert names(thread) == [
+                    "PaymentTaken",
+                    "ReceiptSent",
+                    "RunPausedOnDeadline",
+                ]
+
+        def when_answer_gets_a_pause_signal_that_is_set():
+            async def it_ends_on_RunPausedOnSignal():
+                signal = asyncio.Event()
+                signal.set()
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced(total=40))
+
+                await thread.answer(Approved(), pause_on=signal)
+
+                assert thread.log.latest(RunPausedOnSignal) is not None
+                assert not thread.log.has(ReceiptSent)
 
     def describe_a_run_that_is_active():
         async def it_refuses_a_second_send_or_answer():
@@ -385,97 +425,136 @@ def describe_TestThread():
                 "ReceiptSent",
             ]
 
-    def describe_open_question():
+    def describe_open_questions():
         def when_two_handlers_ask_in_one_round():
             def _two_questions() -> EventGraph:
                 @on(OrderPlaced)
                 def ask_address(event: OrderPlaced) -> AddressRequested:
                     return AddressRequested()
 
-                return graph_of(ask_approval, ask_address)
+                @on(Approved)
+                def ship(event: Approved) -> StockReserved:
+                    return StockReserved()
 
-            async def it_refuses_at_the_end_of_the_run():
+                @on(AddressGiven)
+                def note(event: AddressGiven) -> InvoiceDrafted:
+                    return InvoiceDrafted()
+
+                return graph_of(ask_approval, ask_address, ship, note)
+
+            async def it_holds_both():
                 thread = await TestThread.start(_two_questions())
 
-                with pytest.raises(NotImplementedError, match="2 questions are open"):
+                await thread.send(OrderPlaced())
+
+                assert sorted(thread.open_questions, key=repr) == [
+                    AddressRequested(),
+                    ApprovalRequested(),
+                ]
+
+            def when_the_answer_names_no_question():
+                async def it_raises_the_error_of_langgraph():
+                    thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
-            async def it_refuses_a_later_send_before_it_runs():
-                thread = await TestThread.start(_two_questions())
-                with suppress(NotImplementedError):
+                    with pytest.raises(RuntimeError, match="multiple pending"):
+                        await thread.answer(Approved())
+
+            def when_each_answer_names_its_question():
+                async def it_runs_the_handlers_after_the_last_answer():
+                    thread = await TestThread.start(_two_questions())
+                    await thread.send(OrderPlaced())
+                    _, approval = sorted(thread.open_questions, key=repr)
+
+                    await thread.answer(Approved(), question=approval)
+                    (address,) = thread.open_questions
+                    assert address == AddressRequested()
+                    assert not thread.log.has(StockReserved)
+                    await thread.answer(AddressGiven(street="Main"), question=address)
+
+                    assert thread.open_questions == ()
+                    assert thread.log.has(StockReserved)
+                    assert thread.log.has(InvoiceDrafted)
+                    assert thread.log.count(Resumed) == 2
+
+            def when_the_question_is_not_open():
+                async def it_refuses_and_names_the_open_questions():
+                    thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
-                with pytest.raises(
-                    NotImplementedError, match="2 questions are open"
-                ) as raised:
-                    await thread.send(PaymentTaken())
+                    with pytest.raises(ValueError, match="not one of the open"):
+                        await thread.answer(Approved(), question=ApprovalRequested())
 
-                assert raised.value.__context__ is None
+                    assert len(thread.open_questions) == 2
 
-            async def it_raises_the_error_of_a_handler_in_the_same_round():
+                def when_it_comes_from_an_earlier_read():
+                    async def it_refuses():
+                        thread = await TestThread.start(_two_questions())
+                        await thread.send(OrderPlaced())
+                        _, approval = sorted(thread.open_questions, key=repr)
+                        await thread.answer(Approved(), question=approval)
+
+                        with pytest.raises(ValueError, match="not one of the open"):
+                            await thread.answer(Approved(), question=approval)
+
+        def when_a_handler_raises_in_the_round_of_a_refused_question():
+            async def it_adds_the_refusal_to_the_error_of_the_handler():
                 @on(OrderPlaced)
-                def ask_address(event: OrderPlaced) -> AddressRequested:
-                    return AddressRequested()
+                def ask(event: OrderPlaced) -> Approved:
+                    return Approved(by=interrupt("who?"))
 
                 @on(OrderPlaced)
                 def charge(event: OrderPlaced) -> PaymentTaken:
                     raise CardDeclinedError("no funds")
 
-                thread = await TestThread.start(
-                    graph_of(ask_approval, ask_address, charge)
-                )
+                thread = await TestThread.start(graph_of(ask, charge))
 
                 with pytest.raises(CardDeclinedError, match="no funds") as raised:
                     await thread.send(OrderPlaced())
 
-                assert any("2 questions are open" in n for n in raised.value.__notes__)
+                assert any("Return an Interrupted" in n for n in raised.value.__notes__)
 
-            def when_the_read_after_the_error_fails():
-                async def it_raises_the_error_of_the_handler(monkeypatch):
-                    async def lost(*args: object) -> None:
-                        raise ConnectionError("store down")
+        def when_the_read_after_an_error_fails():
+            async def it_raises_the_error_of_the_handler(monkeypatch):
+                async def lost(*args: object) -> None:
+                    raise ConnectionError("store down")
 
-                    @on(OrderPlaced)
-                    def charge(event: OrderPlaced) -> PaymentTaken:
-                        monkeypatch.setattr(graph.compiled, "aget_state", lost)
-                        raise CardDeclinedError("no funds")
+                @on(OrderPlaced)
+                def charge(event: OrderPlaced) -> PaymentTaken:
+                    monkeypatch.setattr(graph.compiled, "aget_state", lost)
+                    raise CardDeclinedError("no funds")
 
-                    graph = graph_of(charge)
-                    thread = await TestThread.start(graph)
+                graph = graph_of(charge)
+                thread = await TestThread.start(graph)
 
-                    with pytest.raises(CardDeclinedError, match="no funds") as raised:
-                        await thread.send(OrderPlaced())
+                with pytest.raises(CardDeclinedError, match="no funds") as raised:
+                    await thread.send(OrderPlaced())
 
-                    assert any("store down" in n for n in raised.value.__notes__)
+                assert any("store down" in n for n in raised.value.__notes__)
 
-        def when_an_answer_opens_two_questions():
+        def when_an_answer_opens_a_refused_question():
             async def _answered() -> TestThread:
                 @on(Approved)
-                def ask_address(event: Approved) -> AddressRequested:
-                    return AddressRequested()
+                def ask_who(event: Approved) -> PaymentTaken:
+                    return PaymentTaken(reference=interrupt("who?"))
 
-                @on(Approved)
-                def ask_count(event: Approved) -> CountRequested:
-                    return CountRequested(sku="a")
-
-                graph = graph_of(ask_approval, ask_address, ask_count)
-                thread = await TestThread.start(graph)
+                thread = await TestThread.start(graph_of(ask_approval, ask_who))
                 await thread.send(OrderPlaced(total=5))
-                with pytest.raises(NotImplementedError, match="2 questions are open"):
+                with pytest.raises(NotImplementedError, match="Return an Interrupted"):
                     await thread.answer(Approved())
                 return thread
 
             async def it_keeps_the_question_and_the_log_of_one_moment():
                 thread = await _answered()
 
-                assert thread.open_question == ApprovalRequested(total=5)
+                assert thread.open_questions == (ApprovalRequested(total=5),)
                 assert names(thread) == ["OrderPlaced"]
 
             async def it_refuses_a_later_answer_before_it_runs():
                 thread = await _answered()
 
                 with pytest.raises(
-                    NotImplementedError, match="2 questions are open"
+                    NotImplementedError, match="Return an Interrupted"
                 ) as raised:
                     await thread.answer(Approved())
 
@@ -492,6 +571,22 @@ def describe_TestThread():
                 with pytest.raises(NotImplementedError, match="Return an Interrupted"):
                     await thread.send(OrderPlaced())
 
+            async def it_refuses_a_later_send_before_it_runs():
+                @on(OrderPlaced)
+                def ask(event: OrderPlaced) -> Approved:
+                    return Approved(by=interrupt("who?"))
+
+                thread = await TestThread.start(graph_of(ask, send_receipt))
+                with suppress(NotImplementedError):
+                    await thread.send(OrderPlaced())
+
+                with pytest.raises(
+                    NotImplementedError, match="Return an Interrupted"
+                ) as raised:
+                    await thread.send(PaymentTaken())
+
+                assert raised.value.__context__ is None
+
             async def it_gives_each_answer_to_its_call():
                 @on(OrderPlaced)
                 def ask(event: OrderPlaced) -> CountGiven:
@@ -503,7 +598,7 @@ def describe_TestThread():
 
                 await thread.send(OrderPlaced())
                 await thread.answer(CountGiven(count=5))
-                assert thread.open_question == CountRequested(sku="b")
+                assert thread.open_questions == (CountRequested(sku="b"),)
                 await thread.answer(CountGiven(count=2))
 
                 assert list(thread.log)[1:] == [CountGiven(count=3)]
@@ -520,7 +615,7 @@ def describe_TestThread():
 
                     await thread.send(OrderPlaced())
 
-                    assert thread.open_question == CountRequested(sku="b")
+                    assert thread.open_questions == (CountRequested(sku="b"),)
 
         def when_a_nested_langgraph_graph_asks():
             def _nested(*nodes: str, asks_first: bool = False) -> EventGraph:
@@ -659,7 +754,7 @@ def describe_TestThread():
 
                     with pytest.raises(CardDeclinedError):
                         await thread.send(OrderPlaced())
-                    assert thread.open_question == ApprovalRequested()
+                    assert thread.open_questions == (ApprovalRequested(),)
                     await thread.answer(Approved())
 
                     assert names(thread) == [
@@ -727,7 +822,7 @@ def describe_TestThread():
                     await thread.send(OrderPlaced())
                     with pytest.raises(CardDeclinedError):
                         await thread.answer(Approved(by="ann"))
-                    assert thread.open_question == ApprovalRequested()
+                    assert thread.open_questions == (ApprovalRequested(),)
                     await thread.answer(Approved(by="bob"))
 
                     assert [e.by for e in thread.log.filter(Approved)] == ["bob"]

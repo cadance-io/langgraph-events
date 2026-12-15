@@ -34,7 +34,7 @@ def describe_TestThread():
             history = [NoteAdded(payload=lambda: None)]
 
             with pytest.raises(TypeError, match="serializable"):
-                await TestThread.start(graph_of(echo_note), history=history)
+                await TestThread.start(graph_of(send_receipt), history=history)
 
         async def it_shows_loaded_copies_to_the_test_and_to_a_resumed_handler():
             """The default serde loads an exception as its text."""
@@ -55,7 +55,9 @@ def describe_TestThread():
             thread = await TestThread.start(graph_of(ask, reply, reducers=[notes]))
 
             await thread.send(NoteAdded(payload=ValueError("sent")))
-            assert thread.open_question == NoteRequested(payload="ValueError('asked')")
+            assert thread.open_questions == (
+                NoteRequested(payload="ValueError('asked')"),
+            )
             assert thread.state == {"notes": ["ValueError('replied')"]}
             await thread.answer(ItemNoted(payload=ValueError("answered")))
 

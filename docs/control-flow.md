@@ -464,6 +464,13 @@ def backoff(event: HandlerRaised, exception: RateLimitError) -> Question.Ask:
 - An unhandled raise propagates and crashes the run. A handler of `HandlerRaised` can itself declare `raises=` to escalate.
 - Use `HandlerRaised.source_event`, not `event`, for the triggering event. This avoids a kwarg collision.
 
+A run on LangGraph is not fully deterministic in these points:
+
+- The end of a failed round. When a handler raises, LangGraph cancels its siblings. It does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
+- The log after a cancel of a round that runs two or more handlers. LangGraph does not wait until the checkpointer stored a `Cancelled`, so the log can miss it.
+- Which error a round raises when two handlers raise. LangGraph can raise either one.
+- When the error of an unsavable value comes. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
+
 ## Retries
 
 Declare `retry=RetryPolicy(...)` alongside `raises=`, as a class attribute on a `Command` or via `retry=` on `@on(...)`. The library calls the handler again in place with exponential backoff. `HandlerRaised` fires only when the budget is spent, or when the run's `deadline=` or `pause_on=` cuts the backoff short. So a handler of `HandlerRaised` is an escalation handler.
