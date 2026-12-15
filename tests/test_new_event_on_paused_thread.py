@@ -345,32 +345,3 @@ def describe_stream_resume():
             def it_refuses_the_resume(resume, configurable, error, match):
                 with pytest.raises(error, match=match):
                     resume(_paused(ask_address), {"configurable": configurable})
-
-
-def describe_pre_seed():
-    def when_the_thread_waits_for_an_answer():
-        @pytest.mark.parametrize(
-            "pre_seed",
-            [
-                lambda graph: graph.pre_seed(_CONFIG, {"events": [_NOTE]}),
-                lambda graph: asyncio.run(
-                    graph.apre_seed(_CONFIG, {"events": [_NOTE]})
-                ),
-            ],
-            ids=["pre_seed", "apre_seed"],
-        )
-        def it_refuses_and_keeps_the_question_and_the_finished_result(pre_seed):
-            graph = _paused(ask_address, reserve_stock)
-            with pytest.raises(ThreadPausedError):
-                pre_seed(graph)
-            state = graph.get_state(_CONFIG)
-            assert _names(graph) == ["OrderPlaced", "StockReserved"]
-            assert state.interrupted == AddressRequested(order_id="A1")
-
-    def when_the_question_was_answered():
-        def it_writes_the_events():
-            graph = _paused(ask_address, reserve_stock)
-            graph.resume(AddressGiven(street="Elm"), config=_CONFIG)
-            graph.pre_seed(_CONFIG, {"events": [_NOTE]})
-            assert _names(graph)[-1] == "NoteAdded"
-            assert "StockReserved" in _names(graph)

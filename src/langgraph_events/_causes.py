@@ -41,7 +41,8 @@ def pad_causes(update: StateDict, entry: CauseEntry) -> StateDict:
 
     Every writer to ``events`` outside a handler call goes through here. The
     router, the ``Cancelled`` path and ``abandon()`` pass ``FRAMEWORK``.
-    ``pre_seed()`` passes ``None``, because its events come from outside.
+    The ``history=`` of ``TestThread.start()`` passes ``None``, because its
+    events come from outside.
     Without the padding, ``causes`` falls behind ``events``, and each older
     cause reads one position late.
     """

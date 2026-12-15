@@ -2,6 +2,7 @@
 
 import dataclasses
 import uuid
+from dataclasses import field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
@@ -81,10 +82,48 @@ class Counted(IntegrationEvent):
 
 class ApprovalRequested(Interrupted):
     draft: str = ""
+    total: float = 0
 
 
 class ReviewApproved(IntegrationEvent):
     """Resume value that answers an ``ApprovalRequested``."""
+
+
+class OrderPlaced(IntegrationEvent):
+    total: float = 0
+    items: list[str] = field(default_factory=list)
+
+
+class StockReserved(IntegrationEvent):
+    pass
+
+
+class InvoiceDrafted(IntegrationEvent):
+    pass
+
+
+class Approved(IntegrationEvent):
+    by: str = ""
+
+
+class PaymentTaken(IntegrationEvent):
+    reference: str = ""
+
+
+class ReceiptSent(IntegrationEvent):
+    text: str = ""
+
+
+class AddressGiven(IntegrationEvent):
+    street: str
+
+
+class NoteAdded(IntegrationEvent):
+    payload: Any = None
+
+
+class AddressRequested(Interrupted):
+    pass
 
 
 @on(Started)

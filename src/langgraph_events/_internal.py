@@ -253,6 +253,16 @@ def make_router_node(
 _RECORDS_ONLY = (HandlerAbandonedOnSignal, HandlerCutOnSignal)
 
 
+def router_dispatches(event: Event) -> bool:
+    """Whether a router round can give *event* to a handler.
+
+    A ``Halted`` sends the round to END. A ``HandlerAbandonedOnSignal`` and a
+    ``HandlerCutOnSignal`` stay in the log only. Only the seed round gives
+    these two to a handler.
+    """
+    return not isinstance(event, (Halted, *_RECORDS_ONLY))
+
+
 def _dispatchable(state: StateDict) -> list[tuple[int, Event]]:
     """The pending events that a handler can take, each with its log index.
 
@@ -272,7 +282,7 @@ def _dispatchable(state: StateDict) -> list[tuple[int, Event]]:
     return [
         (base + k, e)
         for k, e in enumerate(pending)
-        if not (routed and isinstance(e, _RECORDS_ONLY))
+        if not routed or router_dispatches(e)
     ]
 
 
