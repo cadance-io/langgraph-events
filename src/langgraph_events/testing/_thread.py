@@ -6,13 +6,13 @@ from contextlib import asynccontextmanager
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
-from langgraph.checkpoint.base import BaseCheckpointSaver
-
+from langgraph_events._causes import pad_causes
 from langgraph_events._event import Event, Halted, Interrupted, Resumed
 from langgraph_events._graph import (
     ThreadPausedError,
     UnresumableError,
     named_interrupts,
+    require_checkpointer,
 )
 from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
@@ -102,12 +102,7 @@ class TestThread:
             )
             _refuse_history_event(graph, index, event)
         context = graph.topology.require_context(context)
-        checkpointer = graph.compiled.checkpointer
-        if not isinstance(checkpointer, BaseCheckpointSaver):
-            raise ValueError(
-                "A TestThread needs a graph with a checkpointer. Build it with "
-                "EventGraph(..., checkpointer=InMemorySaver())."
-            )
+        checkpointer = require_checkpointer(graph, "TestThread.start")
         if thread_id is None:
             thread_id = uuid.uuid4().hex
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
@@ -117,7 +112,9 @@ class TestThread:
                 f"TestThread is a new thread. Pass another thread_id=, or build the "
                 f"graph with a new checkpointer."
             )
-        await graph.apre_seed(config, _history_update(graph, history))
+        await graph.compiled.aupdate_state(
+            config, _history_update(graph, history), as_node="__seed__"
+        )
         thread = object.__new__(cls)
         thread._graph = graph
         thread._config = config
@@ -383,11 +380,12 @@ def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:
 def _history_update(graph: EventGraph, history: Sequence[Event]) -> StateDict:
     """The channel update after which *history* has happened.
 
-    It is the update of the seed node for *history*, with no event left to
-    dispatch.
+    The seed node folds *history* into the reducers, with no handler run. The
+    update leaves no event to dispatch, so LangGraph schedules no step. Each
+    event gets a ``None`` cause.
     """
     seeded = make_seed_node(dict(graph.topology.reducers))({"events": history})
-    return {**seeded, "events": history, "_pending": []}
+    return pad_causes({**seeded, "events": history, "_pending": []}, None)
 
 
 def _require_event(what: str, value: object, next_step: str) -> None:

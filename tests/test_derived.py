@@ -285,22 +285,6 @@ def describe_Derived():
                 {"stage": "placed"},
             ]
 
-        def it_refuses_to_pre_seed_the_value():
-            graph = EventGraph(
-                [report], reducers=[placed, shipped, stage], checkpointer=MemorySaver()
-            )
-
-            with pytest.raises(ValueError, match=r"Derived name\(s\) \['stage'\]"):
-                graph.pre_seed(_config("t3"), {"stage": "shipped"})
-
-        async def it_refuses_to_apre_seed_the_value():
-            graph = EventGraph(
-                [report], reducers=[placed, shipped, stage], checkpointer=MemorySaver()
-            )
-
-            with pytest.raises(ValueError, match=r"Derived name\(s\) \['stage'\]"):
-                await graph.apre_seed(_config("t7"), {"stage": "shipped"})
-
         def it_shows_the_value_in_a_sync_resume_stream():
             graph = EventGraph(
                 [ask, answered],

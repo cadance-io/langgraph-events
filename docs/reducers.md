@@ -251,7 +251,7 @@ graph = EventGraph([retry], reducers=[attempts, limit, remaining])
 - **Kinds of input.** A parameter annotated with `EventLog` receives the `EventLog` of the state, with its causes. The parameter name does not matter. For a `functools.partial` or a callable object, the annotations are read from the wrapped function or from `__call__`. Each other parameter name names a stored reducer or another `Derived`. Another `Derived` gives its computed value. `Derived` values must not read each other in a cycle.
 - **A return annotation.** The framework checks the annotation of each reader against the return annotation of `fn`, so `fn` must have one. A lambda cannot have one, so use a `def`, a `functools.partial` of one, or a callable object. A lambda cannot annotate a parameter either, so a lambda parameter named `log` would name a reducer called `log`, not the `EventLog`. Each annotation must resolve at run time. An `EventLog` import under `TYPE_CHECKING` does not resolve.
 - **Once per state read.** One state read computes each `Derived` once, also when several values read it. A handler injection, a stream frame, an AG-UI snapshot and `reflect(log).state()` are each one state read. Nothing is kept across reads. So `fn` runs again in the next read, and an input that reads the log scans the log again. Keep `fn` cheap, or memoize it yourself.
-- **Not stored.** The value is never written to the checkpoint. It cannot drift from its inputs, and a new `Derived` needs no backfill on an existing thread. `pre_seed()` and `apre_seed()` refuse a `Derived` name with `ValueError`.
+- **Not stored.** The value is never written to the checkpoint. It cannot drift from its inputs, and a new `Derived` needs no backfill on an existing thread. [`pre_seed()`](testing.md#a-state-that-no-event-gives) and `apre_seed()` refuse a `Derived` name with `ValueError`.
 - **Registration.** Pass it in `reducers=[...]`, or declare it as a `Namespace` class attribute. On a namespace, `name` and `namespace` auto-fill, as on a reducer. An input can be any registered stored reducer or `Derived`. The namespace places the value in the structure views only.
 - **Names.** `topology.reducer_names` and `topology.reducers` hold the stored reducers only. `topology.injectable_names` holds every name a handler can read: each stored reducer and each `Derived`. `topology.derived` maps each `Derived` by its name.
 - **Required values.** As on a `ScalarReducer` parameter, a non-`None` handler annotation opts into [`ReducerNotSetError`](#scalar-reducer-required), and a handler default is the value for `None`. The message asks you to make the `Derived` return a non-`None` value, to give the parameter a default, or to permit `None`.
@@ -362,17 +362,49 @@ See [Conversation Agent](patterns.md#conversation-agui) and [Supervisor](pattern
 
 ## Pre-seeding
 
-Seed state via events, so the log stays the single source of truth. For external state injection outside the event path (a migration, a test fixture), use `pre_seed`:
+Seed state via events, so the log stays the single source of truth. To load a value that exists outside the thread, send an event that the reducer folds:
 
 ```python
-...
-graph.pre_seed(config, {"my_reducer": value})  # or: await graph.apre_seed(...)
-graph.invoke(SeedEvent(), config=config)
+from langgraph.checkpoint.memory import InMemorySaver
+
+from langgraph_events import EventGraph, FoldReducer, IntegrationEvent, on
+
+
+class BalanceImported(IntegrationEvent):
+    amount: float
+
+
+class DepositMade(IntegrationEvent):
+    amount: float
+
+
+class BalanceReported(IntegrationEvent):
+    amount: float
+
+
+balance = FoldReducer[float, BalanceImported | DepositMade](
+    name="balance",
+    event_type=BalanceImported | DepositMade,
+    default_factory=float,
+    fold=lambda total, event: total + event.amount,
+)
+
+
+@on(DepositMade)
+def report(event: DepositMade, balance: float) -> BalanceReported:
+    return BalanceReported(amount=balance)
+
+
+graph = EventGraph([report], reducers=[balance], checkpointer=InMemorySaver())
+config = {"configurable": {"thread_id": "account-1"}}
+
+log = graph.invoke(
+    [BalanceImported(amount=100), DepositMade(amount=20)], config=config
+)
+assert log.latest(BalanceReported) == BalanceReported(amount=120)
 ```
 
-On a thread with an open interrupt, `pre_seed()` and `apre_seed()` raise `ThreadPausedError`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
-
-A pre-seeded value bypasses the event log. `log.filter()` does not reflect it.
+The log then shows where the value comes from. A test can write a reducer value with no event. See [A state that no event gives](testing.md#a-state-that-no-event-gives).
 
 ## Recovering from projection changes { #replay_reducer }
 

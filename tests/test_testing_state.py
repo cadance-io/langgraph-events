@@ -613,6 +613,23 @@ def describe_TestThread():
                     f"Start history= from the events before the halt."
                 )
 
+            async def it_refuses_before_a_fold_reads_it():
+                def fold(state: int, event: MaxRoundsExceeded) -> int:
+                    raise AssertionError(event)
+
+                halts = FoldReducer[int, MaxRoundsExceeded](
+                    name="halts",
+                    event_type=MaxRoundsExceeded,
+                    default_factory=int,
+                    fold=fold,
+                )
+
+                with pytest.raises(ValueError, match="a Halted"):
+                    await TestThread.start(
+                        graph_of(send_receipt, reducers=[halts]),
+                        history=[MaxRoundsExceeded(rounds=3)],
+                    )
+
         def when_an_event_is_a_Resumed():
             async def it_refuses_and_names_the_next_step():
                 resumed = Resumed(value=Approved(), interrupted=ApprovalRequested())

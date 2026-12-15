@@ -23,11 +23,7 @@ from conftest import (
     AddressRequested,
     ApprovalRequested,
     Approved,
-    CountGiven,
-    CountRequested,
     InvoiceDrafted,
-    ItemAdded,
-    ItemCounted,
     OrderPlaced,
     PaymentTaken,
     ReceiptSent,
@@ -44,6 +40,7 @@ from langgraph_events import (
     Event,
     EventGraph,
     EventLog,
+    IntegrationEvent,
     Interrupted,
     Namespace,
     Reducer,
@@ -58,6 +55,23 @@ from langgraph_events import (
     on,
 )
 from langgraph_events.testing import TestThread
+
+
+class ItemAdded(IntegrationEvent):
+    sku: str
+
+
+class ItemCounted(IntegrationEvent):
+    sku: str
+    count: int
+
+
+class CountGiven(IntegrationEvent):
+    count: int
+
+
+class CountRequested(Interrupted):
+    sku: str
 
 
 class Desk(Namespace):

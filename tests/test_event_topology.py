@@ -658,7 +658,11 @@ def describe_EventStore():
                 services=_mailer_services(),
                 checkpointer=saver,
             )
-            graph.pre_seed(_cfg("store-rewrite"), {"events": [_OldNote()]})
+            graph.compiled.update_state(
+                _cfg("store-rewrite"),
+                {"events": [_OldNote()], "causes": [None]},
+                as_node="__seed__",
+            )
 
             @migrate_from(_OldNote.__qualname__, in_module=_OldNote.__module__)
             class _NewNote(IntegrationEvent):

@@ -114,19 +114,6 @@ class ReceiptSent(IntegrationEvent):
     text: str = ""
 
 
-class ItemAdded(IntegrationEvent):
-    sku: str
-
-
-class ItemCounted(IntegrationEvent):
-    sku: str
-    count: int
-
-
-class CountGiven(IntegrationEvent):
-    count: int
-
-
 class AddressGiven(IntegrationEvent):
     street: str
 
@@ -135,20 +122,8 @@ class NoteAdded(IntegrationEvent):
     payload: Any = None
 
 
-class ItemNoted(IntegrationEvent):
-    payload: Any = None
-
-
 class AddressRequested(Interrupted):
     pass
-
-
-class CountRequested(Interrupted):
-    sku: str
-
-
-class NoteRequested(Interrupted):
-    payload: Any = None
 
 
 @on(Started)

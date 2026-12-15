@@ -254,6 +254,46 @@ A value in `history` that the serde cannot save makes `start()` raise.
 
 `history` opens no question. A thread waits only after a handler asked.
 
+## A state that no event gives
+
+A `TestThread` cannot start from a state that no event gives. Put an event that the reducer folds in `history=`. Or write the reducer values with `pre_seed()` into a raw graph thread, for example the thread of a test server.
+
+`pre_seed(graph, config, values)` writes reducer values into the stored thread of `config`, with no event. `apre_seed()` is the async version. Both need a graph with a checkpointer, and a config with a `thread_id`. Inside another LangChain run, a config with no `thread_id` writes the thread of that run. Inside a LangGraph node, the inherited config has a `checkpoint_ns`, so the call is refused.
+
+Each name of `values` is a stored reducer:
+
+```python
+from langgraph_events import Reducer
+from langgraph_events.testing import apre_seed
+
+references = Reducer[PaymentTaken, str](
+    name="references", event_type=PaymentTaken, fn=lambda event: [event.reference]
+)
+
+
+async def test_a_payment_keeps_the_stored_references():
+    graph = EventGraph(
+        [send_receipt], reducers=[references], checkpointer=InMemorySaver()
+    )
+    config = {"configurable": {"thread_id": "order-1"}}
+    await apre_seed(graph, config, {"references": ["pay-0"]})
+
+    await graph.ainvoke(PaymentTaken(reference="pay-1"), config=config)
+
+    stored = (await graph.compiled.aget_state(config)).values
+    assert stored["references"] == ["pay-0", "pay-1"]
+```
+
+Prefer `history=`. A `TestThread` is a new thread, so it does not start from a pre-seeded one. A pre-seeded value bypasses the event log, so `log.filter()` does not reflect it.
+
+- `events` in `values` raises `ValueError`. To start a test after events that already happened, pass them to `TestThread.start(graph, history=[...])`. A test that wrote `events` into a raw graph thread now writes, with `pre_seed()`, the reducer values that those events give.
+- `None` for a `ScalarReducer` whose default is not `None` raises `ValueError`, because the next run reads the default in place of `None`.
+- A name that is not a stored reducer raises `ValueError`. This includes a `Derived`, because the checkpoint does not store it.
+- A config that names no thread raises `ValueError`: no `thread_id` and no surrounding run, or a `checkpoint_ns`.
+- A config that names a `checkpoint_id` raises `ValueError`. Drop `checkpoint_id` from the config.
+- Each call raises `ValueError` when LangGraph still has a step to run on the thread, as after a failed run. Call `graph.event_store.abandon(config, require_interrupt=False)` first. The log keeps the events of the failed run.
+- A thread with an open interrupt raises `ThreadPausedError`. This check comes before the check of a step to run. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+
 ## The scope of a TestThread
 
 A `TestThread` is one kind of test among others:
@@ -274,7 +314,7 @@ A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. 
 
 An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
 
-`start()` writes the new thread and its `history` through `EventGraph.apre_seed()`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
+`start()` writes the new thread and its `history`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
 
 A test chooses how much of the application is real:
 

@@ -45,6 +45,7 @@ from langgraph_events import (
     ValueJudgment,
     on,
 )
+from langgraph_events._causes import pad_causes
 from langgraph_events.serde import NamespaceAwareSerde, backfill, migrate_from
 from langgraph_events.serde._jsonplus import scan_identities
 from langgraph_events.serde.migrations import Migration, TransformFields
@@ -887,8 +888,8 @@ def describe_rewrite_store():
                 pass
 
             saver.serde = NamespaceAwareSerde(events=(Started, _OldGate))
-            EventGraph([_completes], checkpointer=saver).pre_seed(
-                cfg, {"events": [_OldGate()]}
+            EventGraph([_completes], checkpointer=saver).compiled.update_state(
+                cfg, pad_causes({"events": [_OldGate()]}, None), as_node="__seed__"
             )
             assert saver.get_tuple(cfg).parent_config is None
 
