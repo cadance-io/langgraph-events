@@ -604,8 +604,8 @@ def describe_TestThread():
                         ):
                             await thread.answer(Approved(), asked_by="ask_approval")
 
-        def when_a_Scatter_gives_one_event_to_each_of_two_asking_handlers():
-            async def it_keeps_one_name_for_each_after_one_answer():
+        def when_a_Scatter_gives_two_events_to_each_of_two_asking_handlers():
+            async def it_keeps_one_name_for_each_until_each_answer():
                 @on(OrderPlaced)
                 def split(event: OrderPlaced) -> Scatter[ItemAdded]:
                     return Scatter([ItemAdded(sku="a"), ItemAdded(sku="b")])
@@ -632,6 +632,22 @@ def describe_TestThread():
                     "ask_address": AddressRequested(),
                 }
 
+                await thread.answer(CountGiven(count=2), asked_by="ask_count")
+                assert thread.open_questions == {"ask_address": AddressRequested()}
+                await thread.answer(AddressGiven(street="a"), asked_by="ask_address")
+                assert thread.open_questions == {"ask_address": AddressRequested()}
+                await thread.answer(AddressGiven(street="b"), asked_by="ask_address")
+
+                assert thread.open_questions == {}
+                assert list(thread.log.filter(CountGiven)) == [
+                    CountGiven(count=1),
+                    CountGiven(count=2),
+                ]
+                assert list(thread.log.filter(AddressGiven)) == [
+                    AddressGiven(street="a"),
+                    AddressGiven(street="b"),
+                ]
+
         def when_a_namespace_Command_asks():
             async def it_names_the_question_by_the_qualname_of_the_Command():
                 graph = EventGraph.from_namespaces(Desk, checkpointer=InMemorySaver())
@@ -640,6 +656,20 @@ def describe_TestThread():
                 await thread.send(Desk.Ask())
 
                 assert thread.open_questions == {"Desk.Ask": Desk.Ask.Requested()}
+
+        def when_the_handler_has_a_node_name():
+            async def it_names_the_question_by_the_node_name():
+                @on(OrderPlaced, node_name="approval_v1")
+                def ask(event: OrderPlaced) -> ApprovalRequested:
+                    return ApprovalRequested(total=event.total)
+
+                thread = await TestThread.start(graph_of(ask))
+
+                await thread.send(OrderPlaced(total=1))
+
+                assert thread.open_questions == {
+                    "approval_v1": ApprovalRequested(total=1)
+                }
 
         def when_one_handler_is_in_the_graph_two_times():
             async def it_suffixes_the_name_of_the_second():

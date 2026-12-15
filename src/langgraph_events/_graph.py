@@ -237,7 +237,7 @@ def _snapshot_interrupts(snapshot: StateSnapshot) -> list[Interrupt]:
     Reads ``StateSnapshot.tasks[].interrupts``. A task with no interrupt
     holds an empty tuple.
     """
-    return [i for task in snapshot.tasks for i in task.interrupts]
+    return [i for _, i in named_interrupts(snapshot)]
 
 
 def _coerce_snapshot_data(data: object) -> dict[str, Any]:

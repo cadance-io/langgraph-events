@@ -133,7 +133,7 @@ async def test_an_approved_order_is_paid():
 
 On this page, a question is the `Interrupted` that LangGraph calls an interrupt. A thread with an open question is paused.
 
-The key of `open_questions` is the node name of the handler: its function name. A handler that the graph holds two times gets `_2` the second time. An inline `Command` handler has the qualname of its `Command`, for example `Order.Place`.
+The key of `open_questions` is the node name of the handler: its function name, or the `node_name=` of `@on`. A handler that the graph holds two times gets `_2` the second time. An inline `Command` handler has the qualname of its `Command`, for example `Order.Place`.
 
 ### What a TestThread refuses
 
