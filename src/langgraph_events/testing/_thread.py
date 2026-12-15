@@ -291,8 +291,9 @@ class TestThread:
 
         It is a read-only mapping, empty when no question is open. Pass a key
         as ``answer(asked_by=...)``. The node name of a handler is its
-        function name. The second registration of one function gets ``_2``.
-        An inline ``Command`` handler has the qualname of its ``Command``.
+        function name, or the ``node_name=`` of ``@on``. The second
+        registration of one function gets ``_2``. An inline ``Command`` handler
+        has the qualname of its ``Command``.
         """
         return self._questions
 
