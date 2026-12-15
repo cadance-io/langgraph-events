@@ -3,19 +3,25 @@
 import copy
 import uuid
 from contextlib import asynccontextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from langgraph_events._event import Event, Halted, Interrupted, Resumed
+from langgraph_events._graph import (
+    ThreadPausedError,
+    UnresumableError,
+    named_interrupts,
+)
 from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Sequence
+    from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.types import Interrupt
+    from langgraph.types import Interrupt, StateSnapshot
 
     from langgraph_events._event_log import EventLog
     from langgraph_events._graph import EventGraph
@@ -33,7 +39,9 @@ class TestThread:
 
         thread = await TestThread.start(graph)
         await thread.send(OrderPlaced(total=40))
-        assert thread.open_questions == (ApprovalRequested(total=40),)
+        assert thread.open_questions == {
+            "ask_approval": ApprovalRequested(total=40)
+        }
         await thread.answer(Approved())
         assert thread.log.has(ReceiptSent)
     """
@@ -46,7 +54,8 @@ class TestThread:
     _active: bool
     _values: dict[str, Any]
     _log: EventLog
-    _questions: dict[str, Interrupted]
+    _questions: MappingProxyType[str, Interrupted]
+    _interrupt_ids: dict[str, str]
     _refusal: str | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -116,7 +125,6 @@ class TestThread:
         thread._context = context
         thread._active = False
         thread._refusal = None
-        thread._questions = {}
         await thread._read()
         return thread
 
@@ -132,15 +140,19 @@ class TestThread:
 
         It runs ``EventGraph.ainvoke()``, and passes *deadline*, *pause_on*
         and *stop_on* to it unchanged. While a question is open, the graph
-        raises ``ThreadPausedError``. Raises ``RuntimeError`` while a run of
-        the thread is active.
+        raises ``ThreadPausedError``, with a note that names the open
+        questions. Raises ``RuntimeError`` while a run of the thread is active.
         """
         _require_event(
             "the value of send()",
             event,
             "Build an event of the graph, and send one event at a time.",
         )
-        async with self._run("send()", event):
+        paused = (
+            f"Answer an open question first: thread.answer(event, asked_by=name), "
+            f"with a name of {list(self._questions)!r}."
+        )
+        async with self._run("send()", event, {ThreadPausedError: paused}):
             await self._graph.ainvoke(
                 event,
                 config=self._config,
@@ -154,7 +166,7 @@ class TestThread:
         self,
         event: Event,
         *,
-        question: Interrupted | None = None,
+        asked_by: str | None = None,
         deadline: float | None = None,
         pause_on: PauseSignal | None = None,
         stop_on: PauseSignal | None = None,
@@ -163,25 +175,32 @@ class TestThread:
         waits again or ends.
 
         It runs ``EventGraph.aresume()``, and passes *deadline*, *pause_on*
-        and *stop_on* to it unchanged. With no *question*, it resumes with
-        *event*. Then LangGraph refuses two or more open questions, and the
-        ``on_unresumable`` policy of the graph applies when no question is
-        open. With *question*, it answers that question by its interrupt id.
-        The handlers of the answers run after the last open question has its
-        answer. The handler that asked runs again from its start.
+        and *stop_on* to it unchanged. With no *asked_by*, it resumes with
+        *event*. Then LangGraph raises ``RuntimeError`` for two or more open
+        questions, and the ``on_unresumable`` policy of the graph applies when
+        no question is open. Each of these errors gets a note with the next
+        step. With *asked_by*, it answers the question of that handler node,
+        by its interrupt id. The handlers of the answers run after the last
+        open question has its answer. The handler that asked runs again from
+        its start.
 
-        Raises ``ValueError`` when *question* is not the same object as one
-        of :attr:`open_questions`, so an equal object is refused. Raises
-        ``RuntimeError`` while a run of the thread is active.
+        Raises ``ValueError`` when *asked_by* is not a key of
+        :attr:`open_questions`. Raises ``RuntimeError`` while a run of the
+        thread is active.
         """
         _require_event(
             "the value of answer()",
             event,
             "Build an event of the graph, and answer with one event.",
         )
-        async with self._run("answer()", event):
+        notes: dict[type[BaseException], str] = {
+            UnresumableError: "No question is open. Send the event with thread.send()."
+        }
+        if asked_by is None and len(self._questions) > 1:
+            notes[RuntimeError] = f"Pass asked_by=, one of: {list(self._questions)!r}."
+        async with self._run("answer()", event, notes):
             await self._graph.aresume(
-                self._answer(event, question),
+                self._answer(event, asked_by),
                 config=self._config,
                 context=self._context,
                 deadline=deadline,
@@ -189,28 +208,31 @@ class TestThread:
                 stop_on=stop_on,
             )
 
-    def _answer(
-        self, event: Event, question: Interrupted | None
-    ) -> Event | dict[str, Event]:
-        """The resume value that gives *event* to *question*."""
-        if question is None:
+    def _answer(self, event: Event, asked_by: str | None) -> Event | dict[str, Event]:
+        """The resume value that gives *event* to the question of *asked_by*."""
+        if asked_by is None:
             return event
-        for interrupt_id, open_question in self._questions.items():
-            if open_question is question:
-                return {interrupt_id: event}
-        raise ValueError(
-            f"answer() got question={question!r}, which is not one of the open "
-            f"questions: {self.open_questions!r}. Pass one of the objects of "
-            f"thread.open_questions."
-        )
+        if asked_by not in self._interrupt_ids:
+            raise ValueError(
+                f"answer() got asked_by={asked_by!r}, and no question of that "
+                f"handler is open. The open questions are of "
+                f"{list(self._questions)!r}. Pass one of these names."
+            )
+        return {self._interrupt_ids[asked_by]: event}
 
     @asynccontextmanager
-    async def _run(self, call: str, event: Event) -> AsyncIterator[None]:
+    async def _run(
+        self,
+        call: str,
+        event: Event,
+        notes: Mapping[type[BaseException], str],
+    ) -> AsyncIterator[None]:
         """Run the body as the one active run of the thread, then read the
         thread.
 
-        When the body raises, its error reaches the caller. A refusal or an
-        error of the read is added to it as a note.
+        When the body raises, its error reaches the caller. The note of
+        *notes* for the exact type of the error is added to it. A refusal or
+        an error of the read is added to it as a note too.
         """
         if self._refusal is not None:
             raise NotImplementedError(self._refusal)
@@ -224,6 +246,8 @@ class TestThread:
         try:
             yield
         except BaseException as error:
+            if type(error) in notes:
+                error.add_note(notes[type(error)])
             try:
                 await self._read()
             except NotImplementedError as refusal:
@@ -249,26 +273,28 @@ class TestThread:
         """
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
-            questions = _questions(snapshot.interrupts)
+            questions = _questions(snapshot)
         except NotImplementedError as refusal:
             self._refusal = str(refusal)
             raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
-        self._questions = {
-            interrupt_id: _held(self._questions.get(interrupt_id), question)
-            for interrupt_id, question in questions.items()
-        }
+        self._interrupt_ids = {name: pending.id for name, pending in questions.items()}
+        self._questions = MappingProxyType(
+            {name: pending.value for name, pending in questions.items()}
+        )
 
     @property
-    def open_questions(self) -> tuple[Interrupted, ...]:
-        """Each question that the thread waits on, in the order of LangGraph.
+    def open_questions(self) -> Mapping[str, Interrupted]:
+        """Each question that the thread waits on, by the node name of the
+        handler that asked, in the order of LangGraph.
 
-        It is empty when no question is open. Pass one of these objects as
-        ``answer(question=...)``. An object stays the same while its question
-        is open, also across a refused run.
+        It is a read-only mapping, empty when no question is open. Pass a key
+        as ``answer(asked_by=...)``. The node name of a handler is its
+        function name. The second registration of one function gets ``_2``.
+        An inline ``Command`` handler has the qualname of its ``Command``.
         """
-        return tuple(self._questions.values())
+        return self._questions
 
     @property
     def log(self) -> EventLog:
@@ -299,14 +325,14 @@ class TestThread:
         return selection.values({**self._values, **stored})
 
 
-def _questions(interrupts: Sequence[Interrupt]) -> dict[str, Interrupted]:
-    """Each open question of *interrupts*, by its interrupt id.
+def _questions(snapshot: StateSnapshot) -> dict[str, Interrupt]:
+    """Each open interrupt of *snapshot*, by the node name of its handler.
 
     Raises ``NotImplementedError`` for a question that is not an
-    ``Interrupted``.
+    ``Interrupted``, and for two open questions of one handler node.
     """
-    questions: dict[str, Interrupted] = {}
-    for pending in interrupts:
+    questions: dict[str, Interrupt] = {}
+    for name, pending in named_interrupts(snapshot):
         if not isinstance(pending.value, Interrupted):
             raise NotImplementedError(
                 f"A handler called langgraph.types.interrupt() with "
@@ -314,17 +340,16 @@ def _questions(interrupts: Sequence[Interrupt]) -> dict[str, Interrupted]:
                 f"event as a question. Return an Interrupted from the handler, "
                 f"or run EventGraph.resume()."
             )
-        questions[pending.id] = pending.value
+        if name in questions:
+            raise NotImplementedError(
+                f"The handler {name!r} has two or more open questions, for example "
+                f"from two nodes of a LangGraph graph that it runs. A TestThread "
+                f"names each question by its handler, so it supports one open "
+                f"question for each handler. Run EventGraph.resume() with the "
+                f"answers by interrupt id."
+            )
+        questions[name] = pending
     return questions
-
-
-def _held(held: Interrupted | None, question: Interrupted) -> Interrupted:
-    """The object that the test holds for *question*, when it equals it.
-
-    An interrupt id can stay while its question changes, for example at a
-    second ``interrupt()`` call of one handler.
-    """
-    return held if held is not None and held == question else question
 
 
 def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:

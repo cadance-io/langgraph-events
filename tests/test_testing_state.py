@@ -379,7 +379,9 @@ def describe_TestThread():
                         broken = False
                         with pytest.raises(RuntimeError):
                             await thread.send(ReceiptSent())
-                        assert thread.open_questions == (ApprovalRequested(),)
+                        assert thread.open_questions == {
+                            "ask_approval": ApprovalRequested()
+                        }
                         await thread.answer(Approved())
 
                         assert "ReceiptSent" not in names(thread)
@@ -439,8 +441,8 @@ def describe_TestThread():
 
             assert first.state == {"seen": ["OrderPlaced", "StockReserved"]}
             assert second.state == {"seen": ["OrderPlaced", "StockReserved"]}
-            assert first.open_questions == ()
-            assert second.open_questions == (ApprovalRequested(total=2),)
+            assert first.open_questions == {}
+            assert second.open_questions == {"ask_approval": ApprovalRequested(total=2)}
 
         async def it_shares_no_history_through_a_merge_that_changes_its_left_list():
             """LangGraph merges the seed a second time to route it."""
@@ -491,7 +493,7 @@ def describe_TestThread():
 
                 assert list(thread.log) == [OrderPlaced(total=40)]
                 assert thread.state == {"totals": [40], "sum": 140}
-                assert thread.open_questions == ()
+                assert thread.open_questions == {}
 
             async def it_gives_the_next_event_no_cause_from_it():
                 thread = await TestThread.start(

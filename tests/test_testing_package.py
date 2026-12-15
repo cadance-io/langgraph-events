@@ -55,9 +55,9 @@ def describe_TestThread():
             thread = await TestThread.start(graph_of(ask, reply, reducers=[notes]))
 
             await thread.send(NoteAdded(payload=ValueError("sent")))
-            assert thread.open_questions == (
-                NoteRequested(payload="ValueError('asked')"),
-            )
+            assert thread.open_questions == {
+                "ask": NoteRequested(payload="ValueError('asked')")
+            }
             assert thread.state == {"notes": ["ValueError('replied')"]}
             await thread.answer(ItemNoted(payload=ValueError("answered")))
 

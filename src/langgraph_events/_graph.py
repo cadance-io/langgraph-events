@@ -226,6 +226,12 @@ def _is_default_serde(serde: object) -> bool:
     return plain(serde) == plain(JsonPlusSerializer())
 
 
+def named_interrupts(snapshot: StateSnapshot) -> list[tuple[str, Interrupt]]:
+    """Each interrupt that *snapshot* holds pending, with the node name of its
+    task, in checkpoint task order."""
+    return [(task.name, i) for task in snapshot.tasks for i in task.interrupts]
+
+
 def _snapshot_interrupts(snapshot: StateSnapshot) -> list[Interrupt]:
     """Every interrupt that *snapshot* holds pending, in checkpoint task order.
 
@@ -685,9 +691,8 @@ class EventGraph:
             ValueError: *value* answers no open interrupt of *snapshot*.
         """
         answered = [
-            (task.name, pending)
-            for task in snapshot.tasks
-            for pending in task.interrupts
+            (name, pending)
+            for name, pending in named_interrupts(snapshot)
             if isinstance(value, Event) or pending.id in value
         ]
         if not answered:
