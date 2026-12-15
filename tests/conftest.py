@@ -13,7 +13,6 @@ from langgraph_events import (
     DomainEvent,
     Event,
     EventGraph,
-    Halted,
     IntegrationEvent,
     Interrupted,
     Namespace,
@@ -138,10 +137,6 @@ class NoteAdded(IntegrationEvent):
 
 class ItemNoted(IntegrationEvent):
     payload: Any = None
-
-
-class ShopClosed(Halted):
-    pass
 
 
 class AddressRequested(Interrupted):

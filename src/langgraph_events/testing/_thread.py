@@ -54,8 +54,7 @@ class TestThread:
     _active: bool
     _values: dict[str, Any]
     _log: EventLog
-    _questions: MappingProxyType[str, Interrupted]
-    _interrupt_ids: dict[str, str]
+    _questions: dict[str, Interrupt]
     _refusal: str | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -212,13 +211,13 @@ class TestThread:
         """The resume value that gives *event* to the question of *asked_by*."""
         if asked_by is None:
             return event
-        if asked_by not in self._interrupt_ids:
+        if asked_by not in self._questions:
             raise ValueError(
                 f"answer() got asked_by={asked_by!r}, and no question of that "
                 f"handler is open. The open questions are of "
                 f"{list(self._questions)!r}. Pass one of these names."
             )
-        return {self._interrupt_ids[asked_by]: event}
+        return {self._questions[asked_by].id: event}
 
     @asynccontextmanager
     async def _run(
@@ -279,10 +278,7 @@ class TestThread:
             raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
-        self._interrupt_ids = {name: pending.id for name, pending in questions.items()}
-        self._questions = MappingProxyType(
-            {name: pending.value for name, pending in questions.items()}
-        )
+        self._questions = questions
 
     @property
     def open_questions(self) -> Mapping[str, Interrupted]:
@@ -295,7 +291,9 @@ class TestThread:
         registration of one function gets ``_2``. An inline ``Command`` handler
         has the qualname of its ``Command``.
         """
-        return self._questions
+        return MappingProxyType(
+            {name: pending.value for name, pending in self._questions.items()}
+        )
 
     @property
     def log(self) -> EventLog:
@@ -364,9 +362,8 @@ def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:
         )
     if isinstance(event, Halted):
         raise ValueError(
-            f"history[{index}] is {event!r}, a Halted. A halt is terminal. It "
-            f"ends the run that gives it, and a MaxRoundsExceeded also ends each "
-            f"later run. Start history= from the events before it."
+            f"history[{index}] is {event!r}, a Halted. history= takes no Halted. "
+            f"Start history= from the events before the halt."
         )
     if isinstance(event, Resumed):
         raise ValueError(

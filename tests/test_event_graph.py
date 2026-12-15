@@ -883,6 +883,27 @@ def describe_EventGraph():
                 assert log.has(Halted)
                 assert not log.has(Ended)
 
+            async def it_takes_the_next_event_of_the_thread_after_a_halt():
+                @on(Started)
+                async def halter(event: Started) -> Halted:
+                    return Halted()
+
+                @on(Processed)
+                async def finish(event: Processed) -> Ended:
+                    return Ended(result=event.data)
+
+                graph = EventGraph([halter, finish], checkpointer=MemorySaver())
+                config = {"configurable": {"thread_id": "halted"}}
+                await graph.ainvoke(Started(data="go"), config=config)
+                log = await graph.ainvoke(Processed(data="next"), config=config)
+
+                assert [type(event) for event in log] == [
+                    Started,
+                    Halted,
+                    Processed,
+                    Ended,
+                ]
+
             async def it_injects_reducer_values():
                 reducer = _data_reducer()
 

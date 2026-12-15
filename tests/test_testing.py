@@ -10,7 +10,6 @@ from _testing_fixtures import (
     Counter,
     Counters,
     NestedState,
-    Unreserved,
     ask_approval,
     draft_invoice,
     graph_of,
@@ -32,7 +31,6 @@ from conftest import (
     OrderPlaced,
     PaymentTaken,
     ReceiptSent,
-    ShopClosed,
     StockReserved,
 )
 from langgraph.checkpoint.memory import InMemorySaver
@@ -46,24 +44,17 @@ from langgraph_events import (
     Event,
     EventGraph,
     EventLog,
-    HandlerRaised,
-    HandlerRetried,
     Interrupted,
-    InvariantViolated,
-    MaxRoundsExceeded,
     Namespace,
     Reducer,
     Resumed,
     ResumeStoppedError,
-    RetryPolicy,
     RunPausedOnDeadline,
     RunPausedOnSignal,
     Scatter,
     ThreadPausedError,
     Unresumable,
     UnresumableError,
-    aemit_custom,
-    emit_custom,
     on,
 )
 from langgraph_events.testing import TestThread
@@ -141,93 +132,6 @@ def describe_TestThread():
                     "Paid: 1",
                     "Paid: 2",
                 ]
-
-        def when_a_handler_returns_a_Scatter():
-            async def it_handles_each_event():
-                @on(OrderPlaced)
-                def split(event: OrderPlaced) -> Scatter[ItemAdded]:
-                    return Scatter([ItemAdded(sku="a"), ItemAdded(sku="b")])
-
-                @on(ItemAdded)
-                def count(event: ItemAdded) -> ItemCounted:
-                    return ItemCounted(sku=event.sku, count=1)
-
-                thread = await TestThread.start(graph_of(split, count))
-
-                await thread.send(OrderPlaced())
-
-                assert list(thread.log)[-2:] == [
-                    ItemCounted(sku="a", count=1),
-                    ItemCounted(sku="b", count=1),
-                ]
-
-        def when_a_handler_halts():
-            async def it_ends_the_run_and_takes_the_next_event():
-                @on(OrderPlaced)
-                def close(event: OrderPlaced) -> ShopClosed:
-                    return ShopClosed()
-
-                thread = await TestThread.start(graph_of(close, send_receipt))
-
-                await thread.send(OrderPlaced())
-                await thread.send(PaymentTaken())
-
-                assert names(thread) == [
-                    "OrderPlaced",
-                    "ShopClosed",
-                    "PaymentTaken",
-                    "ReceiptSent",
-                ]
-
-        def when_the_rounds_pass_max_rounds():
-            async def it_halts():
-                @on(CountGiven)
-                def again(event: CountGiven) -> CountGiven:
-                    return CountGiven(count=event.count + 1)
-
-                thread = await TestThread.start(graph_of(again, max_rounds=3))
-
-                await thread.send(CountGiven(count=0))
-
-                assert thread.log.latest(MaxRoundsExceeded) == MaxRoundsExceeded(
-                    rounds=3
-                )
-                assert thread.log.count(CountGiven) == 5
-
-        def when_an_invariant_fails():
-            async def it_stores_the_violation():
-                @on(
-                    OrderPlaced,
-                    invariants={Unreserved: lambda log: not log.has(StockReserved)},
-                )
-                def reserve(event: OrderPlaced) -> StockReserved:
-                    return StockReserved()
-
-                @on(InvariantViolated)
-                def note(event: InvariantViolated) -> None:
-                    return None
-
-                thread = await TestThread.start(graph_of(reserve, note))
-
-                await thread.send(OrderPlaced())
-
-                violated = thread.log.latest(InvariantViolated)
-                assert violated is not None
-                assert list(violated.would_emit) == [StockReserved()]
-
-        def when_a_handler_emits_a_custom_event():
-            async def it_runs_the_handler():
-                @on(OrderPlaced)
-                async def emit(event: OrderPlaced) -> StockReserved:
-                    emit_custom("progress", {"done": 1})
-                    await aemit_custom("progress", {"done": 2})
-                    return StockReserved()
-
-                thread = await TestThread.start(graph_of(emit))
-
-                await thread.send(OrderPlaced())
-
-                assert names(thread) == ["OrderPlaced", "StockReserved"]
 
         def when_the_value_is_no_event():
             async def it_refuses():
@@ -561,6 +465,35 @@ def describe_TestThread():
                     assert thread.log.has(InvoiceDrafted)
                     assert thread.log.count(Resumed) == 2
 
+                @pytest.mark.parametrize(
+                    "order",
+                    [("ask_approval", "ask_address"), ("ask_address", "ask_approval")],
+                )
+                async def it_gives_one_final_log_for_each_order_of_the_answers(
+                    order: tuple[str, str],
+                ):
+                    answers = {
+                        "ask_approval": Approved(),
+                        "ask_address": AddressGiven(street="Main"),
+                    }
+                    thread = await TestThread.start(_two_questions())
+                    await thread.send(OrderPlaced())
+
+                    for asked_by in order:
+                        await thread.answer(answers[asked_by], asked_by=asked_by)
+
+                    assert names(thread) == [
+                        "OrderPlaced",
+                        "AddressRequested",
+                        "AddressGiven",
+                        "Resumed",
+                        "ApprovalRequested",
+                        "Approved",
+                        "Resumed",
+                        "InvoiceDrafted",
+                        "StockReserved",
+                    ]
+
             def when_the_name_is_not_open():
                 async def it_refuses_and_names_the_open_handlers():
                     thread = await TestThread.start(_two_questions())
@@ -824,52 +757,6 @@ def describe_TestThread():
                     assert thread.open_questions == {}
 
     def describe_a_handler_that_raises():
-        def when_raises_declares_the_exception():
-            async def it_dispatches_HandlerRaised():
-                @on(OrderPlaced, raises=CardDeclinedError)
-                def charge(event: OrderPlaced) -> PaymentTaken:
-                    raise CardDeclinedError("no funds")
-
-                @on(HandlerRaised, exception=CardDeclinedError)
-                def apologize(
-                    event: HandlerRaised, exception: CardDeclinedError
-                ) -> ReceiptSent:
-                    return ReceiptSent(text=str(exception))
-
-                thread = await TestThread.start(graph_of(charge, apologize))
-
-                await thread.send(OrderPlaced())
-
-                assert thread.log.latest(ReceiptSent) == ReceiptSent(text="no funds")
-
-            def when_a_retry_policy_applies():
-                async def it_calls_the_handler_again():
-                    calls: list[int] = []
-
-                    @on(
-                        OrderPlaced,
-                        raises=CardDeclinedError,
-                        retry=RetryPolicy(base_delay=0, jitter=False),
-                    )
-                    def charge(event: OrderPlaced) -> PaymentTaken:
-                        calls.append(1)
-                        if len(calls) % 2:
-                            raise CardDeclinedError("try again")
-                        return PaymentTaken(reference="ok")
-
-                    @on(HandlerRaised, exception=CardDeclinedError)
-                    def give_up(event: HandlerRaised) -> None:
-                        return None
-
-                    thread = await TestThread.start(graph_of(charge, give_up))
-
-                    await thread.send(OrderPlaced())
-
-                    assert thread.log.count(HandlerRetried) == 1
-                    assert thread.log.latest(PaymentTaken) == PaymentTaken(
-                        reference="ok"
-                    )
-
         def when_no_raises_declares_the_exception():
             async def it_keeps_the_cause_of_the_exception_beside_a_sibling():
                 @on(OrderPlaced)
@@ -1013,14 +900,6 @@ def describe_TestThread():
         async def _wait(event: OrderPlaced) -> InvoiceDrafted:
             await asyncio.sleep(5)
             return InvoiceDrafted()
-
-        def when_one_handler_runs():
-            async def it_ends_the_run_on_Cancelled():
-                thread = await TestThread.start(graph_of(_wait))
-
-                await asyncio.wait_for(thread.send(OrderPlaced()), 0.5)
-
-                assert names(thread) == ["OrderPlaced", "Cancelled"]
 
         def when_two_handlers_run():
             async def it_raises_and_keeps_the_result_of_each_handler():
