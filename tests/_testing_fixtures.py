@@ -21,7 +21,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph_events import (
     EventGraph,
     EventLog,
-    Invariant,
     on,
 )
 
@@ -35,11 +34,6 @@ class CardDeclinedError(Exception):
 
 class NestedState(TypedDict):
     by: str
-
-
-@dataclass(frozen=True)
-class Unreserved(Invariant):
-    pass
 
 
 class Plain:

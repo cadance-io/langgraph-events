@@ -29,6 +29,13 @@ async def test_a_new_thread_waits_on_no_question():
     assert thread.open_questions == {}
 ```
 
+A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A terminal event that no handler takes issues this warning in any graph, the full graph of the application included. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
+
+```toml
+[tool.pytest.ini_options]
+filterwarnings = ["ignore::langgraph_events.OrphanedEventWarning"]
+```
+
 ## The example
 
 ```python
@@ -122,6 +129,10 @@ async def test_an_approved_order_is_paid():
     )
 ```
 
+### The members of a TestThread
+
+On this page, a question is the `Interrupted` that LangGraph calls an interrupt. A thread with an open question is paused.
+
 | Member | Gives |
 |---|---|
 | `await TestThread.start(graph)` | A new thread of the graph. It is the only way to make a `TestThread` |
@@ -131,74 +142,9 @@ async def test_an_approved_order_is_paid():
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
-On this page, a question is the `Interrupted` that LangGraph calls an interrupt. A thread with an open question is paused.
-
 The key of `open_questions` is the node name of the handler: its function name, or the `node_name=` of `@on`. A handler that the graph holds two times gets `_2` the second time. An inline `Command` handler has the qualname of its `Command`, for example `Order.Place`.
 
-### What a TestThread refuses
-
-A `TestThread` refuses these cases with an error that names the next step:
-
-- A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
-- A graph with no checkpointer. It raises `ValueError`.
-- A `thread_id` that the checkpointer already holds. It raises `ValueError`.
-- An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
-- `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
-- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
-- Two or more open questions of one handler node, for example from two nodes of a LangGraph graph that the handler runs. The run that opens them raises `NotImplementedError`.
-- A value that is not an `Event`.
-
-After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
-
-When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
-
-A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test. The error gets a note with the next step of a `TestThread`:
-
-- `send()` while a question is open raises `ThreadPausedError`. The note names the open keys: answer one with `thread.answer(event, asked_by=name)` first.
-- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. The note says that no question is open, so send the event with `thread.send()`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
-- `answer()` with no `asked_by=` while two or more questions are open raises the `RuntimeError` of LangGraph. The note names the open keys to pass as `asked_by=`.
-
-`deadline=`, `pause_on=` and `stop_on=` go to `ainvoke()` or `aresume()` unchanged. See [Soft-timeout](control-flow.md#soft-timeout-runpaused).
-
-`deadline` is an instant of `time.monotonic()`. The first round of a run always dispatches. So a `deadline` in the past ends the run after its first round, on `RunPausedOnDeadline`:
-
-```python
-import time
-
-from langgraph_events import RunPausedOnDeadline
-
-
-async def test_a_past_deadline_ends_the_run_after_its_first_round():
-    thread = await TestThread.start(
-        EventGraph([send_receipt], checkpointer=InMemorySaver())
-    )
-
-    await thread.send(PaymentTaken(reference="pay-1"), deadline=time.monotonic() - 1)
-
-    assert [type(event) for event in thread.log] == [
-        PaymentTaken,
-        ReceiptSent,
-        RunPausedOnDeadline,
-    ]
-```
-
-One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
-
-Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
-
-`thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, `start()` raises `ValueError`.
-
-### The log after an answer
-
-When a handler returns the question as an `Interrupted`, the log holds the question, the answer event and a `Resumed`, in this order. They join the log only when the node of the handler that asked finishes. The cause of the answer event and of the `Resumed` is the question, from the handler that asked.
-
-A handler can ask again in the same run, for example when a `Scatter` gives it two events. The log then holds none of these events until its last answer.
-
-The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
-
-When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
-
-### Two open questions
+## Two open questions
 
 When two handlers ask in one round, `open_questions` holds both. `answer(event)` with no `asked_by=` then raises the `RuntimeError` of LangGraph. Pass `asked_by=` with one key of `open_questions`. The answer then goes to the question of that handler by its interrupt id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
 
@@ -238,6 +184,18 @@ async def test_the_payment_waits_for_each_answer():
 
 A handler node has one open question at a time, because its first question stops it. A handler that asks again after its answer keeps its key. Two questions of one handler node, from a LangGraph graph that the handler runs, are refused. See [What a TestThread refuses](#what-a-testthread-refuses).
 
+### The log after an answer
+
+When a handler returns the question as an `Interrupted`, the log holds the question, the answer event and a `Resumed`, in this order. They join the log only when the node of the handler that asked finishes. The cause of the answer event and of the `Resumed` is the question, from the handler that asked.
+
+A handler can ask again in the same run, for example when a `Scatter` gives it two events. The log then holds none of these events until its last answer.
+
+The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
+
+When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
+
+While a question stays open, the log is provisional. The events of an earlier answer can move when a later answer finishes. The final order follows the node names of the handlers that asked, not the order of the answers. Assert the position of an event in the log only after the last answer.
+
 ## Read the state
 
 `thread.state` gives the value of each reducer by name:
@@ -256,34 +214,6 @@ async def test_the_totals_hold_each_order():
 
     assert thread.state["totals"] == [40]
 ```
-
-## What runs a test
-
-A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. The graph needs one, for example `EventGraph(checkpointer=InMemorySaver())`.
-
-An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
-
-`start()` writes the new thread and its `history`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
-
-A test chooses how much of the application is real:
-
-| Choice | Where | Example |
-|---|---|---|
-| The handlers | The first argument of `EventGraph` | `[take_payment]` for one handler, or each handler of the flow |
-| The services | `services=` of `EventGraph` | A fake `Payments`, or the real one |
-
-### A graph with part of the handlers
-
-A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
-
-```toml
-[tool.pytest.ini_options]
-filterwarnings = ["ignore::langgraph_events.OrphanedEventWarning"]
-```
-
-Keep the warning for the graph of the application. There it finds an event that no handler takes.
-
-When the merge function of a reducer raises, `log` and `state` can stay as they were before the run. That is a fact of LangGraph, not of a `TestThread`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
 
 ## Start in the middle
 
@@ -313,7 +243,7 @@ The `history` events come first in `thread.log`, in their order. Each one has th
 
 - An `Interrupted`. A question opens only when a handler asks.
 - A `Resumed`. It comes only from an answer.
-- A `Halted`, for example `MaxRoundsExceeded`, `Cancelled` or a subclass of your own. A halt is terminal. It ends the run that gives it, and a `MaxRoundsExceeded` also ends each later run. Start `history` from the events before it.
+- A `Halted`, for example `MaxRoundsExceeded`, `Cancelled` or a subclass of your own. `history` takes no `Halted`. Start `history` from the events before the halt.
 - An event that a handler of the test graph takes. The check calls `EventTopology.handlers_taking()`, so it matches as a router round does, field matchers included.
 
 The message names the index, the event, the handler when there is one, and the next step. For an event that a handler takes, the next step is to send it, so that the handler runs.
@@ -377,32 +307,95 @@ A `TestThread` is one kind of test among others:
 
 Build the test graph with the builder that production uses. Inject only what differs: the services, and the storage of the checkpointer.
 
-The serde of the checkpointer depends on the builder:
+### What runs a test
 
-| Builder | Serde of the checkpointer |
-|---|---|
-| `EventGraph(handlers, checkpointer=saver)` | The default serde of LangGraph. The builder keeps it |
-| `EventGraph.from_namespaces(..., checkpointer=saver)` | The `NamespaceAwareSerde` of the topology. The builder sets it |
+A `TestThread` runs the graph on LangGraph, with the checkpointer of the graph. The graph needs one, for example `EventGraph(checkpointer=InMemorySaver())`.
 
-With a plain `EventGraph`, set the serde of the topology before the first run:
+An `EventGraph` compiles its LangGraph graph once, at its first use, and keeps it. `TestThread.start()` is such a use, so the first thread of a graph compiles it. Each later thread of the same graph uses the same compiled graph. A test that builds its own graph thus compiles one graph.
+
+`start()` writes the new thread and its `history`, also with no `history`. It then reads the thread from LangGraph. Each `send()` and each `answer()` is one run of the graph, and the checkpointer saves each step of the run. After each run, the thread reads its state from LangGraph again, and keeps one copy of it. `state`, `log` and `open_questions` show only what LangGraph returned. `log` also shows a change in place that the test made after the read. `state` does not, because each read of `state` gives a new copy.
+
+A test chooses how much of the application is real:
+
+| Choice | Where | Example |
+|---|---|---|
+| The handlers | The first argument of `EventGraph` | `[take_payment]` for one handler, or each handler of the flow |
+| The services | `services=` of `EventGraph` | A fake `Payments`, or the real one |
+
+When the merge function of a reducer raises, `log` and `state` can stay as they were before the run. That is a fact of LangGraph, not of a `TestThread`. See [A new event on a paused thread](control-flow.md#a-new-event-on-a-paused-thread).
+
+### What a TestThread does not cover
+
+Keep other tests for these points:
+
+- A checkpoint that an older release stored. A `TestThread` runs on the checkpointer of the graph, with any saver, but it starts a new thread. See [Testing your migrations](event-migrations.md#testing-your-migrations).
+- The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere. See [AG-UI Adapter](agui.md).
+- A timeout. When `asyncio.timeout(...)` wraps `send()`, `ainvoke()` logs `Cancelled`. With one running handler, it raises no `TimeoutError`.
+
+A run on LangGraph is not fully deterministic in some points, also in a `TestThread`. See [Handler Exceptions](control-flow.md#handler-exceptions).
+
+## Reference
+
+### What a TestThread refuses
+
+A `TestThread` refuses these cases with an error that names the next step:
+
+- A direct call of `TestThread(...)`. It raises `TypeError`, and names `await TestThread.start(graph)`.
+- A graph with no checkpointer. It raises `ValueError`.
+- A `thread_id` that the checkpointer already holds. It raises `ValueError`.
+- An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
+- `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
+- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
+- Two or more open questions of one handler node, for example from two nodes of a LangGraph graph that the handler runs. The run that opens them raises `NotImplementedError`.
+- A value that is not an `Event`.
+
+After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+
+When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
+
+### Library errors and notes
+
+A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test. The error gets a note with the next step of a `TestThread`:
+
+- `send()` while a question is open raises `ThreadPausedError`. The note names the open keys: answer one with `thread.answer(event, asked_by=name)` first.
+- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. The note says that no question is open, so send the event with `thread.send()`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
+- `answer()` with no `asked_by=` while two or more questions are open raises the `RuntimeError` of LangGraph. The note names the open keys to pass as `asked_by=`.
+
+### The signals of a run
+
+`deadline=`, `pause_on=` and `stop_on=` go to `ainvoke()` or `aresume()` unchanged. See [Soft-timeout](control-flow.md#soft-timeout-runpaused).
+
+`deadline` is an instant of `time.monotonic()`. The first round of a run always dispatches. So a `deadline` in the past ends the run after its first round, on `RunPausedOnDeadline`:
 
 ```python
-async def test_the_receipt_loads_with_the_serde_of_the_topology():
-    saver = InMemorySaver()
-    graph = EventGraph([send_receipt], checkpointer=saver)
-    saver.serde = graph.topology.serde()
-    thread = await TestThread.start(graph)
+import time
 
-    await thread.send(PaymentTaken(reference="pay-1"))
+from langgraph_events import RunPausedOnDeadline
 
-    assert thread.log.latest(ReceiptSent) == ReceiptSent(text="Paid: pay-1")
+
+async def test_a_past_deadline_ends_the_run_after_its_first_round():
+    thread = await TestThread.start(
+        EventGraph([send_receipt], checkpointer=InMemorySaver())
+    )
+
+    await thread.send(PaymentTaken(reference="pay-1"), deadline=time.monotonic() - 1)
+
+    assert [type(event) for event in thread.log] == [
+        PaymentTaken,
+        ReceiptSent,
+        RunPausedOnDeadline,
+    ]
 ```
 
-The other examples on this page use a plain `InMemorySaver()`. Each one saves and loads in one release, and reads no data that an older release stored.
+### Concurrent runs
 
-WARNING: With the default serde of LangGraph, an unknown class loads as `None`, with no error. The test then passes on a value that production does not load. An application test must use the builder and the serde of production.
+One `send()` or `answer()` of a thread runs at a time. A second one raises `RuntimeError` while the first still runs.
 
-## What the checkpointer covers
+Each `TestThread` is a new thread. Two threads of one graph share no state. They share the services of the graph.
+
+`thread_id=` sets the `thread_id` in the config of each handler. Without it, each thread gets a new id. When the checkpointer already holds the thread, `start()` raises `ValueError`.
+
+### What the checkpointer covers
 
 A thread exists only as saved values between two runs. So a value that the serde of the checkpointer cannot save raises, and the test reads loaded copies.
 
@@ -431,12 +424,29 @@ A test that changes a value in place sees this:
 
 A merge function (`reducer=`) that changes its left value in place gets each write two times on LangGraph. Return a new value from it.
 
-## What a TestThread does not cover
+### The serde of the checkpointer
 
-Keep other tests for these points:
+The serde of the checkpointer depends on the builder:
 
-- A checkpoint that an older release stored. A `TestThread` runs on the checkpointer of the graph, with any saver, but it starts a new thread. See [Testing your migrations](event-migrations.md#testing-your-migrations).
-- The stream: `astream_events()`, its frames and the AG-UI adapter. A custom event goes nowhere. See [AG-UI Adapter](agui.md).
-- A timeout. When `asyncio.timeout(...)` wraps `send()`, `ainvoke()` logs `Cancelled`. With one running handler, it raises no `TimeoutError`.
+| Builder | Serde of the checkpointer |
+|---|---|
+| `EventGraph(handlers, checkpointer=saver)` | The default serde of LangGraph. The builder keeps it |
+| `EventGraph.from_namespaces(..., checkpointer=saver)` | The `NamespaceAwareSerde` of the topology. The builder sets it |
 
-A run on LangGraph is not fully deterministic in some points, also in a `TestThread`. See [Handler Exceptions](control-flow.md#handler-exceptions).
+With a plain `EventGraph`, set the serde of the topology before the first run:
+
+```python
+async def test_the_receipt_loads_with_the_serde_of_the_topology():
+    saver = InMemorySaver()
+    graph = EventGraph([send_receipt], checkpointer=saver)
+    saver.serde = graph.topology.serde()
+    thread = await TestThread.start(graph)
+
+    await thread.send(PaymentTaken(reference="pay-1"))
+
+    assert thread.log.latest(ReceiptSent) == ReceiptSent(text="Paid: pay-1")
+```
+
+The other examples on this page use a plain `InMemorySaver()`. Each one saves and loads in one release, and reads no data that an older release stored.
+
+WARNING: With the default serde of LangGraph, an unknown class loads as `None`, with no error. The test then passes on a value that production does not load. An application test must use the builder and the serde of production.

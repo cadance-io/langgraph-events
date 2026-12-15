@@ -609,9 +609,8 @@ def describe_TestThread():
                     )
 
                 assert str(raised.value) == (
-                    f"history[1] is {halt!r}, a Halted. A halt is terminal. It "
-                    f"ends the run that gives it, and a MaxRoundsExceeded also "
-                    f"ends each later run. Start history= from the events before it."
+                    f"history[1] is {halt!r}, a Halted. history= takes no Halted. "
+                    f"Start history= from the events before the halt."
                 )
 
             async def it_refuses_before_a_fold_reads_it():
