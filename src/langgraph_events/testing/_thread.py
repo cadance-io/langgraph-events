@@ -1,10 +1,10 @@
 """One thread of an ``EventGraph`` in a test."""
 
 import copy
+import inspect
 import uuid
 from contextlib import asynccontextmanager
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, overload
 
 from langgraph_events._causes import pad_causes
 from langgraph_events._event import Event, Halted, Interrupted, Resumed
@@ -18,7 +18,7 @@ from langgraph_events._internal import make_seed_node
 from langgraph_events._reducer import StateRead
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.types import Interrupt, StateSnapshot
@@ -39,9 +39,7 @@ class TestThread:
 
         thread = await TestThread.start(graph)
         await thread.send(OrderPlaced(total=40))
-        assert thread.open_questions == {
-            "ask_approval": ApprovalRequested(total=40)
-        }
+        assert thread.open_questions == (ApprovalRequested(total=40),)
         await thread.answer(Approved())
         assert thread.log.has(ReceiptSent)
     """
@@ -52,9 +50,10 @@ class TestThread:
     _config: RunnableConfig
     _context: object
     _active: bool
+    _stale: bool
     _values: dict[str, Any]
     _log: EventLog
-    _questions: dict[str, Interrupt]
+    _questions: tuple[Interrupt, ...]
     _refusal: str | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -120,6 +119,7 @@ class TestThread:
         thread._config = config
         thread._context = context
         thread._active = False
+        thread._stale = False
         thread._refusal = None
         await thread._read()
         return thread
@@ -144,11 +144,21 @@ class TestThread:
             event,
             "Build an event of the graph, and send one event at a time.",
         )
-        paused = (
-            f"Answer an open question first: thread.answer(event, asked_by=name), "
-            f"with a name of {list(self._questions)!r}."
-        )
-        async with self._run("send()", event, {ThreadPausedError: paused}):
+
+        def _paused_note() -> str:
+            if len(self._questions) == 1:
+                return (
+                    f"Answer the open question first with thread.answer(event). "
+                    f"Open questions: {self.open_questions!r}."
+                )
+            if len(self._questions) > 1:
+                return (
+                    f"Answer an open question first with thread.answer(event, to=...). "
+                    f"Open questions: {self.open_questions!r}."
+                )
+            return "Answer the open question first with thread.answer(event)."
+
+        async with self._run("send()", event, {ThreadPausedError: _paused_note}):
             await self._graph.ainvoke(
                 event,
                 config=self._config,
@@ -158,11 +168,36 @@ class TestThread:
                 stop_on=stop_on,
             )
 
+    @overload
     async def answer(
         self,
         event: Event,
         *,
-        asked_by: str | None = None,
+        to: None = None,
+        where: None = None,
+        deadline: float | None = None,
+        pause_on: PauseSignal | None = None,
+        stop_on: PauseSignal | None = None,
+    ) -> None: ...
+
+    @overload
+    async def answer[Q: Interrupted](
+        self,
+        event: Event,
+        *,
+        to: type[Q],
+        where: Callable[[Q], bool] | None = None,
+        deadline: float | None = None,
+        pause_on: PauseSignal | None = None,
+        stop_on: PauseSignal | None = None,
+    ) -> None: ...
+
+    async def answer[Q: Interrupted](
+        self,
+        event: Event,
+        *,
+        to: type[Q] | None = None,
+        where: Callable[[Q], bool] | None = None,
         deadline: float | None = None,
         pause_on: PauseSignal | None = None,
         stop_on: PauseSignal | None = None,
@@ -171,32 +206,50 @@ class TestThread:
         waits again or ends.
 
         It runs ``EventGraph.aresume()``, and passes *deadline*, *pause_on*
-        and *stop_on* to it unchanged. With no *asked_by*, it resumes with
-        *event*. Then LangGraph raises ``RuntimeError`` for two or more open
-        questions, and the ``on_unresumable`` policy of the graph applies when
-        no question is open. Each of these errors gets a note with the next
-        step. With *asked_by*, it answers the question of that handler node,
+        and *stop_on* to it unchanged. With no *to*, it resumes with *event*.
+        Then LangGraph raises ``RuntimeError`` for two or more open questions,
+        and the ``on_unresumable`` policy of the graph applies when no
+        question is open. Each of these errors gets a note with the next step.
+        With *to*, it matches open questions by ``isinstance(question, to)``,
+        narrows by *where* when given, and answers the one matching question
         by its interrupt id. The handlers of the answers run after the last
         open question has its answer. The handler that asked runs again from
         its start.
 
-        Raises ``ValueError`` when *asked_by* is not a key of
-        :attr:`open_questions`. Raises ``RuntimeError`` while a run of the
-        thread is active.
+        Raises ``TypeError`` when *event* is not an ``Event``, when *to* is
+        not an ``Interrupted`` subclass, or when *where* is not a synchronous
+        callable or returns an awaitable. Raises ``ValueError`` when *where*
+        is given without *to*, or when zero or two or more open questions
+        match, whatever the ``on_unresumable`` policy is. Raises
+        ``RuntimeError`` while a run of the thread is active.
         """
         _require_event(
             "the value of answer()",
             event,
             "Build an event of the graph, and answer with one event.",
         )
-        notes: dict[type[BaseException], str] = {
-            UnresumableError: "No question is open. Send the event with thread.send()."
+        _require_selector(to, where)
+
+        def _ambiguous_resume_note() -> str | None:
+            if to is None and len(self._questions) > 1:
+                return (
+                    f"Pass to= with the class of one open question. "
+                    f"Add where= when two questions share a class. "
+                    f"Open questions: {self.open_questions!r}."
+                )
+            return None
+
+        notes: dict[type[BaseException], Callable[[], str | None]] = {
+            UnresumableError: lambda: (
+                "No question is open. Send the event with thread.send()."
+            ),
+            RuntimeError: _ambiguous_resume_note,
         }
-        if asked_by is None and len(self._questions) > 1:
-            notes[RuntimeError] = f"Pass asked_by=, one of: {list(self._questions)!r}."
         async with self._run("answer()", event, notes):
+            if to is not None and self._stale:
+                await self._read()
             await self._graph.aresume(
-                self._answer(event, asked_by),
+                self._answer(event, to, where),
                 config=self._config,
                 context=self._context,
                 deadline=deadline,
@@ -204,31 +257,77 @@ class TestThread:
                 stop_on=stop_on,
             )
 
-    def _answer(self, event: Event, asked_by: str | None) -> Event | dict[str, Event]:
-        """The resume value that gives *event* to the question of *asked_by*."""
-        if asked_by is None:
+    def _answer[Q: Interrupted](
+        self,
+        event: Event,
+        to: type[Q] | None,
+        where: Callable[[Q], bool] | None,
+    ) -> Event | dict[str, Event]:
+        """The resume value that gives *event* to the selected open question."""
+        if to is None:
             return event
-        if asked_by not in self._questions:
+        if not self._questions:
             raise ValueError(
-                f"answer() got asked_by={asked_by!r}, and no question of that "
-                f"handler is open. The open questions are of "
-                f"{list(self._questions)!r}. Pass one of these names."
+                f"answer() got to={to.__qualname__}, and no question is open. "
+                f"Send the event with thread.send()."
             )
-        return {self._questions[asked_by].id: event}
+        typed = [
+            pending for pending in self._questions if isinstance(pending.value, to)
+        ]
+        if not typed:
+            raise ValueError(
+                f"answer() got to={to.__qualname__}, and no open question matches "
+                f"it. The open questions are: {self.open_questions!r}. Pass one of "
+                f"their classes as to=."
+            )
+        if where is None:
+            matches = typed
+        else:
+            matches = [
+                pending for pending in typed if _matches_where(where, pending.value)
+            ]
+            if not matches:
+                open_typed = tuple(pending.value for pending in typed)
+                raise ValueError(
+                    f"answer() got to={to.__qualname__} with where=, and no open "
+                    f"question matched where=. The open {to.__qualname__} questions "
+                    f"are: {open_typed!r}. Adjust where= to match one of them."
+                )
+        if len(matches) > 1:
+            matched_values = tuple(pending.value for pending in matches)
+            if where is None:
+                if len({type(pending.value) for pending in matches}) > 1:
+                    raise ValueError(
+                        f"answer() got to={to.__qualname__}, and {len(matches)} open "
+                        f"questions match it: {matched_values!r}. Pass a more specific "
+                        f"Interrupted subclass as to=, or pass where= to select one of "
+                        f"them."
+                    )
+                raise ValueError(
+                    f"answer() got to={to.__qualname__}, and {len(matches)} open "
+                    f"questions match it: {matched_values!r}. Pass where= to select "
+                    f"one of them."
+                )
+            raise ValueError(
+                f"answer() got to={to.__qualname__} with where=, and "
+                f"{len(matches)} open questions match it: {matched_values!r}. "
+                f"Narrow where= so that it matches one question."
+            )
+        return {matches[0].id: event}
 
     @asynccontextmanager
     async def _run(
         self,
         call: str,
         event: Event,
-        notes: Mapping[type[BaseException], str],
+        notes: Mapping[type[BaseException], Callable[[], str | None]],
     ) -> AsyncIterator[None]:
         """Run the body as the one active run of the thread, then read the
         thread.
 
-        When the body raises, its error reaches the caller. The note of
-        *notes* for the exact type of the error is added to it. A refusal or
-        an error of the read is added to it as a note too.
+        When the body raises, its error reaches the caller. The thread reads
+        first, then adds the note of *notes* for the exact type of the error.
+        A refusal or an error of the read is added to it as a note too.
         """
         if self._refusal is not None:
             raise NotImplementedError(self._refusal)
@@ -242,8 +341,6 @@ class TestThread:
         try:
             yield
         except BaseException as error:
-            if type(error) in notes:
-                error.add_note(notes[type(error)])
             try:
                 await self._read()
             except NotImplementedError as refusal:
@@ -252,6 +349,11 @@ class TestThread:
                 error.add_note(
                     f"The read of the thread after it failed: {read_error!r}"
                 )
+            note_for = notes.get(type(error))
+            if note_for is not None:
+                note = note_for()
+                if note is not None:
+                    error.add_note(note)
             raise
         else:
             await self._read()
@@ -267,6 +369,7 @@ class TestThread:
         refusal, the thread keeps its last read, and each later ``send()`` and
         ``answer()`` raises the same refusal.
         """
+        self._stale = True
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
             questions = _questions(snapshot)
@@ -276,21 +379,17 @@ class TestThread:
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
         self._questions = questions
+        self._stale = False
 
     @property
-    def open_questions(self) -> Mapping[str, Interrupted]:
-        """Each question that the thread waits on, by the node name of the
-        handler that asked, in the order of LangGraph.
+    def open_questions(self) -> tuple[Interrupted, ...]:
+        """Each question that the thread waits on, in the order of LangGraph.
 
-        It is a read-only mapping, empty when no question is open. Pass a key
-        as ``answer(asked_by=...)``. The node name of a handler is its
-        function name, or the ``node_name=`` of ``@on``. The second
-        registration of one function gets ``_2``. An inline ``Command`` handler
-        has the qualname of its ``Command``.
+        It is an empty tuple when no question is open. Pass a question class
+        as ``answer(event, to=...)``, and ``where=`` when two open questions
+        match that class.
         """
-        return MappingProxyType(
-            {name: pending.value for name, pending in self._questions.items()}
-        )
+        return tuple(pending.value for pending in self._questions)
 
     @property
     def log(self) -> EventLog:
@@ -321,14 +420,14 @@ class TestThread:
         return selection.values({**self._values, **stored})
 
 
-def _questions(snapshot: StateSnapshot) -> dict[str, Interrupt]:
-    """Each open interrupt of *snapshot*, by the node name of its handler.
+def _questions(snapshot: StateSnapshot) -> tuple[Interrupt, ...]:
+    """Each open interrupt of *snapshot*, in checkpoint task order.
 
     Raises ``NotImplementedError`` for a question that is not an
-    ``Interrupted``, and for two open questions of one handler node.
+    ``Interrupted``, and for two open questions that are equal.
     """
-    questions: dict[str, Interrupt] = {}
-    for name, pending in named_interrupts(snapshot):
+    questions: list[Interrupt] = []
+    for _, pending in named_interrupts(snapshot):
         if not isinstance(pending.value, Interrupted):
             raise NotImplementedError(
                 f"A handler called langgraph.types.interrupt() with "
@@ -336,16 +435,69 @@ def _questions(snapshot: StateSnapshot) -> dict[str, Interrupt]:
                 f"event as a question. Return an Interrupted from the handler, "
                 f"or run EventGraph.resume()."
             )
-        if name in questions:
+        if any(
+            type(seen.value) is type(pending.value) and seen.value == pending.value
+            for seen in questions
+        ):
             raise NotImplementedError(
-                f"The handler {name!r} has two or more open questions, for example "
-                f"from two nodes of a LangGraph graph that it runs. A TestThread "
-                f"names each question by its handler, so it supports one open "
-                f"question for each handler. Run EventGraph.resume() with the "
-                f"answers by interrupt id."
+                f"Two or more open questions are equal: {pending.value!r}. A "
+                f"TestThread selects a question by its event, so it cannot tell "
+                f"equal open questions apart. Give each question its own "
+                f"Interrupted subclass or a field that sets them apart, or run "
+                f"EventGraph.resume() with the answers by interrupt id."
             )
-        questions[name] = pending
-    return questions
+        questions.append(pending)
+    return tuple(questions)
+
+
+def _require_selector(to: object, where: object) -> None:
+    """Refuse an invalid ``to=`` or ``where=`` selector before a run."""
+    if to is None:
+        if where is not None:
+            raise ValueError(
+                "answer() got where= without to=. Pass to= with the Interrupted "
+                "class that where= checks."
+            )
+        return
+    if isinstance(to, Interrupted):
+        raise TypeError(
+            f"to= must be an Interrupted subclass, got an instance: {to!r}. "
+            f"Pass to={type(to).__qualname__}, and use where= to match a field."
+        )
+    if not (isinstance(to, type) and issubclass(to, Interrupted)):
+        got = (
+            to.__qualname__ if isinstance(to, type) else f"{type(to).__name__}: {to!r}"
+        )
+        raise TypeError(
+            f"to= must be an Interrupted subclass, got {got}. Pass an "
+            f"Interrupted class, for example to=ApprovalRequested."
+        )
+    if where is not None:
+        if not callable(where):
+            raise TypeError(
+                f"where= must be a callable that takes the question and returns a "
+                f"bool, got {type(where).__name__}: {where!r}. Pass a predicate, "
+                f"for example where=lambda q: q.sku == 'a'."
+            )
+        if inspect.iscoroutinefunction(where) or inspect.iscoroutinefunction(
+            where.__call__
+        ):
+            raise TypeError(
+                f"where= must be a synchronous callable, got async callable "
+                f"{where!r}. Pass a plain predicate function or lambda."
+            )
+
+
+def _matches_where[Q: Interrupted](where: Callable[[Q], bool], question: Q) -> bool:
+    result = where(question)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError(
+            "where= returned an awaitable. Pass a synchronous predicate "
+            "that returns a bool."
+        )
+    return bool(result)
 
 
 def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:

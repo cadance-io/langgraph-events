@@ -26,7 +26,7 @@ async def test_a_new_thread_waits_on_no_question():
     graph = EventGraph([send_receipt], checkpointer=InMemorySaver())
     thread = await TestThread.start(graph)
 
-    assert thread.open_questions == {}
+    assert thread.open_questions == ()
 ```
 
 A graph with part of the handlers can return an event that no handler of that graph takes. `EventGraph` then issues an `OrphanedEventWarning` when the test builds the graph. A terminal `IntegrationEvent` that no handler takes issues this warning in any graph, the full graph of the application included. A `Halted`, an `Interrupted` and the outcome of a command never issue it. A test can ignore this warning for the event that ends the behaviour. The event still joins the log, and the test can assert on it. To ignore the warning in the tests only, add this filter to the pytest configuration:
@@ -119,7 +119,7 @@ async def test_an_approved_order_is_paid():
     thread = await TestThread.start(graph)
 
     await thread.send(OrderPlaced(total=40))
-    assert thread.open_questions == {"ask_approval": ApprovalRequested(total=40)}
+    assert thread.open_questions == (ApprovalRequested(total=40),)
 
     await thread.answer(Approved())
     assert payments.charged == [40]
@@ -137,16 +137,14 @@ On this page, a question is the `Interrupted` that LangGraph calls an interrupt.
 |---|---|
 | `await TestThread.start(graph)` | A new thread of the graph. It is the only way to make a `TestThread` |
 | `await thread.send(event, *, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.ainvoke()` until the thread waits or ends. Returns `None` |
-| `await thread.answer(event, *, asked_by=None, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.aresume()` with the answer, until the thread waits or ends. `asked_by=` names the handler of one open question. Returns `None` |
-| `thread.open_questions` | A read-only mapping of each open question, by the node name of the handler that asked. It is empty when no question is open |
+| `await thread.answer(event, *, to=None, where=None, deadline=None, pause_on=None, stop_on=None)` | Runs `EventGraph.aresume()` with the answer, until the thread waits or ends. `to=` selects an open question by its `Interrupted` class (`isinstance`). `where=` narrows the match with a predicate on that question. Returns `None` |
+| `thread.open_questions` | A tuple of each open question, in the order of LangGraph. It is empty when no question is open |
 | `thread.log` | The `EventLog`, with the causes |
 | `thread.state` | The value of each reducer and each `Derived`, by name |
 
-The key of `open_questions` is the node name of the handler: its function name, or the `node_name=` of `@on`. A handler that the graph holds two times gets `_2` the second time. An inline `Command` handler has the qualname of its `Command`, for example `Order.Place`.
-
 ## Two open questions
 
-When two handlers ask in one round, `open_questions` holds both. `answer(event)` with no `asked_by=` then raises the `RuntimeError` of LangGraph. Pass `asked_by=` with one key of `open_questions`. The answer then goes to the question of that handler by its interrupt id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
+When two handlers ask in one round, `open_questions` holds both. `answer(event)` with no `to=` then raises the `RuntimeError` of LangGraph. Pass `to=` with the `Interrupted` class of the question. `to=` matches subclasses with `isinstance`, as `EventLog` queries do. The answer goes to that one open question by its interrupt id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
 
 The handlers of the answers run only after the last open question has its answer:
 
@@ -173,16 +171,58 @@ async def test_the_payment_waits_for_each_answer():
     )
     thread = await TestThread.start(graph)
     await thread.send(OrderPlaced(total=40))
-    assert set(thread.open_questions) == {"ask_approval", "ask_address"}
+    assert thread.open_questions == (ApprovalRequested(total=40), AddressRequested())
 
-    await thread.answer(Approved(), asked_by="ask_approval")
+    await thread.answer(Approved(), to=ApprovalRequested)
     assert payments.charged == []
 
-    await thread.answer(AddressGiven(street="Main"), asked_by="ask_address")
+    await thread.answer(AddressGiven(street="Main"), to=AddressRequested)
     assert payments.charged == [40]
 ```
 
-A handler node has one open question at a time, because its first question stops it. A handler that asks again after its answer keeps its key. Two questions of one handler node, from a LangGraph graph that the handler runs, are refused. See [What a TestThread refuses](#what-a-testthread-refuses).
+When two open questions match `to=`, pass `where=` with a predicate on the question. `where=` runs only on the open questions that match `to=`:
+
+```python
+class CountRequested(Interrupted):
+    sku: str
+
+
+class CountGiven(IntegrationEvent):
+    count: int
+
+
+@on(OrderPlaced)
+def ask_first_count(event: OrderPlaced) -> CountRequested:
+    return CountRequested(sku="a")
+
+
+@on(OrderPlaced)
+def ask_second_count(event: OrderPlaced) -> CountRequested:
+    return CountRequested(sku="b")
+
+
+async def test_where_selects_between_questions_of_one_class():
+    graph = EventGraph(
+        [ask_first_count, ask_second_count],
+        checkpointer=InMemorySaver(),
+    )
+    thread = await TestThread.start(graph)
+    await thread.send(OrderPlaced(total=40))
+
+    await thread.answer(
+        CountGiven(count=1), to=CountRequested, where=lambda q: q.sku == "a"
+    )
+    assert thread.open_questions == (CountRequested(sku="b"),)
+
+    await thread.answer(
+        CountGiven(count=2), to=CountRequested, where=lambda q: q.sku == "b"
+    )
+    assert thread.open_questions == ()
+```
+
+A `Scatter` opens one question at a time for each handler. A nested LangGraph graph can open two distinct questions at once under one handler node. Both cases work with `to=` and `where=`.
+
+Two equal open questions are refused, because a `TestThread` selects a question by its event. Give each question its own `Interrupted` subclass or a field that sets them apart, or run `EventGraph.resume()` by interrupt id. See [What a TestThread refuses](#what-a-testthread-refuses).
 
 ### The log after an answer
 
@@ -345,9 +385,11 @@ A `TestThread` refuses these cases with an error that names the next step:
 - A graph with no checkpointer. It raises `ValueError`.
 - A `thread_id` that the checkpointer already holds. It raises `ValueError`.
 - An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
-- `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
+- `answer(where=...)` without `to=`. It raises `ValueError`.
+- `answer(to=...)` when `to=` is not an `Interrupted` subclass, or when `where=` is not a synchronous callable or returns an awaitable. It raises `TypeError`.
+- `answer(to=...)` when zero or two or more open questions match. It raises `ValueError`, and the message names the open questions and the next step. When no question is open, `answer(to=...)` raises `ValueError`, whatever the `on_unresumable` policy is.
 - A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
-- Two or more open questions of one handler node, for example from two nodes of a LangGraph graph that the handler runs. The run that opens them raises `NotImplementedError`.
+- Two or more equal open questions. The run that opens them raises `NotImplementedError`, and tells the test to give each question its own `Interrupted` subclass or a field that sets them apart, or to run `EventGraph.resume()` by interrupt id.
 - A value that is not an `Event`.
 
 After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
@@ -358,9 +400,9 @@ When a handler raises in the run that opens such a question, the error of the ha
 
 A `TestThread` adds no check where the library has a rule, so the error of the library reaches the test. The error gets a note with the next step of a `TestThread`:
 
-- `send()` while a question is open raises `ThreadPausedError`. The note names the open keys: answer one with `thread.answer(event, asked_by=name)` first.
-- `answer()` with no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. The note says that no question is open, so send the event with `thread.send()`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
-- `answer()` with no `asked_by=` while two or more questions are open raises the `RuntimeError` of LangGraph. The note names the open keys to pass as `asked_by=`.
+- `send()` while a question is open raises `ThreadPausedError`. The note names the open questions and tells the test to answer first: `thread.answer(event)` for one open question, or `thread.answer(event, to=...)` for more than one.
+- `answer()` with no `to=` and no open question applies the `on_unresumable` policy of the graph. The default policy raises `UnresumableError`. The note says that no question is open, so send the event with `thread.send()`. With `on_unresumable="halt"`, the log gets an `Unresumable`.
+- `answer()` with no `to=` while two or more questions are open raises the `RuntimeError` of LangGraph. The note names the open questions and tells the test to pass `to=`, and `where=` when two questions share a class.
 
 ### The signals of a run
 
