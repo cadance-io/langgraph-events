@@ -50,6 +50,7 @@ from langgraph_events import (
     Resumed,
     RunScoped,
     ScalarReducer,
+    ThreadPausedError,
     on,
 )
 from langgraph_events.testing import TestThread
@@ -377,14 +378,47 @@ def describe_TestThread():
                         with pytest.raises(CardDeclinedError, match="no merge"):
                             await thread.send(OrderPlaced())
                         broken = False
-                        with pytest.raises(RuntimeError):
+                        with pytest.raises(ThreadPausedError) as raised:
                             await thread.send(ReceiptSent())
-                        assert thread.open_questions == {
-                            "ask_approval": ApprovalRequested()
-                        }
+                        assert raised.value.__notes__ == [
+                            "Answer the open question first with "
+                            "thread.answer(event). Open questions: "
+                            "(ApprovalRequested(draft='', total=0),)."
+                        ]
+                        assert thread.open_questions == (ApprovalRequested(),)
                         await thread.answer(Approved())
 
                         assert "ReceiptSent" not in names(thread)
+                        assert thread.state == {"reserved": ["yes"]}
+
+                    async def it_answers_by_type_directly():
+                        broken = True
+
+                        def merge(left: list[str], right: list[str]) -> list[str]:
+                            if broken and right:
+                                raise CardDeclinedError("no merge")
+                            return left + right
+
+                        reserved = Reducer[StockReserved, str](
+                            name="reserved",
+                            event_type=StockReserved,
+                            fn=lambda e: ["yes"],
+                            reducer=merge,
+                        )
+
+                        graph = graph_of(
+                            ask_approval, reserve_stock, reducers=[reserved]
+                        )
+                        thread = await TestThread.start(graph)
+
+                        with pytest.raises(CardDeclinedError, match="no merge"):
+                            await thread.send(OrderPlaced())
+                        assert thread.open_questions == ()
+
+                        broken = False
+                        await thread.answer(Approved(), to=ApprovalRequested)
+
+                        assert thread.open_questions == ()
                         assert thread.state == {"reserved": ["yes"]}
 
     def describe_a_handler_that_changes_an_injected_value_in_place():
@@ -441,8 +475,8 @@ def describe_TestThread():
 
             assert first.state == {"seen": ["OrderPlaced", "StockReserved"]}
             assert second.state == {"seen": ["OrderPlaced", "StockReserved"]}
-            assert first.open_questions == {}
-            assert second.open_questions == {"ask_approval": ApprovalRequested(total=2)}
+            assert first.open_questions == ()
+            assert second.open_questions == (ApprovalRequested(total=2),)
 
         async def it_shares_no_history_through_a_merge_that_changes_its_left_list():
             """LangGraph merges the seed a second time to route it."""
@@ -493,7 +527,7 @@ def describe_TestThread():
 
                 assert list(thread.log) == [OrderPlaced(total=40)]
                 assert thread.state == {"totals": [40], "sum": 140}
-                assert thread.open_questions == {}
+                assert thread.open_questions == ()
 
             async def it_gives_the_next_event_no_cause_from_it():
                 thread = await TestThread.start(
