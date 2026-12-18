@@ -73,6 +73,11 @@ def make_seed_node(
     def seed(state: StateDict) -> StateDict:
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
+        pending = state.get("_pending") or []
+        # A thread stored before the fix of #295 keeps the cursor on its halt.
+        if pending and isinstance(pending[0], MaxRoundsExceeded):
+            if all_events[prev_cursor : prev_cursor + 1] == pending:
+                prev_cursor += 1
         new_events = all_events[prev_cursor:]
 
         result: dict[str, Any] = {

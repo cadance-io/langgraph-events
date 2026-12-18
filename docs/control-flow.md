@@ -318,6 +318,7 @@ For a class that the serde cannot rebuild, make the class importable again befor
 | `Waiting` | A step stopped with no stored error after it read the answer | The same question with the same id. The next answer by that id replaces the first |
 | `Failed` | The step of the question failed after its answer | `nodes` names the step. `waiting` is empty |
 | `Failed` | A step failed next to a parallel step that waits | `nodes` names the failed step. `waiting` holds the open interrupt of the other step |
+| `Failed` | A step failed in the same superstep in which a parallel step asks its question | `nodes` names the failed step. `waiting` holds the question only when LangGraph stored it before the failure. Else `waiting` is empty, and `nodes` can also name the step that asks |
 | `Unfinished` | A step stopped with no stored error and no interrupt, or a run is live in this process or in another process | `nodes` names each step that is left |
 | `Stranded` | Waits only on handlers that this graph does not register | `values`, the `Interrupted` event of each such interrupt. `waiting` is empty |
 | `Stranded` | Waits on a registered handler and on a handler that this graph does not register | `values` as above. `waiting` holds the open interrupt of the registered handler |

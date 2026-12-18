@@ -223,6 +223,24 @@ def _halted_graph(thread_id: str) -> tuple[EventGraph, dict[str, typing.Any]]:
     return graph, config
 
 
+def _halted_before_the_fix(
+    thread_id: str,
+) -> tuple[EventGraph, dict[str, typing.Any]]:
+    """Like :func:`_halted_graph`, with the cursor on the ``MaxRoundsExceeded``.
+
+    A library version before the fix of #295 stored this shape. The direct
+    write of ``_cursor`` stands in for that older version, the system
+    boundary. All the other channels match its stored values.
+    """
+    graph, config = _halted_graph(thread_id)
+    cursor = graph.compiled.get_state(config).values["_cursor"]
+    graph.compiled.bulk_update_state(
+        config,
+        [[StateUpdate({"_cursor": cursor - 1}, "__seed__")], [StateUpdate(None, END)]],
+    )
+    return graph, config
+
+
 class _ConfirmationRequested(Interrupted):
     """Interrupt raised by :func:`_interrupting_graph` on ``Started``."""
 
@@ -3686,6 +3704,15 @@ def describe_EventGraph():
                     log = graph.invoke(_Pinged(), config=config)
 
                     assert log.has(Abandoned)
+                    assert log.has(_Ponged)
+
+            def describe_a_new_event_after_a_halt_stored_before_the_fix():
+
+                def it_dispatches_the_event_in_the_next_run():
+                    graph, config = _halted_before_the_fix("old-halt-ping")
+
+                    log = graph.invoke(_Pinged(), config=config)
+
                     assert log.has(_Ponged)
 
         def describe_streamed_recursion_limit():

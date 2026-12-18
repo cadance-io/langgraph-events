@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 from conftest import EACH_INTERRUPT_HAS_ITS_OWN_ID, store_raw_pause
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END
+from langgraph.types import StateUpdate
 
 from langgraph_events import (
     Abandoned,
@@ -146,11 +148,6 @@ def to_next(event: Start) -> Next:
     return Next()
 
 
-@on(Start)
-def start_fails(event: Start) -> Done:
-    raise RuntimeError("parallel step fails")
-
-
 @on(Next)
 def next_stops(event: Next) -> Done:
     raise KeyboardInterrupt
@@ -207,19 +204,6 @@ def _next_raises_once(error: BaseException, calls: list[Next]) -> Any:
     return next_raises_once
 
 
-def _start_fails_once(calls: list[Start]) -> Any:
-    """A handler of `Start` that raises `RuntimeError` on its first call only."""
-
-    @on(Start)
-    def start_fails_once(event: Start) -> Done:
-        calls.append(event)
-        if len(calls) == 1:
-            raise RuntimeError("parallel step fails")
-        return Done()
-
-    return start_fails_once
-
-
 def _answers(log: Any) -> list[Answer]:
     return [event for event in log if isinstance(event, Answer)]
 
@@ -250,6 +234,33 @@ def _failed_after_answer(thread_id: str) -> Failed:
     phase = _question_failed_after_answer(thread_id).get_phase(_cfg(thread_id))
     assert isinstance(phase, Failed)
     return phase
+
+
+def _failing_next_to_a_question() -> EventGraph:
+    """A graph that asks two parallel questions. The first answer fails `ask`."""
+    return EventGraph(
+        [ask, ask_other, after],
+        reducers=[_fails_once(RuntimeError("reducer fails"))],
+        checkpointer=InMemorySaver(),
+    )
+
+
+def _ask_id(phase: Waiting) -> str:
+    [question] = [i for i in phase.interrupts if i.node == "ask"]
+    return question.interrupt_id
+
+
+def _failed_next_to_a_question(thread_id: str) -> EventGraph:
+    """A graph whose step `ask` failed after its answer, next to `ask_other`.
+
+    Both questions are stored in the first run, so the failure of the second
+    run cannot come before the question of `ask_other`.
+    """
+    graph = _failing_next_to_a_question()
+    ask_id = _ask_id(_waiting(graph, thread_id))
+    with pytest.raises(RuntimeError, match="reducer fails"):
+        graph.resume({ask_id: Answer(text="first")}, config=_cfg(thread_id))
+    return graph
 
 
 def _paused_on_two_handlers(saver: InMemorySaver, thread_id: str) -> None:
@@ -484,34 +495,32 @@ def describe_get_phase():
         def when_a_step_failed_next_to_a_waiting_step():
             @_NEWER
             def it_is_failed_and_holds_the_waiting_interrupt():
-                graph = EventGraph([ask, start_fails], checkpointer=InMemorySaver())
-                with pytest.raises(RuntimeError, match="parallel step fails"):
-                    graph.invoke(Start(), config=_cfg("t"))
+                graph = _failed_next_to_a_question("t")
 
                 phase = graph.get_phase(_cfg("t"))
 
                 assert isinstance(phase, Failed)
-                assert phase.nodes == ("start_fails",)
+                assert phase.nodes == ("ask",)
                 [waiting] = phase.waiting
-                assert (waiting.node, waiting.value) == ("ask", Question())
+                assert (waiting.node, waiting.value) == ("ask_other", OtherQuestion())
 
             def when_the_waiting_interrupt_is_answered():
                 @_NEWER
                 def it_runs_the_failed_step_again():
-                    calls: list[Start] = []
-                    graph = EventGraph(
-                        [ask, _start_fails_once(calls), after],
-                        checkpointer=InMemorySaver(),
-                    )
-                    with pytest.raises(RuntimeError, match="parallel step fails"):
-                        graph.invoke(Start(), config=_cfg("t"))
+                    graph = _failed_next_to_a_question("t")
                     phase = graph.get_phase(_cfg("t"))
                     assert isinstance(phase, Failed)
                     [waiting] = phase.waiting
 
-                    graph.resume({waiting.interrupt_id: Answer()}, config=_cfg("t"))
+                    log = graph.resume(
+                        {waiting.interrupt_id: Answer(text="second")},
+                        config=_cfg("t"),
+                    )
 
-                    assert len(calls) == 2
+                    assert _answers(log) == [
+                        Answer(text="first"),
+                        Answer(text="second"),
+                    ]
 
         def when_a_step_failed_and_no_interrupt_is_open():
             @_NEWER
@@ -758,6 +767,27 @@ def describe_get_phase():
                     graph.invoke(Ping(), config=_cfg("t"))
 
                     assert graph.get_phase(_cfg("t")) == Settled()
+
+            def when_the_thread_was_stored_before_the_fix_of_295():
+                @_NEWER
+                def it_is_stopped_and_dispatches_a_new_event():
+                    """A version before the fix of #295 stored the cursor on the
+                    halt. The direct write of ``_cursor`` stands in for that
+                    older version, the system boundary."""
+                    graph = _spun("t")
+                    cursor = graph.compiled.get_state(_cfg("t")).values["_cursor"]
+                    graph.compiled.bulk_update_state(
+                        _cfg("t"),
+                        [
+                            [StateUpdate({"_cursor": cursor - 1}, "__seed__")],
+                            [StateUpdate(None, END)],
+                        ],
+                    )
+
+                    phase = graph.get_phase(_cfg("t"))
+
+                    assert phase == Stopped(MaxRoundsExceeded(rounds=3))
+                    assert _dispatches_ping(graph, "t")
 
         def when_the_graph_does_not_register_the_paused_handler():
             @_NEWER
@@ -1033,16 +1063,21 @@ def describe_aget_phase():
         def when_a_step_failed_next_to_a_waiting_step():
             @_NEWER
             async def it_is_failed_and_holds_the_waiting_interrupt():
-                graph = EventGraph([ask, start_fails], checkpointer=InMemorySaver())
-                with pytest.raises(RuntimeError, match="parallel step fails"):
-                    await graph.ainvoke(Start(), config=_cfg("t"))
+                graph = _failing_next_to_a_question()
+                await graph.ainvoke(Start(), config=_cfg("t"))
+                paused = await graph.aget_phase(_cfg("t"))
+                assert isinstance(paused, Waiting)
+                with pytest.raises(RuntimeError, match="reducer fails"):
+                    await graph.aresume(
+                        {_ask_id(paused): Answer(text="first")}, config=_cfg("t")
+                    )
 
                 phase = await graph.aget_phase(_cfg("t"))
 
                 assert isinstance(phase, Failed)
-                assert phase.nodes == ("start_fails",)
+                assert phase.nodes == ("ask",)
                 [waiting] = phase.waiting
-                assert (waiting.node, waiting.value) == ("ask", Question())
+                assert (waiting.node, waiting.value) == ("ask_other", OtherQuestion())
 
         def when_the_signal_stopped_the_run():
             async def _stopped(thread_id: str) -> EventGraph:
