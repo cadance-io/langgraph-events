@@ -39,6 +39,15 @@ Each row is one breaking change.
   - `get_phase()` needs LangGraph 1.2.20 or later. On an older LangGraph it raises `RuntimeError` that names the install command, because an older LangGraph gives two questions of one step the same id. The package range of `langgraph` is not changed.
   - A config that names a `checkpoint_id` raises `ValueError`. A graph with no checkpointer raises `ValueError`. A pending interrupt whose value is not an `Interrupted` raises `UnreadableInterruptError`, as `get_state()` does.
   - `GraphState` is not changed. `is_interrupted` stays `True` on a thread whose phase is `Failed` with a stored answer.
+- **`langgraph_events.mcp` is a new optional package for a Model Context Protocol server.** Install it with `pip install "langgraph-events[mcp]"`. The extra needs `langgraph>=1.2.20`. This entry holds the wire contracts. See [MCP Adapter](docs/mcp.md). See #284.
+  - `Entry(model, build)` states how a tool argument becomes the seed event. `Answer(question_type, model, build)` states how a host answers one interrupt class. `View(event_type, model, render)` states how an event becomes wire data. Each contract is for one exact class. It does not cover a subclass.
+  - `Entry.of(EventClass)`, `Answer.of(InterruptClass, EventClass)` and `View.of(EventClass)` use the event dataclass as the wire model.
+  - `pydantic` derives each JSON Schema, validates each argument and dumps each event. A contract raises `ContractError` when it is built if pydantic cannot make the schema, if the schema is not an object, or if a field has an empty schema, as for `Any`. A field type that pydantic can read is accepted, a message class too.
+  - `parse()` validates strict JSON. The string `"yes"` is not a `bool`, and `"3"` is not an `int`. It raises `InvalidArgumentsError` with one line per problem.
+  - `parse()` refuses a key that the schema does not name. A class that allows extra keys, for example a message class, keeps `additionalProperties: true` in its schema and accepts them.
+  - `Entry` and `Answer` raise `ContractError` when the dump of the model can drop an input key: a field whose validation alias differs from its serialization alias, `Field(exclude=True)`, or a custom serializer. Reason: `parse()` would then refuse a key that the schema names.
+  - `Answer.host_advice` selects the instruction that a host gets for a question: `HostAdvice.ASK_PERSON`, the default, or `HostAdvice.HOST_CAN_DECIDE`. It is advice. The library cannot check who decided an answer.
+  - An import of `langgraph_events.mcp` without the extra raises `ModuleNotFoundError` that names the install command.
 
 ### Fixed
 

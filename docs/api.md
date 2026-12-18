@@ -227,6 +227,20 @@ Requires `[agui]`. See [AG-UI Adapter](agui.md).
 | `detect_new_frontend_messages` | Function | `resume_factory` helper. Reads the stored messages from `checkpoint_state["reducers"][reducer_name]`, then converts only the inbound messages whose id is not stored. Returns a tuple of the new messages. A stored message wins over an inbound message with the same id |
 | `build_langchain_tools` / `detect_new_tool_results` | Function | Convert `RunAgentInput.tools` to OpenAI format, or extract the new `ToolMessage`s from a resume request |
 
+## MCP Subpackage
+
+Requires `[mcp]`. See [MCP Adapter](mcp.md).
+
+| Export | Type | Description |
+|---|---|---|
+| `Entry(model, build)` | Dataclass | How a tool argument becomes the seed event of a turn. `build` gets the validated model. `Entry.of(EventClass)` uses the event dataclass as the wire model. `schema()` returns the JSON Schema. `parse(arguments)` returns the event. See [Entry](mcp.md#entry) |
+| `Answer(question_type, model, build, host_advice=HostAdvice.ASK_PERSON)` | Dataclass | How a host answers an interrupt of one exact class. `build` gets the open question and the validated model. `Answer.of(InterruptClass, EventClass)` uses the answer event as the wire model. `parse(question, arguments)` raises `TypeError` when the question is not of the exact class `question_type`. See [Answer](mcp.md#answer) |
+| `View(event_type, model, render)` | Dataclass | How an event of one exact class becomes wire data. `View.of(EventClass)` dumps the event dataclass. `dump(event)` raises `TypeError` when the event is not of the exact class `event_type`. See [View](mcp.md#view) |
+| `HostAdvice` | Enum | `ASK_PERSON` or `HOST_CAN_DECIDE`. Selects the instruction that a host gets for a question. It is advice. The library cannot check who decided an answer |
+| `EntryContract` / `AnswerContract` / `EventView` | Protocol | What an adapter needs of an entry contract, an answer contract and a view. `Entry`, `Answer` and `View` give them |
+| `ContractError` | Exception | A `TypeError`. Raised when a contract is built: pydantic cannot make the schema, the schema is not an object, a field has an empty schema, or the dump of an input model can drop an input key. See [Field types](mcp.md#field-types) |
+| `InvalidArgumentsError` | Exception | A `ValueError`. Raised by `parse()` when the arguments do not fit the contract. `errors` holds one line per problem: the path and the reason. See [Strict validation](mcp.md#strict-validation) |
+
 ## Serde Subpackage
 
 Namespace-aware serialization, auto-wired by `from_namespaces()`, see [above](#graph-execution). See [Event migrations](event-migrations.md).
