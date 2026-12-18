@@ -19,17 +19,17 @@ Each row is one breaking change.
 | `InterruptFrame.value` was typed `Any` | It is typed `Interrupted` | Remove the checks for a value of another type |
 | `EventTopology.returns_interrupt(node_name, value)` told whether a handler paused by returning *value* | The method is removed | Remove the call. Each pending interrupt that reads as an `Interrupted` comes from its handler |
 | `EventGraph.seed_target()` returned `None` when each answered interrupt came from a raw call | It returns the id of the first answered interrupt, as a `str`. It raises `UnreadableInterruptError` when the value of an answered interrupt is not an `Interrupted`. A resume with `seeds=` raises the same error, not `ValueError` | Remove the test for `None`. Catch `UnreadableInterruptError` |
-| A `TestThread` run that opened a question that is not an `Interrupted` raised `NotImplementedError` | It raises `UnreadableInterruptError`. Each later `send()` and `answer()` raises it again before it runs | Expect `UnreadableInterruptError` |
+| `TestThread.open_questions` was a `Mapping[str, Interrupted]` keyed by the node name of the handler that asked. `TestThread.answer()` took `asked_by=` with a node name. Two open questions of one handler node raised `NotImplementedError` | `TestThread.open_questions` is a `tuple[Interrupted, ...]` in LangGraph order. `TestThread.answer()` takes `to=` (an `Interrupted` subclass, matched with `isinstance`) and optional `where=` (a synchronous predicate on that question), and `asked_by=` is removed. Two or more equal open questions raise `NotImplementedError`. Two distinct open questions are supported, for example from two handlers that ask in one round. A handler node has one open question at a time. The refusal of two open questions of one handler node is removed. `answer()` raises `ValueError` for `where=` without `to=`, or when zero or two or more open questions match, whatever the `on_unresumable` policy is. `answer()` raises `TypeError` when `to=` is not an `Interrupted` subclass, or when `where=` is not a synchronous callable or returns an awaitable. See #287 | Assert on `thread.open_questions` as a tuple of question events, for example `(ApprovalRequested(total=40),)`. Tuple equality checks order, which follows handler registration order. When order does not matter and each question is hashable, compare `set(thread.open_questions)`. Replace `answer(event, asked_by=...)` with `answer(event, to=QuestionClass)`, and add `where=lambda q: ...` when two open questions match that class. Where two handlers open equal questions, give each question its own `Interrupted` subclass or a field that sets them apart, or call `EventGraph.resume()` by interrupt id. See [Two open questions](docs/testing.md#two-open-questions) |
+| A `TestThread` run that opened a question that is not an `Interrupted` raised `NotImplementedError`. Its message stated a call of `langgraph.types.interrupt()`, also for a class that the serde cannot rebuild. Each later `send()` and `answer()` raised it again before it ran | It raises `UnreadableInterruptError`. The message names the type and the id of each such interrupt, and the next step. `open_questions` keeps the tuple of the read before that run. Each later `send()` and `answer()` raises it again before it runs | Expect `UnreadableInterruptError` |
+
+### Changed
+
+- The `pending_interrupts` value of the AG-UI `CheckpointState` is typed `list[Interrupted]`. Before, it was `list[Any]`, and it left out a `None` value.
+- A resume with `seeds=` and no `config` raises `ValueError` that asks for the config of the paused thread. Before, the error named a raw `langgraph.types.interrupt()` call.
 
 ### Added
 
 - **`RawInterruptError`** and **`UnreadableInterruptError`** are exported from `langgraph_events`. `UnreadableInterruptError.interrupts` holds each LangGraph `Interrupt` whose value is not an `Interrupted`. See #289.
-
-### Changed
-
-- A `TestThread` no longer raises `NotImplementedError` for two open questions of one handler node. A handler step opens one question at a time. The check was not reached on LangGraph 1.1.0, 1.2.0, 1.2.12, 1.2.14 and 1.2.25.
-- The `pending_interrupts` value of the AG-UI `CheckpointState` is typed `list[Interrupted]`. Before, it was `list[Any]`, and it left out a `None` value.
-- A resume with `seeds=` and no `config` raises `ValueError` that asks for the config of the paused thread. Before, the error named a raw `langgraph.types.interrupt()` call.
 
 ### Fixed
 
