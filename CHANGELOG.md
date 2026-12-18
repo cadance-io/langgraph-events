@@ -30,16 +30,16 @@ Each row is one breaking change.
 ### Added
 
 - **`RawInterruptError`** and **`UnreadableInterruptError`** are exported from `langgraph_events`. `UnreadableInterruptError.interrupts` holds each LangGraph `Interrupt` whose value is not an `Interrupted`. See #289.
-- **`EventGraph.get_phase(config)` and `aget_phase(config)` read the phase of a thread.** The result is one of `NotStarted`, `Settled`, `Stopped`, `Waiting`, `Failed`, `Unfinished` or `Stranded`. See [The phase of a thread](docs/control-flow.md#the-phase-of-a-thread). See #284.
-  - `Waiting.interrupts` holds each open question as an `OpenInterrupt`: its LangGraph `interrupt_id`, the node name and the `Interrupted` event. `interrupt_id` is the key of `resume({interrupt_id: answer})`. Each question of a thread has its own id, also the second question of one step.
-  - `Stopped.event` is the last event of the log when it is a `Halted` or a `RunPaused`: a deadline, a signal, a cancel, `max_rounds`, `abandon()` or a returned `Halted`.
+- **`EventGraph.get_phase(config)` and `aget_phase(config)` read the phase of a thread.** The result is one of `NotStarted`, `Settled`, `Stopped`, `Blocked`, `Waiting`, `Failed`, `Unfinished` or `Stranded`. See [The phase of a thread](docs/control-flow.md#the-phase-of-a-thread). See #284.
+  - `Waiting.interrupts` holds each open question as an `OpenInterrupt`: the `Interrupted` event, its LangGraph `interrupt_id` and the node name. `interrupt_id` is the key of `resume({interrupt_id: answer})`. Each question of a thread has its own id, also the second question of one step.
+  - `Stopped.event` is the last event of the log when it is a `Halted` or a `RunPaused`: a deadline, a signal, a cancel, `abandon()`, a refused resume or a returned `Halted`. The next event is dispatched.
+  - `Blocked.event` is the `MaxRoundsExceeded` that the next run reads again. That run stores its new event and dispatches nothing. `abandon(config, require_interrupt=False)` gives `Stopped`, and the next event is dispatched.
   - `Failed` holds the node name of each step with a stored error. `Failed.waiting` holds each open question of a step that did not fail. A question of a failed step is not in it, also when LangGraph holds a stored answer for it (issue 277).
   - `Unfinished` means that a step is left to run with no error and no interrupt. The checkpoint cannot tell a live run from a run whose process stopped.
-  - `Stranded` means that the checkpoint holds an interrupt of a step that this graph cannot schedule, for example a handler that the graph no longer registers. `Stranded.values` holds the `Interrupted` event of each such interrupt.
+  - `Stranded` means that the checkpoint holds an interrupt of a step that this graph cannot schedule, for example a handler that the graph no longer registers. `Stranded.values` holds the `Interrupted` event of each such interrupt. `Stranded.waiting` holds each open question of a step that this graph schedules and that did not fail.
   - `get_phase()` needs LangGraph 1.2.20 or later. On an older LangGraph it raises `RuntimeError` that names the install command, because an older LangGraph gives two questions of one step the same id. The package range of `langgraph` is not changed.
   - A config that names a `checkpoint_id` raises `ValueError`. A graph with no checkpointer raises `ValueError`. A pending interrupt whose value is not an `Interrupted` raises `UnreadableInterruptError`, as `get_state()` does.
   - `GraphState` is not changed. `is_interrupted` stays `True` on a thread whose phase is `Failed` with a stored answer.
-- `EventStore.read_checkpoint_tuple(config, method)` and `aread_checkpoint_tuple()` are the public names of the checkpoint tuple reader.
 
 ### Fixed
 

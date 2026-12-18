@@ -1052,11 +1052,15 @@ class EventGraph:
             UnreadableInterruptError: The value of a pending interrupt is not
                 an :class:`Interrupted`.
         """
-        return read_phase(self.compiled, self.event_store, config)
+        return read_phase(
+            self.compiled, require_checkpointer(self, "get_phase"), config
+        )
 
     async def aget_phase(self, config: RunnableConfig) -> ThreadPhase:
         """Async version of :meth:`get_phase`."""
-        return await aread_phase(self.compiled, self.event_store, config)
+        return await aread_phase(
+            self.compiled, require_checkpointer(self, "aget_phase"), config
+        )
 
     # --- LLM token helpers ---
 

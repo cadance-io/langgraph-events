@@ -73,7 +73,7 @@ def make_seed_node(
     def seed(state: StateDict) -> StateDict:
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
-        new_events = all_events[prev_cursor:]
+        new_events = unread_events(state)
 
         result: dict[str, Any] = {
             "_cursor": len(all_events),
@@ -140,7 +140,7 @@ def make_router_node(
 
     def router(state: StateDict, config: RunnableConfig) -> StateDict:
         events = state["events"]
-        new_events = events[state["_cursor"] :]
+        new_events = unread_events(state)
         has_resume = any(isinstance(e, Resumed) for e in new_events)
         current_round = 1 if has_resume else state.get("_round", 0) + 1
 
@@ -164,7 +164,8 @@ def make_router_node(
 
         # A new run on the same thread reads its new events from the cursor.
         # The cursor moves past a stop or a pause, so the next run continues.
-        # It stays on MaxRoundsExceeded, so that halt is terminal across runs.
+        # It stays on MaxRoundsExceeded, so the next run reads that halt again
+        # and dispatches nothing. The seed of that run moves the cursor past it.
         end = len(events)
         if cancelled is not None:
             return route([cancelled], end + 1, cancelled)
@@ -184,6 +185,21 @@ def make_router_node(
         return route(new_events, end)
 
     return router
+
+
+def unread_events(state: StateDict) -> list[Event]:
+    """The events from ``_cursor`` on. The next seed or router round reads them.
+
+    The router leaves ``_cursor`` on ``MaxRoundsExceeded``, so the next run
+    reads that event again.
+    """
+    events: list[Event] = state["events"][state.get("_cursor", 0) :]
+    return events
+
+
+def first_halt(events: list[Event]) -> Halted | None:
+    """The first ``Halted`` of *events*. Dispatch sends a round with one to END."""
+    return next((e for e in events if isinstance(e, Halted)), None)
 
 
 _RECORDS_ONLY = (HandlerAbandonedOnSignal, HandlerCutOnSignal)
@@ -241,8 +257,7 @@ def make_dispatch(
         if not pending:
             return END
 
-        # Check for Halted
-        if any(isinstance(e, Halted) for e in pending):
+        if first_halt(pending) is not None:
             return END
 
         # Find handlers whose event_types match any pending event. Route by
