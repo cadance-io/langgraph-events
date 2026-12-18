@@ -3,10 +3,12 @@
 import dataclasses
 import uuid
 from dataclasses import field
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
+from packaging.version import Version
 
 from langgraph_events import (
     Command,
@@ -27,6 +29,9 @@ if TYPE_CHECKING:
 pytest_plugins = ("_live_set_fixtures",)
 
 _T = TypeVar("_T")
+
+EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
+"""From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
 
 
 class LoadCountingSaver(MemorySaver):

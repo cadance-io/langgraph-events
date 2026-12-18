@@ -6,11 +6,11 @@ import threading
 import time
 import typing
 import warnings
-from importlib.metadata import version
 from typing import Any
 
 import pytest
 from conftest import (
+    EACH_INTERRUPT_HAS_ITS_OWN_ID,
     ApprovalRequested,
     Completed,
     Counted,
@@ -38,7 +38,6 @@ from langgraph.graph import END
 from langgraph.types import Command as LGCommand
 from langgraph.types import StateUpdate
 from langgraph.types import interrupt as lg_interrupt
-from packaging.version import Version
 
 from langgraph_events import (
     STATE_SNAPSHOT_EVENT_NAME,
@@ -89,9 +88,6 @@ from langgraph_events.testing import apre_seed, pre_seed
 # ---------------------------------------------------------------------------
 # Helpers (prefixed with _ to exclude from collection)
 # ---------------------------------------------------------------------------
-
-_EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
-"""From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
 
 
 class _StepInterrupted(Interrupted):
@@ -3187,7 +3183,7 @@ def describe_EventGraph():
 
             def when_langgraph_is_older_than_1_2_20():
                 @pytest.mark.skipif(
-                    _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    EACH_INTERRUPT_HAS_ITS_OWN_ID,
                     reason="LangGraph 1.2.20 gives each interrupt its own id",
                 )
                 @pytest.mark.asyncio
@@ -3198,7 +3194,7 @@ def describe_EventGraph():
 
             def when_langgraph_is_1_2_20_or_newer():
                 @pytest.mark.skipif(
-                    not _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    not EACH_INTERRUPT_HAS_ITS_OWN_ID,
                     reason="LangGraph before 1.2.20 repeats the id of the step",
                 )
                 @pytest.mark.asyncio
@@ -3220,7 +3216,7 @@ def describe_EventGraph():
 
                 def when_langgraph_is_older_than_1_2_20():
                     @pytest.mark.skipif(
-                        _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                        EACH_INTERRUPT_HAS_ITS_OWN_ID,
                         reason="LangGraph 1.2.20 gives each interrupt its own id",
                     )
                     @pytest.mark.asyncio
@@ -3233,7 +3229,7 @@ def describe_EventGraph():
 
                 def when_langgraph_is_1_2_20_or_newer():
                     @pytest.mark.skipif(
-                        not _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                        not EACH_INTERRUPT_HAS_ITS_OWN_ID,
                         reason="LangGraph before 1.2.20 repeats the id of the step",
                     )
                     @pytest.mark.asyncio
