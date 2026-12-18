@@ -1,6 +1,7 @@
 """Tests for the @on decorator and handler metadata extraction."""
 
 import asyncio
+import functools
 import warnings
 from typing import Any
 
@@ -8,18 +9,23 @@ import pytest
 from conftest import typed_services
 
 from langgraph_events import (
+    Command,
+    DomainEvent,
     Event,
     EventGraph,
     EventLog,
+    EventTopology,
     HandlerRaised,
     IntegrationEvent,
     Invariant,
+    Namespace,
     Reducer,
+    RetryPolicy,
     ScalarReducer,
     on,
 )
 from langgraph_events._event import Interrupted, Resumed
-from langgraph_events._handler import HandlerMeta
+from langgraph_events._handler import HandlerMeta, stamp_command_handler
 from langgraph_events._hints import _resolve_each_annotation
 from langgraph_events._inputs import ValueInput
 
@@ -83,12 +89,35 @@ class EventB(IntegrationEvent):
     b: str = ""
 
 
+class Seen(IntegrationEvent):
+    pass
+
+
 class ApprovalRequested(Interrupted):
     draft: str = ""
 
 
 class OtherInterrupted(Interrupted):
     reason: str = ""
+
+
+class _DecoratedInlineDomain(Namespace):
+    class Place(Command):
+        class Placed(DomainEvent):
+            pass
+
+        @on(EventA, a="x", node_name="custom")
+        def handle(self) -> _DecoratedInlineDomain.Place.Placed:
+            return _DecoratedInlineDomain.Place.Placed()
+
+
+class _PlainInlineDomain(Namespace):
+    class Place(Command):
+        class Placed(DomainEvent):
+            pass
+
+        def handle(self) -> _PlainInlineDomain.Place.Placed:
+            return _PlainInlineDomain.Place.Placed()
 
 
 def describe_on_decorator():
@@ -990,3 +1019,240 @@ def describe_return_annotation_that_is_not_an_event():
 
             with pytest.raises(TypeError, match="int"):
                 EventGraph([handler])
+
+
+def describe_stacked_on_decorators():
+
+    def when_combining_event_types_in_one_decorator():
+
+        def it_runs_the_single_decorator_multi_event_form_on_each_event():
+            @on(EventA, EventB)
+            def h(event: EventA | EventB) -> Seen:
+                return Seen()
+
+            graph = EventGraph([h])
+            assert graph.invoke(EventA()).latest(Seen) == Seen()
+            assert graph.invoke(EventB()).latest(Seen) == Seen()
+
+    def when_stacking_explicit_decorators():
+
+        def it_raises_naming_handler_existing_subscription_and_multi_event_form():
+            with pytest.raises(ValueError) as exc:
+
+                @on(EventA)
+                @on(EventB)
+                def h(event: EventA | EventB) -> Seen:
+                    return Seen()
+
+            msg = str(exc.value)
+            assert "h" in msg
+            assert "already subscribes to EventB via @on" in msg
+            assert (
+                "Combine event types and modifiers in one @on(A, B, ...) decorator."
+                in msg
+            )
+
+        def it_raises_for_identical_event_types():
+            with pytest.raises(ValueError, match="EventA"):
+
+                @on(EventA)
+                @on(EventA)
+                def h(event: EventA) -> None:
+                    return None
+
+    def when_stacking_bare_on():
+
+        def it_raises_value_error_above_explicit_on_for_union_annotation():
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on
+                @on(EventB)
+                def h(event: EventA | EventB) -> None:
+                    return None
+
+        def it_raises_value_error_above_explicit_on_for_single_annotation():
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on
+                @on(EventB)
+                def h(event: EventA) -> None:
+                    return None
+
+        def it_raises_value_error_below_explicit_on():
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on(EventA)
+                @on
+                def h(event: EventB) -> None:
+                    return None
+
+    def when_stacking_modifiers_only_on():
+
+        def it_raises_value_error_above_explicit_on_for_union_annotation():
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on(raises=_DomainError)
+                @on(EventB)
+                def h(event: EventA | EventB) -> None:
+                    return None
+
+        def it_raises_value_error_below_explicit_on():
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on(EventA)
+                @on(raises=_DomainError)
+                def h(event: EventB) -> None:
+                    return None
+
+    def when_stacking_distinct_field_matchers():
+
+        def it_raises_pointing_to_separate_handlers():
+            with pytest.raises(ValueError) as exc:
+
+                @on(Resumed, interrupted=ApprovalRequested)
+                @on(Resumed, interrupted=OtherInterrupted)
+                def h(event: Resumed) -> None:
+                    return None
+
+            msg = str(exc.value)
+            assert "already subscribes to Resumed via @on" in msg
+            assert "@on(Resumed)" not in msg
+            assert "separate field matchers" in msg
+            assert "separate handlers" in msg
+
+    def when_stacking_across_a_wrapper():
+
+        def it_raises_through_functools_wraps_empty_updated():
+            def passthrough(fn):
+                @functools.wraps(fn, updated=())
+                def wrapped(*args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                return wrapped
+
+            with pytest.raises(ValueError, match="EventB"):
+
+                @on(EventA)
+                @passthrough
+                @on(EventB)
+                def h(event: EventA | EventB) -> None:
+                    return None
+
+    def when_decorating_an_inline_command_handler():
+
+        def it_raises_at_topology_build_for_decorated_inline_method():
+            with pytest.raises(ValueError) as exc:
+                EventTopology([_DecoratedInlineDomain.Place])
+
+            msg = str(exc.value)
+            assert "_DecoratedInlineDomain.Place" in msg
+            assert "Remove @on" in msg
+            assert "class attributes" in msg
+
+        def it_raises_at_decoration_for_built_inline_command_handler():
+            EventTopology([_PlainInlineDomain.Place])
+            EventTopology([_PlainInlineDomain.Place])
+
+            with pytest.raises(ValueError) as exc:
+                on(EventA)(_PlainInlineDomain.Place.__command_handler__)
+
+            msg = str(exc.value)
+            assert "_PlainInlineDomain.Place" in msg
+            assert "Remove @on" in msg
+
+    def when_wrapping_another_command_handler():
+
+        def it_raises_type_error_for_already_bound_command():
+            EventTopology([_PlainInlineDomain.Place])
+            built = _PlainInlineDomain.Place.__command_handler__
+            assert built is not None
+
+            @functools.wraps(built, updated=())
+            def wrapped(self):
+                return built(self)
+
+            class _WrappedDomain(Namespace):
+                class Other(Command):
+                    handle = wrapped
+
+            with pytest.raises(TypeError, match="already bound"):
+                EventTopology([_WrappedDomain.Other])
+
+    def when_stamping_a_command_handler_directly():
+
+        def it_is_idempotent_for_the_same_command():
+            def handle(self) -> None:
+                return None
+
+            first = stamp_command_handler(handle, _PlainInlineDomain.Place)
+            second = stamp_command_handler(handle, _PlainInlineDomain.Place)
+
+            assert first is handle
+            assert second is handle
+            assert handle._event_types == (_PlainInlineDomain.Place,)  # type: ignore[attr-defined]
+            assert handle._inline_command is _PlainInlineDomain.Place  # type: ignore[attr-defined]
+
+    def when_a_second_decorator_fails():
+
+        def it_keeps_all_inner_attributes_and_dispatch_intact():
+            def pred(log: EventLog) -> bool:
+                return True
+
+            def other_pred(log: EventLog) -> bool:
+                return False
+
+            policy = RetryPolicy(max_attempts=2)
+
+            @on(
+                Resumed,
+                raises=_DomainError,
+                interrupted=OtherInterrupted,
+                node_name="inner_node",
+                previously="old_node",
+                invariants={MustBeTrue: pred},
+                retry=policy,
+            )
+            def h(event: Resumed) -> Seen:
+                return Seen()
+
+            with pytest.raises(ValueError):
+                on(
+                    Resumed,
+                    raises=_OtherError,
+                    interrupted=ApprovalRequested,
+                    node_name="outer_node",
+                    previously="other_old",
+                    invariants={Rule: other_pred},
+                    retry=RetryPolicy(max_attempts=5),
+                )(h)
+
+            assert h._event_types == (Resumed,)  # type: ignore[attr-defined]
+            assert h._raises == (_DomainError,)  # type: ignore[attr-defined]
+            assert h._field_matchers == {"interrupted": OtherInterrupted}  # type: ignore[attr-defined]
+            assert h._node_name == "inner_node"  # type: ignore[attr-defined]
+            assert h._previous_names == ("old_node",)  # type: ignore[attr-defined]
+            assert h._invariants == ((MustBeTrue, pred),)  # type: ignore[attr-defined]
+            assert h._retry == policy  # type: ignore[attr-defined]
+
+            meta = HandlerMeta.of(h, readables={})
+            assert meta.event_types == (Resumed,)
+            assert meta.node_name == "inner_node"
+            assert meta.previous_names == ("old_node",)
+            assert meta.raises == (_DomainError,)
+            assert meta.invariants == ((MustBeTrue, pred),)
+            assert meta.retry == policy
+            assert meta.field_matchers == (("interrupted", OtherInterrupted, True),)
+
+            @on(HandlerRaised, exception=_DomainError)
+            def catch(event: HandlerRaised) -> None:
+                return None
+
+            graph = EventGraph([h, catch])
+            assert (
+                graph.invoke(Resumed(interrupted=OtherInterrupted())).latest(Seen)
+                == Seen()
+            )
+            assert (
+                graph.invoke(Resumed(interrupted=ApprovalRequested())).latest(Seen)
+                is None
+            )
