@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The docstring of `InterruptFrame` and the `id` row of the AG-UI `Interrupt` table stated that a second interrupt of one handler step gets the same id. That is true only before LangGraph 1.2.20. From LangGraph 1.2.20, each interrupt of a step gets its own id. Both texts now state the version range, and a test checks each range. See #285.
+- The docstring of `InterruptFrame` and the `id` row of the AG-UI `Interrupt` table state that a second interrupt of one handler step gets the same id only with LangGraph older than 1.2.20. From LangGraph 1.2.20, each interrupt of a step gets its own id. Before, both texts stated the same id for every LangGraph version. See #285.
+- [Answers by interrupt id](docs/control-flow.md#answers-by-interrupt-id) states a limit for LangGraph older than 1.2.20. The id of an answered question names the next question of the same handler step, so a repeated first answer answers the second question. The `resume` row of the API reference and the AG-UI sections on a double submit and on the resume list link to that limit. Before, these texts stated that such an answer raises `ValueError` or is dropped, on every LangGraph version. See #285.
+- CI runs the tests of a handler that pauses twice in one step on the locked LangGraph and on LangGraph 1.2.20 or newer. The lock file keeps its LangGraph version.
 
 ## [0.61.0] - 2026-12-15
 

@@ -169,10 +169,10 @@ class InterruptFrame(NamedTuple):
 
     ``value`` is the payload of the interrupt. For a handler that returns an
     :class:`Interrupted` event, the value is that event. ``interrupt_id`` is
-    the LangGraph id of the interrupt. Before LangGraph 1.2.20, LangGraph
-    derives it from the paused handler step only, so a second interrupt of
-    the same step gets the same id. From LangGraph 1.2.20, each interrupt
-    of a step gets its own id.
+    the LangGraph id of the interrupt. With LangGraph older than 1.2.20,
+    LangGraph derives it from the paused handler step only. So a second
+    interrupt of the same step gets the same id. From LangGraph 1.2.20, each
+    interrupt of a step gets its own id.
     """
 
     value: Any
