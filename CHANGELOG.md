@@ -42,7 +42,7 @@ Each row is one breaking change.
 
   The testing page, the rows of the change table, the reducer table, the note on framework migrations and two sections of the migration gate page link to it. Before, these texts stated `None` for every version. See #285.
 - The reason of a plan that refuses an entry that is not an event states that a restore of the class revives the entry only if the thread has not run since the class changed. Before, the reason told you to restore the class with no condition. See #285.
-- CI runs the whole test suite on the locked LangGraph and on LangGraph 1.2.20 or newer, and logs the installed versions of the second run. What LangGraph's reader returns for a class that it cannot rebuild depends only on the version of `langgraph-checkpoint`. An older LangGraph, for example 1.2.14, can also install `langgraph-checkpoint` 4.3.0 or newer. Only the lock file of this repo holds 4.1.1. See #285.
+- The lock file holds LangGraph 1.2.25 and `langgraph-checkpoint` 4.4.1. Before, it held LangGraph 1.2.14 and `langgraph-checkpoint` 4.1.1. CI runs the whole test suite two times: on the lock, and on LangGraph 1.2.14 with `langgraph-checkpoint` 4.1.1. It logs the installed versions of the second run. What LangGraph's reader returns for a class that it cannot rebuild depends only on the version of `langgraph-checkpoint`. An older LangGraph, for example 1.2.14, can also install `langgraph-checkpoint` 4.3.0 or newer. See #285.
 
 ## [0.61.0] - 2026-12-15
 
