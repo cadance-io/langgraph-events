@@ -26,6 +26,7 @@ from langgraph.types import Interrupt, interrupt
 from langgraph_events import (
     Derived,
     EventGraph,
+    FoldReducer,
     HandlerRaised,
     IntegrationEvent,
     Interrupted,
@@ -107,6 +108,19 @@ class _AskingCallback(BaseCallbackHandler):
                 interrupt("from a callback")
 
 
+class _AskingToolCallback(BaseCallbackHandler):
+    raise_error = True
+
+    def on_tool_start(self, serialized: Any, input_str: str, **kwargs: Any) -> None:
+        interrupt("from a tool callback")
+
+
+@tool
+def _quiet_tool(question: str) -> str:
+    """Answer a question."""
+    return "answer"
+
+
 @tool
 def _asking_tool(question: str) -> str:
     """Ask the user a question."""
@@ -130,6 +144,17 @@ def _asking_reducer_fn(event: Ended) -> list[str]:
 def _asking_seed_reducer_fn(event: Started) -> list[str]:
     interrupt("from a reducer of a seed event")
     return [event.data]
+
+
+def _asking_fold(count: int, event: Ended) -> int:
+    interrupt("from a fold")
+    return count + 1
+
+
+def _asking_merge(left: list[str], right: list[str]) -> list[str]:
+    if right:
+        interrupt("from a merge")
+    return left + right
 
 
 def _asking_derived_fn(words: list[str]) -> str:
@@ -169,6 +194,11 @@ def in_a_subgraph(event: Started) -> Ended:
 @on(Started)
 def in_a_tool(event: Started) -> Ended:
     return Ended(result=_asking_tool.invoke({"question": "from a tool"}))
+
+
+@on(Started)
+def in_a_quiet_tool(event: Started) -> Ended:
+    return Ended(result=_quiet_tool.invoke({"question": "which one?"}))
 
 
 @on(Started)
@@ -297,6 +327,11 @@ def _run_async_stop_on(graph: EventGraph, thread_id: str) -> None:
     )
 
 
+def _run_sync_tool_callback(graph: EventGraph, thread_id: str) -> None:
+    config = {**_config(thread_id), "callbacks": [_AskingToolCallback()]}
+    graph.invoke(Started(), config=config)
+
+
 def _run_sync_field(graph: EventGraph, thread_id: str) -> None:
     graph.invoke(Started(data=_AskingText("a")), config=_config(thread_id))
 
@@ -311,11 +346,13 @@ _CALLED = "called langgraph.types.interrupt()"
 _SIGNAL = "The is_set() of a pause_on= or stop_on= signal"
 _FIELD = "The comparison of an event field with an @on() field matcher"
 
-# What the message tells the user to do. In a handler step, the question
-# moves to a returned Interrupted. In library code, the call goes away.
+# What the message tells the user to do. The call goes away. In a handler
+# step, the question moves to an Interrupted that the handler returns.
 _IN_A_HANDLER = (
-    "an invariant, a reducer, a Derived or a service factory",
-    "Return an Interrupted subclass from the handler instead.",
+    "an invariant, the fn= of a reducer, a Derived, a service factory or a "
+    "LangChain callback handler",
+    "Remove the call. To ask a question, return an Interrupted subclass from "
+    "the handler instead.",
 )
 _IN_THE_LIBRARY = (
     "Remove the call.",
@@ -409,6 +446,12 @@ _IN_A_HANDLER_CASES = [
         id="LangChain tool",
     ),
     pytest.param(
+        _graph(in_a_quiet_tool),
+        _run_sync_tool_callback,
+        f"Handler 'in_a_quiet_tool' {_CALLED}",
+        id="LangChain callback in the step",
+    ),
+    pytest.param(
         _graph(an_interrupted_value),
         _run_sync,
         f"Handler 'an_interrupted_value' {_CALLED}",
@@ -474,7 +517,7 @@ _IN_THE_LIBRARY_CASES = [
                 ],
             ),
             run,
-            f"A reducer of the seed events {_CALLED}",
+            f"The fn= of a reducer of the seed events {_CALLED}",
             id=f"reducer of a seed event, {run.__name__.removeprefix('_run_')}",
         )
         for run in (_run_sync, _run_async)
@@ -577,9 +620,9 @@ def describe_a_raw_interrupt_in_user_code():
             snapshot = graph.compiled.get_state(_config("new-code"))
             assert [i.value for i in snapshot.interrupts] == [RawAsk(note="real")]
 
-    def when_a_langchain_callback_handler_calls_it():
-        # A callback handler runs outside the nodes of the library, so the
-        # library does not refuse its call. This is a stated limit.
+    def when_a_callback_at_the_node_boundary_calls_it():
+        # The on_chain_start() of the handler node runs outside the handler
+        # step, so the library does not refuse its call. This is a stated limit.
         def it_stores_a_raw_pause():
             graph = EventGraph([ends], checkpointer=MemorySaver())
             config = {**_config("callback"), "callbacks": [_AskingCallback()]}
@@ -588,6 +631,38 @@ def describe_a_raw_interrupt_in_user_code():
 
             snapshot = graph.compiled.get_state(_config("callback"))
             assert [i.value for i in snapshot.interrupts] == ["from a callback"]
+
+    def when_a_channel_merge_calls_it():
+        # A fold= or a reducer= merge runs in the channel update of LangGraph,
+        # outside each node. This is a stated limit.
+        @pytest.mark.parametrize(
+            "reducer",
+            [
+                pytest.param(
+                    FoldReducer[int, Ended](
+                        name="count",
+                        event_type=Ended,
+                        default_factory=int,
+                        fold=_asking_fold,
+                    ),
+                    id="fold=",
+                ),
+                pytest.param(
+                    Reducer[Ended, str](
+                        name="words",
+                        event_type=Ended,
+                        fn=lambda e: [e.result],
+                        reducer=_asking_merge,
+                    ),
+                    id="reducer=",
+                ),
+            ],
+        )
+        def it_raises_the_runtime_error_of_langgraph(reducer):
+            graph = EventGraph([ends], checkpointer=MemorySaver(), reducers=[reducer])
+
+            with pytest.raises(RuntimeError, match="outside of a runnable context"):
+                _run_sync(graph, "merge")
 
     def when_a_handler_runs_a_graph_in_its_own_thread():
         # The graph has its own checkpointer and its own thread id. It pauses

@@ -123,7 +123,7 @@ def make_seed_leaf(reducers: dict[str, BaseReducer]) -> RunnableLambda:
     seed_node = make_seed_node(reducers=reducers)
 
     def seed(state: StateDict, config: RunnableConfig) -> StateDict:
-        guard = RawInterruptGuard.of_library("A reducer of the seed events")
+        guard = RawInterruptGuard.of_library("The fn= of a reducer of the seed events")
         with guard.scope(config):
             return seed_node(state)
 

@@ -23,17 +23,25 @@ if TYPE_CHECKING:
 class RawInterruptError(TypeError):
     """User code that the library runs called a raw ``langgraph.types.interrupt()``.
 
-    In a handler step, the call can be in the handler body, an invariant, a
-    reducer, a ``Derived`` or a service factory, or in a function, a tool or
-    a graph that one of them runs in the ``EventGraph`` thread. Outside a
-    handler step, the call can be in
-    a reducer of the seed events, in the ``is_set()`` of a ``pause_on=`` or
-    ``stop_on=`` signal, or in a field value that an ``@on()`` field matcher
-    compares. The call raises this error where it is made. It takes no
-    answer, and the thread opens no question. A ``GraphInterrupt`` that user
-    code raises itself, such as the deprecated ``NodeInterrupt``, gets this
-    error too. A LangChain callback handler runs outside the nodes of the
-    library, so its call gets no such error.
+    In a handler step, the call can be in the handler body, an invariant,
+    the ``fn=`` of a reducer, a ``Derived``, a service factory or a LangChain
+    callback handler, or in a function, a tool or a graph that one of them
+    runs in the ``EventGraph`` thread. A callback handler fires in the step
+    when it reports a run in the step, such as ``on_tool_start()`` of a tool
+    that the handler runs. Outside a handler step, the call can be in the
+    ``fn=`` of a reducer of the seed events, in the ``is_set()`` of a
+    ``pause_on=`` or ``stop_on=`` signal, or in a field value that an
+    ``@on()`` field matcher compares. The call raises this error where it is
+    made. It takes no answer, and the thread opens no question. A
+    ``GraphInterrupt`` that user code raises itself, such as the deprecated
+    ``NodeInterrupt``, gets this error too.
+
+    Two places get no such error. A callback handler at the boundary of a
+    node, such as ``on_chain_start()`` of the handler node, runs outside the
+    handler step, and its call can store a raw pause. The ``fold=`` of a
+    ``FoldReducer`` and the ``reducer=`` merge of a reducer run in the channel
+    update of LangGraph, outside each node. Their call raises the
+    ``RuntimeError`` of LangGraph.
     """
 
     def __init__(self, caller: str, call: str, next_step: str) -> None:
@@ -45,10 +53,11 @@ class RawInterruptError(TypeError):
 
 
 _IN_A_HANDLER = (
-    "The call can be in the handler body, an invariant, a reducer, a Derived or "
-    "a service factory, or in a function, a tool or a graph that one of them "
-    "runs in the EventGraph thread. Return an Interrupted subclass from the "
-    "handler instead. Its answer comes back as an event."
+    "The call can be in the handler body, an invariant, the fn= of a reducer, a "
+    "Derived, a service factory or a LangChain callback handler, or in a "
+    "function, a tool or a graph that one of them runs in the EventGraph thread. "
+    "Remove the call. To ask a question, return an Interrupted subclass from "
+    "the handler instead. Its answer comes back as an event."
 )
 _IN_THE_LIBRARY = (
     "Remove the call. To ask a question, return an Interrupted subclass from a "

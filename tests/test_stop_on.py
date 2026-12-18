@@ -411,6 +411,34 @@ def describe_stop_on():
 
                 assert state.interrupted == ApprovalRequested(draft="go")
 
+    def when_the_signal_raises_while_a_handler_awaits():
+
+        async def it_cancels_the_handler_before_the_run_raises():
+            started = asyncio.Event()
+            release = asyncio.Event()
+            effects: list[str] = []
+
+            class _Failing:
+                def is_set(self) -> bool:
+                    if started.is_set():
+                        raise LookupError("signal store lost")
+                    return False
+
+            @on(Started)
+            async def slow(event: Started) -> Ended:
+                started.set()
+                await release.wait()
+                effects.append("late effect")
+                return Ended(result="done")
+
+            with pytest.raises(LookupError):
+                await EventGraph([slow]).ainvoke(Started(data="go"), stop_on=_Failing())
+            release.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            assert effects == []
+
     def when_the_handler_await_loses_the_first_cancel():
 
         async def it_cancels_the_handler_again(short_stop_grace):

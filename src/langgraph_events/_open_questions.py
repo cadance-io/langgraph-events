@@ -2,7 +2,8 @@
 
 A handler pauses only by returning an :class:`Interrupted`, so each question
 of a thread is one. Stored data can still hold another value, and so can a
-raw ``interrupt()`` call in a LangChain callback handler. Each reader of
+raw ``interrupt()`` call in a LangChain callback handler at the boundary
+of a node. Each reader of
 a pending interrupt takes it through :func:`read_questions`, which refuses
 such a value.
 """
@@ -49,7 +50,8 @@ class UnreadableInterruptError(ValueError):
     checkpointer cannot rebuild, a migration that maps a stored
     ``Interrupted`` onto a class that is not one, or a pause that an older
     release stored for a raw ``langgraph.types.interrupt()`` call. In this
-    release, a raw call in a LangChain callback handler also gives one.
+    release, a raw call in a LangChain callback handler at the boundary of a
+    node also gives one.
     """
 
     def __init__(self, unreadable: list[Interrupt]) -> None:
@@ -63,10 +65,10 @@ class UnreadableInterruptError(ValueError):
             "stored class, a migration maps it onto a class that is not an "
             "Interrupted, an older release stored a raw "
             "langgraph.types.interrupt() call, or a LangChain callback handler "
-            "made one. For a class, make it importable again, or make the "
-            "target of the migration an Interrupted. For a callback handler, "
-            "remove the call. To drop "
-            "the question, end the pause with graph.event_store.abandon(config). "
+            "at the boundary of a node made one. For a class, make it importable "
+            "again, or make the target of the migration an Interrupted. For a "
+            "callback handler, remove the call. To drop the question, end the "
+            "pause with graph.event_store.abandon(config). "
             "A resume by interrupt id answers a raw call only in some cases. See "
             "'A pending interrupt that is not an Interrupted' in "
             "docs/control-flow.md."

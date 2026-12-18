@@ -188,7 +188,7 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 
 ### A raw `interrupt()` in a handler
 
-A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in user code that the library runs raises [`RawInterruptError`](api.md#errors), a `TypeError`, where the call is made. This user code is the handler body, its invariants, the reducers, a `Derived` and a service factory. Each function, tool or LangGraph graph that one of them runs in the `EventGraph` thread is user code too. The `is_set()` of a `pause_on=` or `stop_on=` signal, and a field value that an `@on()` field matcher compares, are user code too. Only an `Interrupted` puts a question and its answer into the event log, so the library refuses a raw call.
+A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in user code that the library runs raises [`RawInterruptError`](api.md#errors), a `TypeError`, where the call is made. This user code is the handler body, its invariants, the `fn=` of each reducer, a `Derived` and a service factory. A LangChain callback handler that fires in a handler step is user code too, for example `on_tool_start()` of a tool that the handler runs. Each function, tool or LangGraph graph that one of them runs in the `EventGraph` thread is user code too. The `is_set()` of a `pause_on=` or `stop_on=` signal, and a field value that an `@on()` field matcher compares, are user code too. Only an `Interrupted` puts a question and its answer into the event log, so the library refuses a raw call.
 
 - The call takes no answer, and the thread opens no question. The run raises the error.
 - `raises=Exception` on the handler does not catch it.
@@ -196,8 +196,8 @@ A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.
 - LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the code.
 - A `GraphInterrupt` that user code raises itself, such as the deprecated `NodeInterrupt`, gets the same error.
 - The message names the place of the call and the next step.
-- To fix a handler step, return an `Interrupted` subclass from the handler. Its answer comes back as an event, which another handler takes.
-- To fix a reducer of the seed events, a signal or a field value, remove the call.
+- To fix a handler step, remove the call. To ask a question, return an `Interrupted` subclass from the handler. Its answer comes back as an event, which another handler takes.
+- To fix the `fn=` of a reducer of the seed events, a signal or a field value, remove the call.
 
 For two questions, return one `Interrupted` from each of two handler calls. The answer to the first question starts the second handler call:
 
@@ -239,9 +239,10 @@ These uses of `interrupt()` have no replacement:
 - A question that is not an event, for example a `str` or a `dict`.
 - `interrupt(..., response_schema=)`.
 
-The refusal protects the `EventGraph` thread. It has two limits:
+The refusal protects the `EventGraph` thread. It has three limits:
 
-- A LangChain callback handler, for example its `on_chain_start()`, runs outside the nodes of the library. The library does not refuse a call of `interrupt()` in it. With `raise_error = True` on the callback handler, the call stores a raw pause in the thread. Each reader of the open questions then raises `UnreadableInterruptError`. With `raise_error = False`, LangChain logs the error of the call, and the run goes on. On the next resume, the call in the callback handler takes the answer, and the thread asks the same question again. Do not call `interrupt()` in a callback handler.
+- A LangChain callback handler at the boundary of a node, for example `on_chain_start()` of the handler node, runs outside the handler step. The library does not refuse a call of `interrupt()` in it. With `raise_error = True` on the callback handler, the call stores a raw pause in the thread. Each reader of the open questions then raises `UnreadableInterruptError`. With `raise_error = False`, LangChain logs the error of the call, and the run goes on. On the next resume, the call in the callback handler takes the answer, and the thread asks the same question again. Do not call `interrupt()` in a callback handler.
+- A call of `interrupt()` in the `fold=` of a `FoldReducer` or in the `reducer=` merge of a reducer raises the `RuntimeError` of LangGraph, also at each later `get_state()`, and stores no pause.
 - A handler can run a graph with its own checkpointer and its own thread id. That graph pauses in its own thread, and returns LangGraph's result to the handler. The library does not see that pause, does not show it as a question, and does not support it.
 
 ### A pending interrupt that is not an `Interrupted`
@@ -251,7 +252,7 @@ Stored data can hold such a pending interrupt. In this release, one more case ca
 - An `Interrupted` whose class the serde cannot rebuild. With LangGraph's default serde, it reads as `None` or as a `dict`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
 - A stored `Interrupted` that a migration maps onto a class that is not an `Interrupted`. See [Retiring an Interrupted subclass](retiring-interrupted.md).
 - A pause that an older release stored for a raw `interrupt()` call.
-- A raw `interrupt()` call in a LangChain callback handler. See [A raw `interrupt()` in a handler](#a-raw-interrupt-in-a-handler).
+- A raw `interrupt()` call in a LangChain callback handler at the boundary of a node. See [A raw `interrupt()` in a handler](#a-raw-interrupt-in-a-handler).
 
 Each reader of the open questions refuses such a thread with [`UnreadableInterruptError`](api.md#errors), a `ValueError`. The message names the type and the id of each such interrupt. These readers refuse it:
 
