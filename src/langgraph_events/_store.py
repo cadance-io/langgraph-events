@@ -702,7 +702,9 @@ class EventStore:
 
         No other serde degrades an identity, so the sweep would return
         an empty mapping while seeing nothing. The default LangGraph
-        serializer revives a deleted class as ``None`` with no error.
+        serializer revives a deleted class with no error: as ``None``
+        before ``langgraph-checkpoint`` 4.3.0, and as a ``dict`` of its
+        stored fields from 4.3.0.
         """
         from langgraph_events.serde._jsonplus import (  # noqa: PLC0415
             NamespaceAwareSerde,

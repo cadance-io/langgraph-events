@@ -17,7 +17,11 @@ from typing import Any
 
 import pytest
 from _dict_saver import DictSaver
-from conftest import Ended, Started
+from conftest import (
+    A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+    Ended,
+    Started,
+)
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -997,16 +1001,35 @@ def describe_rewrite_store_refusals():
             saver.serde = NamespaceAwareSerde(events=(Started,))
             return EventGraph([_completes], checkpointer=saver)
 
-        def it_refuses_the_thread_and_names_the_channel():
+        def _refused_reason() -> str:
             graph = _langgraph_written(MemorySaver())
 
             thread = _only(graph.event_store.plan_rewrite(thread_ids=["t1"]))
 
-            assert thread.reason.startswith(
-                "channel 'events' holds 1 entry that revives as NoneType, not as "
-                "an event."
-            )
             assert "delete_thread()" in thread.reason
+            return thread.reason
+
+        def when_langgraph_checkpoint_is_older_than_4_3_0():
+            @pytest.mark.skipif(
+                A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                reason="langgraph-checkpoint 4.3.0 returns the stored fields",
+            )
+            def it_refuses_the_thread_and_names_NoneType():
+                assert _refused_reason().startswith(
+                    "channel 'events' holds 1 entry that revives as NoneType, not "
+                    "as an event."
+                )
+
+        def when_langgraph_checkpoint_is_4_3_0_or_newer():
+            @pytest.mark.skipif(
+                not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                reason="langgraph-checkpoint before 4.3.0 returns None",
+            )
+            def it_refuses_the_thread_and_names_dict():
+                assert _refused_reason().startswith(
+                    "channel 'events' holds 1 entry that revives as dict, not as "
+                    "an event."
+                )
 
         def when_a_completed_sibling_write_holds_the_entry():
             # The thread paused in its first superstep, so its history
@@ -1029,21 +1052,46 @@ def describe_rewrite_store_refusals():
                 saver.serde = NamespaceAwareSerde(events=(Started, _Hold))
                 return graph
 
-            def it_names_the_task_and_the_channel():
+            def _refusal() -> tuple[str, str]:
+                """The reason of the refusal, and its start up to the
+                class name of the entry."""
                 saver = MemorySaver()
                 graph = _paused_beside_the_entry(saver)
 
                 thread = _only(graph.event_store.rewrite_store(thread_ids=["t1"]))
 
-                assert thread.reason.startswith(
+                start = (
                     f"thread has a completed task write on task "
                     f"{_task_writing(saver, _cfg('t1'), 'events')!r} in channel "
-                    f"'events' that holds 1 entry that revives as NoneType, not "
-                    f"as an event. "
+                    f"'events' that holds 1 entry that revives as "
                 )
-                assert thread.reason.endswith(
-                    "delete_thread() if nobody needs it, then rerun"
+                return thread.reason, start
+
+            def when_langgraph_checkpoint_is_older_than_4_3_0():
+                @pytest.mark.skipif(
+                    A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                    reason="langgraph-checkpoint 4.3.0 returns the stored fields",
                 )
+                def it_names_the_task_the_channel_and_NoneType():
+                    reason, start = _refusal()
+
+                    assert reason.startswith(f"{start}NoneType, not as an event. ")
+                    assert reason.endswith(
+                        "delete_thread() if nobody needs it, then rerun"
+                    )
+
+            def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                @pytest.mark.skipif(
+                    not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                    reason="langgraph-checkpoint before 4.3.0 returns None",
+                )
+                def it_names_the_task_the_channel_and_dict():
+                    reason, start = _refusal()
+
+                    assert reason.startswith(f"{start}dict, not as an event. ")
+                    assert reason.endswith(
+                        "add each class to allowed_msgpack_modules, then rerun"
+                    )
 
             async def it_refuses_the_thread_through_the_async_saver():
                 graph = _paused_beside_the_entry(MemorySaver())

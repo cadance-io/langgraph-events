@@ -10,17 +10,28 @@ The table gives the effect of each change on a thread that already has a checkpo
 |---|---|---|
 | Add a handler | It takes part at the next run. | None |
 | Add an event class | It is emitted and matched normally. | None |
-| Remove an event class | Its stored instances stay in the log, and no handler matches them. Under `NamespaceAwareSerde` a read of the thread raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Map the identity onto a tombstone. See [Recovering a delete-first deployment](retiring-interrupted.md#recovering-a-delete-first-deployment) |
+| Remove an event class | Its stored instances stay in the log, and no handler matches them. Under `NamespaceAwareSerde` a read of the thread raises `Cannot revive`. Under LangGraph's default serde the read raises no error. With `langgraph-checkpoint` older than 4.3.0 the instance revives as `None`. From 4.3.0 it revives as a `dict` of its stored fields. See [A class that LangGraph cannot rebuild](#a-class-that-langgraph-cannot-rebuild). | Map the identity onto a tombstone. See [Recovering a delete-first deployment](retiring-interrupted.md#recovering-a-delete-first-deployment) |
 | Remove an `Interrupted` subclass | A paused thread holds a pending `__interrupt__` write that names the class. The write cannot revive. | `abandon()` each paused thread first. See [Retiring an Interrupted subclass](retiring-interrupted.md) |
 | Move, rename or delete a value class | A stored value names a class that no longer imports. LangGraph returns raw data or `None`, with no error. | Declare `@migrate_value_from`. To delete the class, see [Removing a damaged value on purpose](#removing-a-damaged-value-on-purpose) |
 | Drop, merge or retype a field of a dataclass or a pydantic value class | LangGraph calls the constructor with the stored fields. When the constructor refuses them, a pydantic model falls back to `model_construct`, which drops an unknown field with no error. | Declare `@transform_fields` on the value class. See [Reshaping the fields of a value class](#reshaping-the-fields-of-a-value-class) |
 | Remove a handler | An event that only the removed handler subscribed to is not delivered, and the run halts early. A thread paused inside the handler cannot resume. `resume()` raises `UnresumableError` by default. | Declare `@on(previously=...)`, or `abandon()` the paused thread |
 | Rename or move a handler | A thread paused inside the handler cannot resume. | Declare `@on(previously="old_name")`. See [Handler renames](#handler-renames) |
-| Rename or move an event class | Under `NamespaceAwareSerde` a read raises `Cannot revive`. Under LangGraph's default serde the instance revives as `None`, with no error. | Declare `@migrate_from`. The [migration gate](migration-gate.md#the-migration-gate) reports an undeclared rename in CI |
+| Rename or move an event class | Under `NamespaceAwareSerde` a read raises `Cannot revive`. Under LangGraph's default serde the read raises no error. With `langgraph-checkpoint` older than 4.3.0 the instance revives as `None`. From 4.3.0 it revives as a `dict` of its stored fields. See [A class that LangGraph cannot rebuild](#a-class-that-langgraph-cannot-rebuild). | Declare `@migrate_from`. The [migration gate](migration-gate.md#the-migration-gate) reports an undeclared rename in CI |
 | Add a reducer | Its channel holds no history. Only the events after the next run contribute. | Rebuild the channel with [`replay_reducer`](#recovering-with-replay_reducer) |
 | Remove a reducer | Its channel value is dropped from the checkpoint, with no error. | None |
 
 Prefer an additive change. Removal is safe only when no thread is in flight, or after `abandon()` settled each paused thread. A new `thread_id` after a structural change avoids every case above.
+
+### A class that LangGraph cannot rebuild
+
+LangGraph's reader cannot rebuild a stored dataclass instance when its class no longer imports, or when its constructor refuses the stored fields. An event that LangGraph's default serde wrote is such an instance. The reader raises no error. Its result depends on the version of `langgraph-checkpoint`:
+
+| `langgraph-checkpoint` | The reader returns | A later checkpoint of the thread |
+|---|---|---|
+| Older than 4.3.0 | `None` | Stores `None`. The stored fields are lost |
+| 4.3.0 or newer | The stored fields as a `dict`. It logs `Could not reconstruct <module>.<Name> from checkpoint (<error>); returning its serialized data instead.` | Stores the `dict`. The stored fields are kept |
+
+A pydantic model whose class no longer imports reads as a `dict` of its stored fields on each version. A [plan](migration-gate.md#a-checkpoint-that-a-plan-refuses) refuses a thread whose log holds either result.
 
 ## Two tracks, one model
 
@@ -334,7 +345,7 @@ A reducer projection lives in a checkpoint channel value. Events already migrate
 | `ScalarReducer` holding one event, class renamed | Migrates | None |
 | `dict[str, list[Event]]` grouping reducer, event renamed | Migrates | None |
 | Plain dataclass channel, new field with a default | Revives with the dataclass default | None |
-| Plain dataclass channel, new required field | **Revives as `None`, with no error** | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
+| Plain dataclass channel, new required field | **Revives with no error.** With `langgraph-checkpoint` older than 4.3.0 it revives as `None`. From 4.3.0 it revives as a `dict` of its stored fields. See [A class that LangGraph cannot rebuild](#a-class-that-langgraph-cannot-rebuild) | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
 | Pydantic model channel, new required field | **Revives malformed.** It passes `isinstance`, then raises `AttributeError` on access | [`replay_reducer`](#recovering-with-replay_reducer) or strict mode |
 | Reducer output shape changed | Revives as the old shape, and a consumer fails downstream | [`replay_reducer`](#recovering-with-replay_reducer) |
 | Projection function semantics changed | Stale data, with no exception | [`replay_reducer`](#recovering-with-replay_reducer), the only fix |
@@ -375,7 +386,7 @@ The library owns the read migrations for its own framework events. Every `Namesp
 - `CancelledOnSignal` and `HandlerCutOnSignal` have no framework migration. No release before 0.53.0 wrote them.
 - Before 0.6.0, LangGraph's own `JsonPlusSerializer` wrote each event in its constructor record form. `NamespaceAwareSerde` reads such a record of a framework event through these migrations, and a rewrite stores it in the form of `NamespaceAwareSerde`. A plan reads such a record as a rewrite until then. A record of your own class in that form stays with LangGraph's reader. See [A checkpoint that a plan refuses](migration-gate.md#a-checkpoint-that-a-plan-refuses).
 - A framework event is always written under its own live identity. The `legacy_write=True` guards judge your own migrations only.
-- Only `NamespaceAwareSerde` applies these migrations. With LangGraph's plain `JsonPlusSerializer`, an old `RunPaused` or `HandlerRaised` revives as `None`, with no error. `EventGraph(checkpointer=...)` keeps the serializer of the checkpointer. Only `EventGraph.from_namespaces` puts a `NamespaceAwareSerde` on it. Otherwise, pass `serde=NamespaceAwareSerde(...)` to the checkpointer yourself.
+- Only `NamespaceAwareSerde` applies these migrations. With LangGraph's plain `JsonPlusSerializer`, an old `RunPaused` or `HandlerRaised` revives with no error. With `langgraph-checkpoint` older than 4.3.0 it revives as `None`. From 4.3.0 it revives as a `dict` of its stored fields. See [A class that LangGraph cannot rebuild](#a-class-that-langgraph-cannot-rebuild). `EventGraph(checkpointer=...)` keeps the serializer of the checkpointer. Only `EventGraph.from_namespaces` puts a `NamespaceAwareSerde` on it. Otherwise, pass `serde=NamespaceAwareSerde(...)` to the checkpointer yourself.
 - A migration of your own on an identity that the library migrates, for example a `split_event` on `HandlerRaised`, raises `ValueError` at construction. Declare it on a subclass of your own, which has its own identity.
 - A framework split keys on the framework class only, so a subclass of `HandlerRaised` that you declared is not split. If 0.40.0 stored your subclass, its payload carries the `abandoned_for_deadline` key. Drop the key with a `@transform_fields` on your subclass. If your subclass can carry `True`, map the value to a field of your own before you pop it.
 

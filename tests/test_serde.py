@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import ormsgpack
 import pytest
-from conftest import Started
+from conftest import A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS, Started
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -4252,14 +4252,30 @@ def describe_pending_reducer_write():
 
     def when_the_event_is_nested():
 
-        def it_revives_the_event_as_None():
+        def _revived() -> object:
             stored = JsonPlusSerializer().dumps_typed(
                 _Contributions([Tally.Bumped(by=3)])
             )
 
-            revived = NamespaceAwareSerde().loads_typed(stored)
+            return NamespaceAwareSerde().loads_typed(stored)
 
-            assert revived == _Contributions([None])
+        def when_langgraph_checkpoint_is_older_than_4_3_0():
+
+            @pytest.mark.skipif(
+                A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                reason="langgraph-checkpoint 4.3.0 returns the stored fields",
+            )
+            def it_revives_the_event_as_None():
+                assert _revived() == _Contributions([None])
+
+        def when_langgraph_checkpoint_is_4_3_0_or_newer():
+
+            @pytest.mark.skipif(
+                not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+                reason="langgraph-checkpoint before 4.3.0 returns None",
+            )
+            def it_revives_the_event_as_a_dict_of_its_stored_fields():
+                assert _revived() == _Contributions([{"by": 3}])
 
     def when_a_stored_nested_event_was_renamed():
 

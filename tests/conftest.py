@@ -33,6 +33,13 @@ _T = TypeVar("_T")
 EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
 """From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
 
+A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS = Version(
+    version("langgraph-checkpoint")
+) >= Version("4.3.0")
+"""From ``langgraph-checkpoint`` 4.3.0, LangGraph's reader returns the stored
+fields of a class that it cannot rebuild as a ``dict``. Before, it returns
+``None``."""
+
 
 class LoadCountingSaver(MemorySaver):
     """A ``MemorySaver`` that counts each async checkpoint load."""
