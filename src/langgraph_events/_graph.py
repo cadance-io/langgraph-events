@@ -30,6 +30,7 @@ from langgraph_events._run_signals import _RunSignals
 from langgraph_events._services import Services
 from langgraph_events._stop import ResumeValue, resume_command
 from langgraph_events._store import EventStore
+from langgraph_events._thread_phase import aread_phase, read_phase
 from langgraph_events._topology import EventTopology, namespace_handlers
 from langgraph_events._warn import warn_user
 
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from langgraph_events._namespace import NamespaceModel
     from langgraph_events._reducer import BaseReducer, Derived
     from langgraph_events._reflection import Reflection
+    from langgraph_events._thread_phase import ThreadPhase
     from langgraph_events._types import PauseSignal
 
     _GraphInput = dict[str, Any] | LGCommand
@@ -101,6 +103,10 @@ class GraphState(NamedTuple):
     checkpoint, also after its answer. A resume can fail after LangGraph stored
     the answer. A later ``resume()`` then applies the stored answer and ignores
     its own value, a :class:`Dismissed` too.
+
+    :meth:`EventGraph.get_phase` gives each open interrupt with its id. It
+    refuses the first two cases. In the third case it gives :class:`Failed`,
+    and the answered question is not in ``Failed.waiting``.
     """
 
     events: EventLog
@@ -1035,6 +1041,22 @@ class EventGraph:
         """
         require_checkpointer(self, "aget_state")
         return self._graph_state(await self.compiled.aget_state(config))
+
+    def get_phase(self, config: RunnableConfig) -> ThreadPhase:
+        """The phase of the latest checkpoint of the thread. See :data:`ThreadPhase`.
+
+        Raises:
+            ValueError: The graph has no checkpointer, or *config* names a
+                ``checkpoint_id``.
+            RuntimeError: The installed LangGraph is older than 1.2.20.
+            UnreadableInterruptError: The value of a pending interrupt is not
+                an :class:`Interrupted`.
+        """
+        return read_phase(self.compiled, self.event_store, config)
+
+    async def aget_phase(self, config: RunnableConfig) -> ThreadPhase:
+        """Async version of :meth:`get_phase`."""
+        return await aread_phase(self.compiled, self.event_store, config)
 
     # --- LLM token helpers ---
 

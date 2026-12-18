@@ -254,16 +254,20 @@ def _written_loss(
     return None
 
 
-def _interrupt_payloads(writes: Sequence[tuple[str, str, Any]]) -> list[Any]:
-    """Every payload inside the ``__interrupt__`` pending writes. A write
+def interrupt_entries(writes: Iterable[tuple[str, str, object]]) -> list[object]:
+    """Every entry inside the ``__interrupt__`` pending writes. A write
     holds one ``Interrupt`` or a sequence of them, a framework detail."""
-    payloads: list[Any] = []
+    entries: list[object] = []
     for _task_id, channel, value in writes:
         if channel != _INTERRUPT_CHANNEL:
             continue
-        entries = value if isinstance(value, (list, tuple)) else [value]
-        payloads.extend(getattr(entry, "value", entry) for entry in entries)
-    return payloads
+        entries.extend(value if isinstance(value, (list, tuple)) else [value])
+    return entries
+
+
+def _interrupt_payloads(writes: Sequence[tuple[str, str, Any]]) -> list[Any]:
+    """Every payload inside the ``__interrupt__`` pending writes."""
+    return [getattr(entry, "value", entry) for entry in interrupt_entries(writes)]
 
 
 def _log_entries(values: dict[str, Any], channel: str) -> list[Any] | None:

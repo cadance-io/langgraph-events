@@ -356,8 +356,8 @@ class EventStore:
         one this library ships that raises ``Cannot revive`` in the
         first place.
 
-        Used by :meth:`_read_checkpoint_tuple`/
-        :meth:`_aread_checkpoint_tuple` and by
+        Used by :meth:`read_checkpoint_tuple`/
+        :meth:`aread_checkpoint_tuple` and by
         :meth:`abandon`/:meth:`aabandon`, which must also read the
         thread's event log and settle it despite the same unrevivable
         identity.
@@ -371,7 +371,7 @@ class EventStore:
             return serde.tolerate_unresolved()
         return contextlib.nullcontext([])
 
-    def _read_checkpoint_tuple(
+    def read_checkpoint_tuple(
         self, config: RunnableConfig, method: str
     ) -> tuple[CheckpointTuple | None, list[UnrevivedIdentity]]:
         """*config*'s latest checkpoint tuple, read inside
@@ -398,10 +398,10 @@ class EventStore:
             ) from exc
         return tup, list(unresolved)
 
-    async def _aread_checkpoint_tuple(
+    async def aread_checkpoint_tuple(
         self, config: RunnableConfig, method: str
     ) -> tuple[CheckpointTuple | None, list[UnrevivedIdentity]]:
-        """Async sibling of :meth:`_read_checkpoint_tuple`, via
+        """Async sibling of :meth:`read_checkpoint_tuple`, via
         ``aget_tuple``."""
         thread_id = config.get("configurable", {}).get("thread_id")
         try:
@@ -419,10 +419,10 @@ class EventStore:
     ) -> _PendingInterrupts:
         """*config*'s latest checkpoint's pending interrupt(s), read
         straight from the checkpointer through
-        :meth:`_read_checkpoint_tuple`. See
+        :meth:`read_checkpoint_tuple`. See
         :meth:`_pending_interrupt_writes`.
         """
-        tup, _unresolved = self._read_checkpoint_tuple(config, method)
+        tup, _unresolved = self.read_checkpoint_tuple(config, method)
         if tup is None:
             return _PendingInterrupts(
                 has_interrupt=False, events=[], unresolved_names=[]
@@ -433,8 +433,8 @@ class EventStore:
         self, config: RunnableConfig, method: str
     ) -> _PendingInterrupts:
         """Async sibling of :meth:`_read_pending_interrupts`, via
-        :meth:`_aread_checkpoint_tuple`."""
-        tup, _unresolved = await self._aread_checkpoint_tuple(config, method)
+        :meth:`aread_checkpoint_tuple`."""
+        tup, _unresolved = await self.aread_checkpoint_tuple(config, method)
         if tup is None:
             return _PendingInterrupts(
                 has_interrupt=False, events=[], unresolved_names=[]
@@ -767,7 +767,7 @@ class EventStore:
         found: dict[str, list[str]] = {}
         for tid in ids:
             cfg = self._thread_config(tid)
-            _tup, unresolved = self._read_checkpoint_tuple(cfg, "unrevivable_threads")
+            _tup, unresolved = self.read_checkpoint_tuple(cfg, "unrevivable_threads")
             if unresolved:
                 found[tid] = self._unrevived_qualnames(unresolved)
         return found
@@ -781,7 +781,7 @@ class EventStore:
         found: dict[str, list[str]] = {}
         for tid in ids:
             cfg = self._thread_config(tid)
-            _tup, unresolved = await self._aread_checkpoint_tuple(
+            _tup, unresolved = await self.aread_checkpoint_tuple(
                 cfg, "aunrevivable_threads"
             )
             if unresolved:
@@ -903,7 +903,7 @@ class EventStore:
         """The latest checkpoint at *cfg*, and the plan of it."""
         decoded: list[DecodedValue] = []
         with serde.record_reads(decoded):
-            tup, unresolved = self._read_checkpoint_tuple(cfg, method)
+            tup, unresolved = self.read_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
 
     @staticmethod
@@ -1048,5 +1048,5 @@ class EventStore:
         """Async sibling of :meth:`_read_and_plan`."""
         decoded: list[DecodedValue] = []
         with serde.record_reads(decoded):
-            tup, unresolved = await self._aread_checkpoint_tuple(cfg, method)
+            tup, unresolved = await self.aread_checkpoint_tuple(cfg, method)
         return tup, _plan_read(plan, cfg, tup, unresolved, decoded)
