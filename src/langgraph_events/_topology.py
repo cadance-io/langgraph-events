@@ -41,19 +41,21 @@ from langgraph_events._hints import _resolve_hints_and_errors
 from langgraph_events._identity import command_identity
 from langgraph_events._internal import (
     _InputState,
-    _leaf_node,
     _OutputState,
     build_state_schema,
-    make_dispatch,
     make_handler_node,
-    make_router_node,
-    make_seed_leaf,
-    router_dispatches,
 )
 from langgraph_events._labels import distinct_labels, escalating_labels
 from langgraph_events._namespace import NamespaceModel
 from langgraph_events._namespace._command_privacy import enforce_command_privacy
 from langgraph_events._reducer_registry import ReducerRegistry, ReducerSelection
+from langgraph_events._routing import (
+    leaf_node,
+    make_dispatch,
+    make_router_node,
+    make_seed_leaf,
+    router_dispatches,
+)
 from langgraph_events._types import (
     StateDict,  # noqa: TC001 - LangChain reads the node signatures at run time
 )
@@ -522,7 +524,7 @@ def _refusing_node(meta: HandlerMeta) -> RunnableLambda:
     async def arefuse(state: StateDict) -> StateDict:
         return refuse(state)
 
-    return _leaf_node(refuse, arefuse, meta.name)
+    return leaf_node(refuse, arefuse, meta.name)
 
 
 def namespace_handlers(
@@ -958,7 +960,7 @@ class EventTopology:
 
         graph.add_node("__seed__", cast("Any", make_seed_leaf(reducers)))
         graph.add_node(
-            "__router__", cast("Any", _leaf_node(router_node, arouter, "__router__"))
+            "__router__", cast("Any", leaf_node(router_node, arouter, "__router__"))
         )
 
         nodes = (

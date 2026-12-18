@@ -21,45 +21,72 @@ if TYPE_CHECKING:
 
 
 class RawInterruptError(TypeError):
-    """User code of a graph step called a raw ``langgraph.types.interrupt()``.
+    """User code that the library runs called a raw ``langgraph.types.interrupt()``.
 
-    The call can be in a handler body, an invariant, a reducer, a ``Derived``
-    or a service factory, or in a function, a tool or a graph that one of
-    them runs. The call raises this error where it is made. It takes no
+    In a handler step, the call can be in the handler body, an invariant, a
+    reducer, a ``Derived`` or a service factory, or in a function, a tool or
+    a graph that one of them runs in the ``EventGraph`` thread. Outside a
+    handler step, the call can be in
+    a reducer of the seed events, in the ``is_set()`` of a ``pause_on=`` or
+    ``stop_on=`` signal, or in a field value that an ``@on()`` field matcher
+    compares. The call raises this error where it is made. It takes no
     answer, and the thread opens no question. A ``GraphInterrupt`` that user
     code raises itself, such as the deprecated ``NodeInterrupt``, gets this
-    error too.
+    error too. A LangChain callback handler runs outside the nodes of the
+    library, so its call gets no such error.
     """
 
-    def __init__(self, caller: str, call: str) -> None:
+    def __init__(self, caller: str, call: str, next_step: str) -> None:
         super().__init__(
-            f"{caller} {call}. It can be in the handler body, an invariant, a "
-            "reducer, a Derived or a service factory, or in a function, a tool "
-            "or a graph that one of them runs. The library refuses it, because "
-            "its answer goes back to the call and not into the event log. "
-            "Return an Interrupted subclass from the handler instead. Its "
-            "answer comes back as an event."
+            f"{caller} {call}. The library refuses a raw pause, because only an "
+            f"Interrupted puts a question and its answer into the event log. "
+            f"{next_step}"
         )
 
 
+_IN_A_HANDLER = (
+    "The call can be in the handler body, an invariant, a reducer, a Derived or "
+    "a service factory, or in a function, a tool or a graph that one of them "
+    "runs in the EventGraph thread. Return an Interrupted subclass from the "
+    "handler instead. Its answer comes back as an event."
+)
+_IN_THE_LIBRARY = (
+    "Remove the call. To ask a question, return an Interrupted subclass from a "
+    "handler. Its answer comes back as an event."
+)
+
+
 class RawInterruptGuard:
-    """The one owner of the refusal of a raw pause in a graph step.
+    """The one owner of the refusal of a raw pause in user code.
 
     ``langgraph.types.interrupt()`` reads the pause state of the step from
-    the config of the running node. In :meth:`scope`, user code reads a copy
-    of that config. In the copy, each read of the pause state raises
-    :class:`RawInterruptError`. So a raw call takes no answer and moves no
-    counter of LangGraph. :meth:`pause` asks the question of the library
-    with the real state.
+    the config of the running node. In :meth:`scope` and :meth:`refusing`,
+    user code reads a copy of that config. In the copy, each read of the
+    pause state raises :class:`RawInterruptError`. So a raw call takes no
+    answer and moves no counter of LangGraph. :meth:`pause` asks the question
+    of the library with the real state.
     """
 
-    def __init__(self, caller: str) -> None:
+    def __init__(self, caller: str, next_step: str) -> None:
         self._caller = caller
+        self._next_step = next_step
         self._real: RunnableConfig | None = None
         self._own: GraphInterrupt | None = None
 
+    @classmethod
+    def of_handler(cls, name: str) -> RawInterruptGuard:
+        """The guard of the step of handler *name*."""
+        return cls(f"Handler {name!r}", _IN_A_HANDLER)
+
+    @classmethod
+    def of_library(cls, caller: str) -> RawInterruptGuard:
+        """The guard of user code that a library node or edge runs."""
+        return cls(caller, _IN_THE_LIBRARY)
+
     def _refuse(self, *_: object) -> NoReturn:
-        raise RawInterruptError(self._caller, "called langgraph.types.interrupt()")
+        raise RawInterruptError(
+            self._caller, "called langgraph.types.interrupt()", self._next_step
+        )
 
     def _guarded(self, config: RunnableConfig) -> RunnableConfig:
         """A copy of *config* whose pause state refuses each raw call."""
@@ -90,14 +117,37 @@ class RawInterruptGuard:
                 f"{self._caller} ran outside a LangGraph node. This is a framework bug."
             )
         self._real = real
+        with self._refusing(real):
+            yield self._guarded(config)
+
+    @contextmanager
+    def refusing(self) -> Iterator[None]:
+        """Run a block of user code that does not read the config.
+
+        Outside a LangGraph step, the block runs as it is. A call outside a
+        node, and a branch that ``update_state()`` runs, have no pause state.
+        There, ``interrupt()`` raises an error of LangGraph, so it cannot pause.
+
+        Raises:
+            RawInterruptError: User code raised a ``GraphInterrupt`` itself.
+        """
+        real = var_child_runnable_config.get()
+        if real is None or CONFIG_KEY_SCRATCHPAD not in real.get("configurable", {}):
+            yield
+            return
+        with self._refusing(real):
+            yield
+
+    @contextmanager
+    def _refusing(self, real: RunnableConfig) -> Iterator[None]:
         token = var_child_runnable_config.set(self._guarded(real))
         try:
-            yield self._guarded(config)
+            yield
         except GraphInterrupt as exc:
             if exc is self._own:
                 raise
             raise RawInterruptError(
-                self._caller, f"raised {type(exc).__name__}"
+                self._caller, f"raised {type(exc).__name__}", self._next_step
             ) from None
         finally:
             var_child_runnable_config.reset(token)

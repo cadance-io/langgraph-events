@@ -3795,7 +3795,7 @@ def describe_EventGraph():
                     ``dispatch`` returns ``END``) and must not append
                     another ``RunPaused`` to the events channel.
                     """
-                    from langgraph_events._internal import make_router_node
+                    from langgraph_events._routing import make_router_node
                     from langgraph_events._run_signals import _RunSignals
 
                     router = make_router_node(max_rounds=100)

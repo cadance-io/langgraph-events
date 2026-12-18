@@ -15,13 +15,13 @@ from langgraph_events._graph import (
     named_interrupts,
     require_checkpointer,
 )
-from langgraph_events._internal import make_seed_node
 from langgraph_events._open_questions import (
     InterruptFrame,
     UnreadableInterruptError,
     read_questions,
 )
 from langgraph_events._reducer import StateRead
+from langgraph_events._routing import make_seed_node
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence

@@ -1,8 +1,9 @@
 """User code that calls a raw ``langgraph.types.interrupt()`` is refused.
 
-The library runs the user code of a graph step with a pause state that
-refuses each raw call where it is made. Only an ``Interrupted`` that a
-handler returns can pause the thread.
+The library runs the user code of a graph step, of a ``pause_on=`` or
+``stop_on=`` signal and of a field match with a pause state that refuses each
+raw call where it is made. Only an ``Interrupted`` that a handler returns can
+pause the EventGraph thread.
 """
 
 import asyncio
@@ -12,14 +13,15 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import pytest
 from conftest import Ended, Started, typed_services
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - the library reads the factory hints at run time
 )
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.errors import NodeInterrupt
+from langgraph.errors import GraphInterrupt, NodeInterrupt
 from langgraph.graph import StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Interrupt, interrupt
 
 from langgraph_events import (
     Derived,
@@ -66,6 +68,43 @@ def _asking_subgraph() -> Any:
 
 
 _SUBGRAPH = _asking_subgraph()
+
+
+def _own_thread_subgraph() -> Any:
+    def node(state: _SubState) -> _SubState:
+        return {"x": str(interrupt("from a graph in its own thread"))}
+
+    graph = StateGraph(_SubState)
+    graph.add_node("n", node)
+    graph.set_entry_point("n")
+    return graph.compile(checkpointer=MemorySaver())
+
+
+_OWN_THREAD_SUBGRAPH = _own_thread_subgraph()
+
+
+class _AskingSignal:
+    def is_set(self) -> bool:
+        interrupt("from a signal")
+        return False
+
+
+class _AskingText(str):
+    __slots__ = ()
+
+    def __ne__(self, other: object) -> bool:
+        interrupt("from a field comparison")
+        return str.__ne__(self, other)
+
+
+class _AskingCallback(BaseCallbackHandler):
+    raise_error = True
+
+    def on_chain_start(self, serialized: Any, inputs: Any, **kwargs: Any) -> None:
+        if kwargs.get("name") == "ends":
+            # The outer start event of the same name runs with no node config.
+            with suppress(RuntimeError):
+                interrupt("from a callback")
 
 
 @tool
@@ -149,6 +188,29 @@ def behind_raises_exception(event: Started) -> Ended:
     return Ended(result=str(interrupt("which one?")))
 
 
+@on(Started, raises=Exception)
+def raises_node_interrupt_behind_raises(event: Started) -> Ended:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raise NodeInterrupt("which one?")
+
+
+@on(Started, raises=Exception)
+def raises_graph_interrupt_behind_raises(event: Started) -> Ended:
+    raise GraphInterrupt((Interrupt(value="which one?"),))
+
+
+@on(Started, data="a")
+def on_field_a(event: Started) -> Ended:
+    return Ended(result="x")
+
+
+@on(Started)
+def runs_a_graph_in_its_own_thread(event: Started) -> Ended:
+    out = _OWN_THREAD_SUBGRAPH.invoke({"x": ""}, _config("own-thread-inner"))
+    return Ended(result=",".join(sorted(out)))
+
+
 @on(HandlerRaised)
 def note_the_failure(event: HandlerRaised) -> None:
     return None
@@ -219,7 +281,46 @@ def _run_async(graph: EventGraph, thread_id: str) -> None:
     asyncio.run(graph.ainvoke(Started(), config=_config(thread_id)))
 
 
+def _run_sync_pause_on(graph: EventGraph, thread_id: str) -> None:
+    graph.invoke(Started(), config=_config(thread_id), pause_on=_AskingSignal())
+
+
+def _run_async_pause_on(graph: EventGraph, thread_id: str) -> None:
+    asyncio.run(
+        graph.ainvoke(Started(), config=_config(thread_id), pause_on=_AskingSignal())
+    )
+
+
+def _run_async_stop_on(graph: EventGraph, thread_id: str) -> None:
+    asyncio.run(
+        graph.ainvoke(Started(), config=_config(thread_id), stop_on=_AskingSignal())
+    )
+
+
+def _run_sync_field(graph: EventGraph, thread_id: str) -> None:
+    graph.invoke(Started(data=_AskingText("a")), config=_config(thread_id))
+
+
+def _run_async_field(graph: EventGraph, thread_id: str) -> None:
+    asyncio.run(
+        graph.ainvoke(Started(data=_AskingText("a")), config=_config(thread_id))
+    )
+
+
 _CALLED = "called langgraph.types.interrupt()"
+_SIGNAL = "The is_set() of a pause_on= or stop_on= signal"
+_FIELD = "The comparison of an event field with an @on() field matcher"
+
+# What the message tells the user to do. In a handler step, the question
+# moves to a returned Interrupted. In library code, the call goes away.
+_IN_A_HANDLER = (
+    "an invariant, a reducer, a Derived or a service factory",
+    "Return an Interrupted subclass from the handler instead.",
+)
+_IN_THE_LIBRARY = (
+    "Remove the call.",
+    "To ask a question, return an Interrupted subclass from a handler.",
+)
 
 _OUTSIDE_THE_BODY = [
     (
@@ -238,18 +339,6 @@ _OUTSIDE_THE_BODY = [
             ],
         ),
         f"Handler 'ends' {_CALLED}",
-    ),
-    (
-        "reducer of a seed event",
-        _graph(
-            ends,
-            reducers=[
-                Reducer[Started, str](
-                    name="seen", event_type=Started, fn=_asking_seed_reducer_fn
-                )
-            ],
-        ),
-        f"A reducer of the seed events {_CALLED}",
     ),
     (
         "Derived",
@@ -276,84 +365,147 @@ _OUTSIDE_THE_BODY = [
     ),
 ]
 
+_IN_A_HANDLER_CASES = [
+    pytest.param(
+        _graph(in_the_body),
+        _run_sync,
+        f"Handler 'in_the_body' {_CALLED}",
+        id="body, invoke",
+    ),
+    pytest.param(
+        _graph(in_the_body),
+        _run_async,
+        f"Handler 'in_the_body' {_CALLED}",
+        id="body, ainvoke",
+    ),
+    pytest.param(
+        _graph(in_an_async_body),
+        _run_async,
+        f"Handler 'in_an_async_body' {_CALLED}",
+        id="async body, ainvoke",
+    ),
+    pytest.param(
+        _graph(in_an_async_body),
+        _run_sync,
+        f"Handler 'in_an_async_body' {_CALLED}",
+        id="async body, invoke",
+    ),
+    pytest.param(
+        _graph(in_a_helper),
+        _run_sync,
+        f"Handler 'in_a_helper' {_CALLED}",
+        id="helper function",
+    ),
+    pytest.param(
+        _graph(in_a_subgraph),
+        _run_sync,
+        f"Handler 'in_a_subgraph' {_CALLED}",
+        id="LangGraph subgraph",
+    ),
+    pytest.param(
+        _graph(in_a_tool),
+        _run_sync,
+        f"Handler 'in_a_tool' {_CALLED}",
+        id="LangChain tool",
+    ),
+    pytest.param(
+        _graph(an_interrupted_value),
+        _run_sync,
+        f"Handler 'an_interrupted_value' {_CALLED}",
+        id="Interrupted value",
+    ),
+    pytest.param(
+        _graph(raises_node_interrupt),
+        _run_sync,
+        "Handler 'raises_node_interrupt' raised NodeInterrupt",
+        id="NodeInterrupt",
+    ),
+    pytest.param(
+        _graph(behind_raises_exception, note_the_failure),
+        _run_sync,
+        f"Handler 'behind_raises_exception' {_CALLED}",
+        id="raises=Exception, invoke",
+    ),
+    pytest.param(
+        _graph(behind_raises_exception, note_the_failure),
+        _run_async,
+        f"Handler 'behind_raises_exception' {_CALLED}",
+        id="raises=Exception, ainvoke",
+    ),
+    *(
+        pytest.param(
+            _graph(raises_node_interrupt_behind_raises, note_the_failure),
+            run,
+            "Handler 'raises_node_interrupt_behind_raises' raised NodeInterrupt",
+            id=f"NodeInterrupt behind raises, {run.__name__.removeprefix('_run_')}",
+        )
+        for run in (_run_sync, _run_async)
+    ),
+    *(
+        pytest.param(
+            _graph(raises_graph_interrupt_behind_raises, note_the_failure),
+            run,
+            "Handler 'raises_graph_interrupt_behind_raises' raised GraphInterrupt",
+            id=f"GraphInterrupt behind raises, {run.__name__.removeprefix('_run_')}",
+        )
+        for run in (_run_sync, _run_async)
+    ),
+    *(
+        pytest.param(
+            build,
+            run,
+            refusal,
+            id=f"{label}, {run.__name__.removeprefix('_run_')}",
+        )
+        for label, build, refusal in _OUTSIDE_THE_BODY
+        for run in (_run_sync, _run_async)
+    ),
+]
+
+_IN_THE_LIBRARY_CASES = [
+    *(
+        pytest.param(
+            _graph(
+                ends,
+                reducers=[
+                    Reducer[Started, str](
+                        name="seen", event_type=Started, fn=_asking_seed_reducer_fn
+                    )
+                ],
+            ),
+            run,
+            f"A reducer of the seed events {_CALLED}",
+            id=f"reducer of a seed event, {run.__name__.removeprefix('_run_')}",
+        )
+        for run in (_run_sync, _run_async)
+    ),
+    pytest.param(
+        _graph(ends), _run_sync_pause_on, f"{_SIGNAL} {_CALLED}", id="pause_on=, sync"
+    ),
+    pytest.param(
+        _graph(ends), _run_async_pause_on, f"{_SIGNAL} {_CALLED}", id="pause_on=, async"
+    ),
+    pytest.param(
+        _graph(ends), _run_async_stop_on, f"{_SIGNAL} {_CALLED}", id="stop_on=, async"
+    ),
+    pytest.param(
+        _graph(on_field_a), _run_sync_field, f"{_FIELD} {_CALLED}", id="field, sync"
+    ),
+    pytest.param(
+        _graph(on_field_a), _run_async_field, f"{_FIELD} {_CALLED}", id="field, async"
+    ),
+]
+
 _REFUSED_CASES = pytest.mark.parametrize(
-    ("build", "run", "refusal"),
+    ("build", "run", "refusal", "next_step"),
     [
-        pytest.param(
-            _graph(in_the_body),
-            _run_sync,
-            f"Handler 'in_the_body' {_CALLED}",
-            id="body, invoke",
-        ),
-        pytest.param(
-            _graph(in_the_body),
-            _run_async,
-            f"Handler 'in_the_body' {_CALLED}",
-            id="body, ainvoke",
-        ),
-        pytest.param(
-            _graph(in_an_async_body),
-            _run_async,
-            f"Handler 'in_an_async_body' {_CALLED}",
-            id="async body, ainvoke",
-        ),
-        pytest.param(
-            _graph(in_an_async_body),
-            _run_sync,
-            f"Handler 'in_an_async_body' {_CALLED}",
-            id="async body, invoke",
-        ),
-        pytest.param(
-            _graph(in_a_helper),
-            _run_sync,
-            f"Handler 'in_a_helper' {_CALLED}",
-            id="helper function",
-        ),
-        pytest.param(
-            _graph(in_a_subgraph),
-            _run_sync,
-            f"Handler 'in_a_subgraph' {_CALLED}",
-            id="LangGraph subgraph",
-        ),
-        pytest.param(
-            _graph(in_a_tool),
-            _run_sync,
-            f"Handler 'in_a_tool' {_CALLED}",
-            id="LangChain tool",
-        ),
-        pytest.param(
-            _graph(an_interrupted_value),
-            _run_sync,
-            f"Handler 'an_interrupted_value' {_CALLED}",
-            id="Interrupted value",
-        ),
-        pytest.param(
-            _graph(raises_node_interrupt),
-            _run_sync,
-            "Handler 'raises_node_interrupt' raised NodeInterrupt",
-            id="NodeInterrupt",
-        ),
-        pytest.param(
-            _graph(behind_raises_exception, note_the_failure),
-            _run_sync,
-            f"Handler 'behind_raises_exception' {_CALLED}",
-            id="raises=Exception, invoke",
-        ),
-        pytest.param(
-            _graph(behind_raises_exception, note_the_failure),
-            _run_async,
-            f"Handler 'behind_raises_exception' {_CALLED}",
-            id="raises=Exception, ainvoke",
+        *(
+            pytest.param(*case.values, _IN_A_HANDLER, id=case.id)
+            for case in _IN_A_HANDLER_CASES
         ),
         *(
-            pytest.param(
-                build,
-                run,
-                refusal,
-                id=f"{label}, {run.__name__.removeprefix('_run_')}",
-            )
-            for label, build, refusal in _OUTSIDE_THE_BODY
-            for run in (_run_sync, _run_async)
+            pytest.param(*case.values, _IN_THE_LIBRARY, id=case.id)
+            for case in _IN_THE_LIBRARY_CASES
         ),
     ],
 )
@@ -362,17 +514,17 @@ _REFUSED_CASES = pytest.mark.parametrize(
 def describe_a_raw_interrupt_in_user_code():
     def when_user_code_calls_it():
         @_REFUSED_CASES
-        def it_raises_raw_interrupt_error(build, run, refusal):
+        def it_raises_raw_interrupt_error(build, run, refusal, next_step):
             with pytest.raises(RawInterruptError) as caught:
                 run(build(), "refused")
 
             message = str(caught.value)
             assert message.startswith(refusal)
-            assert "an invariant, a reducer, a Derived or a service factory" in message
-            assert "Return an Interrupted subclass from the handler" in message
+            for part in next_step:
+                assert part in message
 
         @_REFUSED_CASES
-        def it_leaves_no_open_question(build, run, refusal):
+        def it_leaves_no_open_question(build, run, refusal, next_step):
             graph = build()
             with pytest.raises(RawInterruptError):
                 run(graph, "no-question")
@@ -424,3 +576,37 @@ def describe_a_raw_interrupt_in_user_code():
 
             snapshot = graph.compiled.get_state(_config("new-code"))
             assert [i.value for i in snapshot.interrupts] == [RawAsk(note="real")]
+
+    def when_a_langchain_callback_handler_calls_it():
+        # A callback handler runs outside the nodes of the library, so the
+        # library does not refuse its call. This is a stated limit.
+        def it_stores_a_raw_pause():
+            graph = EventGraph([ends], checkpointer=MemorySaver())
+            config = {**_config("callback"), "callbacks": [_AskingCallback()]}
+
+            graph.invoke(Started(), config=config)
+
+            snapshot = graph.compiled.get_state(_config("callback"))
+            assert [i.value for i in snapshot.interrupts] == ["from a callback"]
+
+    def when_a_handler_runs_a_graph_in_its_own_thread():
+        # The graph has its own checkpointer and its own thread id. It pauses
+        # in its own thread, and the library does not see that pause.
+        def it_returns_the_langgraph_result_to_the_handler():
+            graph = EventGraph(
+                [runs_a_graph_in_its_own_thread], checkpointer=MemorySaver()
+            )
+
+            log = graph.invoke(Started(), config=_config("own-thread"))
+
+            assert log.latest(Ended) == Ended(result="__interrupt__,x")
+
+        def it_leaves_no_open_question_in_the_event_graph_thread():
+            graph = EventGraph(
+                [runs_a_graph_in_its_own_thread], checkpointer=MemorySaver()
+            )
+
+            graph.invoke(Started(), config=_config("own-thread"))
+
+            snapshot = graph.compiled.get_state(_config("own-thread"))
+            assert snapshot.interrupts == ()
