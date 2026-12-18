@@ -182,7 +182,7 @@ async def test_the_payment_waits_for_each_answer():
     assert payments.charged == [40]
 ```
 
-A handler node has one open question at a time, because its first question stops it. A handler that asks again after its answer keeps its key. Two questions of one handler node, from a LangGraph graph that the handler runs, are refused. See [What a TestThread refuses](#what-a-testthread-refuses).
+A handler node has one open question at a time, because its first question stops it. A handler that asks again after its answer keeps its key. Two open questions of one handler node are refused. See [What a TestThread refuses](#what-a-testthread-refuses).
 
 ### The log after an answer
 
@@ -191,8 +191,6 @@ When a handler returns the question as an `Interrupted`, the log holds the quest
 A handler can ask again in the same run, for example when a `Scatter` gives it two events. The log then holds none of these events until its last answer.
 
 The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
-
-When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
 
 While a question stays open, the log is provisional. The events of an earlier answer can move when a later answer finishes. The final order is the sorted order of the node names of the handlers that asked, not the order of the answers. The events of the handlers that take the answers also come in the sorted order of their node names. Assert the position of an event in the log only after the last answer.
 
@@ -346,11 +344,11 @@ A `TestThread` refuses these cases with an error that names the next step:
 - A `thread_id` that the checkpointer already holds. It raises `ValueError`.
 - An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
 - `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
-- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
-- Two or more open questions of one handler node, for example from two nodes of a LangGraph graph that the handler runs. The run that opens them raises `NotImplementedError`.
+- A question that is not an `Interrupted`, for example of a class that the serde cannot rebuild. The run that opens it raises `UnreadableInterruptError`. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
+- Two or more open questions of one handler node, for example on LangGraph older than 1.2.13, which reports the answered question of a step beside the next one. The run that opens them raises `NotImplementedError`.
 - A value that is not an `Event`.
 
-After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+After an `UnreadableInterruptError` or a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
 
 When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
 

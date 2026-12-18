@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+Each row is one breaking change.
+
+| Before | Now | Fix |
+|---|---|---|
+| A handler could pause with a raw `langgraph.types.interrupt()` call, also in a function, a tool or a LangGraph graph that it runs. The answer came back into the handler body. With `raises=Exception` on the handler, the call became `HandlerRaised(GraphInterrupt)`, and the thread did not pause | The run raises `RawInterruptError`, a `TypeError`, before LangGraph stores the pause. The thread opens no question, and each new run on it raises again until the handler is fixed. `raises=` does not catch the error. A call whose exception the handler catches itself is not refused | Return an `Interrupted` subclass from the handler, and take its answer as an event in another handler. For two questions, return one `Interrupted` from each of two handler calls, for example one for each event. A subgraph, a prebuilt agent or a tool that pauses inside a handler, a question that is not an event, and `interrupt(..., response_schema=)` have no replacement. See [A raw `interrupt()` in a handler](docs/control-flow.md#a-raw-interrupt-in-a-handler). See #289 |
+| A pending interrupt whose value is not an `Interrupted` gave `get_state().interrupted == None`. The `InterruptFrame` of a stream left out `None` and passed a `dict` on. An AG-UI reconnect reported no interrupt for `None`, and `Interrupt(reason="dict")` for a `dict`. A resume list entry for such a value ended with `RUN_ERROR` code `unanswerable_interrupt`. A new message on a thread paused by `interrupt(None)` ended with `RUN_ERROR` with no code. Only stored data gives such a value: a class that the serde cannot rebuild, or a pause that an older release stored for a raw call | `get_state()`, `aget_state()`, the `InterruptFrame` of a stream, and a resume with `seeds=` raise `UnreadableInterruptError`, a `ValueError`. Each AG-UI run and each `connect()` on such a thread ends with `RUN_ERROR` code `unreadable_interrupt`. The result is the same on each version of `langgraph-checkpoint`. The message names the type and the id of each such interrupt | For a class, make it importable again before the thread runs again. For a stored raw pause, answer it with `resume({id: answer})`. To drop the question, call `graph.event_store.abandon(config)`. See [A pending interrupt that is not an `Interrupted`](docs/control-flow.md#a-pending-interrupt-that-is-not-an-interrupted) |
+| `AGUIAdapter.stream()` refused client state for a handler that named `langgraph.types.interrupt` with `RUN_ERROR` code `raw_interrupt_takes_no_client_state` | No run gives this code. A thread paused on a raw call by an older release ends with `RUN_ERROR` code `unreadable_interrupt` | Remove a client branch on `raw_interrupt_takes_no_client_state`. Handle `unreadable_interrupt` |
+| `InterruptFrame.value` was typed `Any` | It is typed `Interrupted` | Remove the checks for a value of another type |
+| `EventTopology.returns_interrupt(node_name, value)` told whether a handler paused by returning *value* | The method is removed | Remove the call. Each pending interrupt that reads as an `Interrupted` comes from its handler |
+| `EventGraph.seed_target()` returned `None` when each answered interrupt came from a raw call | It returns the id of the first answered interrupt, as a `str`. It raises `UnreadableInterruptError` when the value of an answered interrupt is not an `Interrupted`. A resume with `seeds=` raises the same error, not `ValueError` | Remove the test for `None`. Catch `UnreadableInterruptError` |
+| A `TestThread` run that opened a question that is not an `Interrupted` raised `NotImplementedError` | It raises `UnreadableInterruptError`. Each later `send()` and `answer()` raises it again before it runs | Expect `UnreadableInterruptError`. Two open questions of one handler node still raise `NotImplementedError` |
+
+### Added
+
+- **`RawInterruptError`** and **`UnreadableInterruptError`** are exported from `langgraph_events`. `UnreadableInterruptError.interrupts` holds each LangGraph `Interrupt` whose value is not an `Interrupted`. See #289.
+
+### Changed
+
+- The `pending_interrupts` value of the AG-UI `CheckpointState` is typed `list[Interrupted]`. Before, it was `list[Any]`, and it left out a `None` value.
+- A resume with `seeds=` and no `config` raises `ValueError` that asks for the config of the paused thread. Before, the error named a raw `langgraph.types.interrupt()` call.
+
 ### Fixed
 
 - The docstring of `InterruptFrame` and the `id` row of the AG-UI `Interrupt` table state that a second interrupt of one handler step gets the same id only with LangGraph older than 1.2.20. From LangGraph 1.2.20, each interrupt of a step gets its own id. Before, both texts stated the same id for every LangGraph version. See #285.
@@ -14,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [A class that LangGraph cannot rebuild](docs/event-migrations.md#a-class-that-langgraph-cannot-rebuild) states what LangGraph's reader returns for a stored dataclass that it cannot rebuild, for each `langgraph-checkpoint` range. With `langgraph-checkpoint` older than 4.3.0, the reader returns `None`, and the stored fields are lost. With 4.3.0 or newer, it returns a plain `dict` of the stored fields. The fields are kept, but the module and the class name are lost. The section also states these facts:
   - A restore of the class revives the event only before the thread runs again.
   - A plan finds such a thread, and a graph with `NamespaceAwareSerde` prevents the damage.
-  - With `langgraph-checkpoint` older than 4.3.0, a pending interrupt of such a class gives no interrupt on an AG-UI reconnect, and no `InterruptFrame` read from the checkpoint. With 4.3.0 or newer, it gives a `dict` in both places.
+  - A pending interrupt of such a class is refused on each version. See the `UnreadableInterruptError` row of the Breaking table.
 
   The testing page, the rows of the change table, the reducer table, the note on framework migrations and two sections of the migration gate page link to it. Before, these texts stated `None` for every version. See #285.
 - The reason of a plan that refuses an entry that is not an event states that a restore of the class revives the entry only if the thread has not run since the class changed. Before, the reason told you to restore the class with no condition. See #285.

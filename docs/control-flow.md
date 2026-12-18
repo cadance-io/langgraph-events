@@ -184,7 +184,45 @@ if state.is_interrupted:
 log = graph.resume(ApprovalSubmitted(approved=True), config=config)
 ```
 
-The resume value must be an `Event`. Another value raises `TypeError` before the graph runs, so the thread stays paused and a later `resume()` can answer it. A handler that pauses two times in one run is resumed two times. After the first resume, the thread is paused again and `get_state(config).is_interrupted` is `True`. Under the default `on_unresumable="raise"`, `resume()` raises [`UnresumableError`](api.md#warnings) only when no registered handler waits for an answer.
+The resume value must be an `Event`. Another value raises `TypeError` before the graph runs, so the thread stays paused and a later `resume()` can answer it. A handler that takes two events in one step, and returns an `Interrupted` for each, pauses two times in that step. It is resumed two times. After the first resume, the thread is paused again and `get_state(config).is_interrupted` is `True`. Under the default `on_unresumable="raise"`, `resume()` raises [`UnresumableError`](api.md#warnings) only when no registered handler waits for an answer.
+
+### A raw `interrupt()` in a handler
+
+A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in a handler raises [`RawInterruptError`](api.md#errors), a `TypeError`. The call can be in the handler body, in a function that the handler calls, or in a tool or a LangGraph graph that the handler runs. The answer of such a call goes back to the call and not into the event log, so the library refuses it.
+
+- The handler node raises the error before LangGraph stores the pause. The run raises it, and the thread opens no question.
+- `raises=Exception` on the handler does not catch it.
+- LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the handler.
+- To fix the handler, return an `Interrupted` subclass from it. Its answer comes back as an event, which another handler takes.
+
+WARNING: The refusal does not see a call whose exception the handler catches itself, for example with `contextlib.suppress(Exception)` or `except BaseException`. The handler then goes on, and the thread opens no question for that call. Do not catch the exception of `interrupt()` in a handler.
+
+### A pending interrupt that is not an `Interrupted`
+
+Only stored data can hold such a pending interrupt:
+
+- An `Interrupted` whose class the serde cannot rebuild. With LangGraph's default serde, it reads as `None` or as a `dict`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
+- A pause that an older release stored for a raw `interrupt()` call.
+
+Each reader of the open questions refuses such a thread with [`UnreadableInterruptError`](api.md#errors), a `ValueError`. The message names the type and the id of each such interrupt. These readers refuse it:
+
+| Reader | Result |
+|---|---|
+| `get_state()`, `aget_state()` | Raise the error |
+| The `InterruptFrame` of a stream | The stream raises the error after the run |
+| `resume()`, `stream_resume()` and their async forms, with `seeds=` | Raise the error before the run |
+| `AGUIAdapter.stream()` and `connect()` | `RUN_ERROR` with code `unreadable_interrupt`. See [Run outcomes](agui.md#run-outcomes) |
+| `TestThread` | Raises the error. See [What a TestThread refuses](testing.md#what-a-testthread-refuses) |
+
+`abandon()`, `threads_paused_on()` and a `resume()` by interrupt id with no `seeds=` accept such a thread.
+
+To free a thread that an older release left paused on a raw call, do these steps:
+
+1. Find the paused threads with `graph.event_store.threads_paused_on(None, thread_ids=...)`. A thread for which `get_state(config)` raises `UnreadableInterruptError` is such a thread.
+2. To answer the call, read its id from `graph.compiled.get_state(config).interrupts`, then call `graph.resume({id: answer}, config=config)`. The paused handler runs again from its start. An `Interrupted` that it now returns gets the answer. A raw call that it still makes gets the answer as its return value.
+3. To drop the question instead, call `graph.event_store.abandon(config)`. It records `Abandoned(discarded="")`.
+
+For a class that the serde cannot rebuild, make the class importable again before the thread runs again, or call `abandon()`.
 
 ### Reading the open question
 
@@ -195,7 +233,7 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 | Is not paused | `False` | `None` |
 | Waits on one `Interrupted` | `True` | That question |
 | Waits on two or more `Interrupted` | `True` | The first in checkpoint task order. Read every open question and its id from `graph.compiled.get_state(config).interrupts` |
-| Waits only on values that are not an `Interrupted`, for example after `langgraph.types.interrupt("text")` | `True` | `None`. Read the values from `graph.compiled.get_state(config).interrupts` |
+| Waits on a value that is not an `Interrupted` | `get_state()` raises `UnreadableInterruptError` | See [A pending interrupt that is not an `Interrupted`](#a-pending-interrupt-that-is-not-an-interrupted) |
 
 `interrupted` can be an answered question in three cases:
 
@@ -251,7 +289,7 @@ graph.resume(
 
 - An open interrupt that the mapping does not name stays open. The run stores the answers that it got, and the thread stays paused. The handlers of those answers run when a resume answers the last open interrupt of the round.
 - A key that names no open interrupt raises `ValueError` before the graph runs. The thread keeps every question.
-- With LangGraph older than 1.2.20, this refusal has a limit. When a handler pauses twice in one step, its second question gets the id of the first question. So the id of an answered question names the next open question of that handler step. A repeated first answer, for example a double submit, then answers the second question. Do not use the id to detect a repeated answer on these versions. From LangGraph 1.2.20, each question gets its own id, and the repeated answer raises `ValueError`.
+- With LangGraph older than 1.2.20, this refusal has a limit. When one handler step asks a second question, the second question gets the id of the first question. This occurs when a handler takes two events in one step and returns an `Interrupted` for each. So the id of an answered question names the next open question of that handler step. A repeated first answer, for example a double submit, then answers the second question. Do not use the id to detect a repeated answer on these versions. From LangGraph 1.2.20, each question gets its own id, and the repeated answer raises `ValueError`.
 - An empty mapping, or a value that is not an `Event`, raises `TypeError`.
 - A single `Event` still answers a thread with one open interrupt. With more than one open interrupt, LangGraph refuses it with `RuntimeError`.
 
@@ -370,7 +408,8 @@ stopping.set()
 - After `ResumeStoppedError`, each cut question stays open with the same interrupt id, and its answer is not stored. Resume again to answer it. This holds for the durability `"sync"` (the default), `"async"` and `"exit"`.
 - Each question is applied whole or not at all. When a resume answers several questions, a replay that ended before the stop keeps its answer. Only the cut questions stay open.
 - The `seeds=` of `astream_resume()` and `stream_resume()` ride in the answer. The paused handler stores them, before the answer, when it applies the answer. So a resume that `ResumeStoppedError` stops stores no seed, also after several stopped resumes in a row. A handler that pauses again in the resume stores the seeds of each resume when it finishes.
-- A paused handler that called `langgraph.types.interrupt()` in its body receives the resume value as it is, so it cannot take seeds. A resume with `seeds=` raises `ValueError` before the run when each answered interrupt comes from such a call. lge reads this from the paused handler: an interrupt is returned when the handler declares its class, or declares no return type, and the code of the handler does not name `langgraph.types.interrupt`. A call to `interrupt()` in a helper function that the handler calls is not seen. Such a handler receives the internal carrier of the seeds, and the seeds are lost. Do not call `interrupt()` from a helper of a handler that gets client state.
+- The seeds ride in the answer of the first answered interrupt, in checkpoint task order. A resume with `seeds=` raises `UnreadableInterruptError` before the run when the value of an answered interrupt is not an `Interrupted`. See [A pending interrupt that is not an `Interrupted`](#a-pending-interrupt-that-is-not-an-interrupted).
+- A resume with `seeds=` and no `config` raises `ValueError` before the run.
 - A resume with `seeds=` that answers no open interrupt raises `ValueError` before the run. A thread that is not paused gets the `on_unresumable` policy first.
 - The `HandlerCutOnSignal` records stay after `ResumeStoppedError`. Each one states a fact of the paused round, no handler runs on it, and a later resume does not store it again.
 - The resume of `AGUIAdapter.stream()` does not raise. It ends on `RUN_FINISHED` with `RunFinishedCancelledOutcome`, and the thread stays paused. See [Run outcomes](agui.md#run-outcomes).
@@ -474,7 +513,7 @@ A run on LangGraph is not fully deterministic in these points:
 - The end of a failed round. When a handler raises, LangGraph cancels its siblings. It does not wait for a sibling that awaits in its `finally`, and the log can then hold a `Cancelled`.
 - The log after a cancel of a round that runs two or more handlers. LangGraph does not wait until the checkpointer stored a `Cancelled`, so the log can miss it.
 - Which error a round raises when two handlers raise. LangGraph can raise either one.
-- When the error of an unsavable value comes. LangGraph can run more handlers first, for example after an answer to a direct call of `langgraph.types.interrupt()`.
+- When the error of an unsavable value comes. LangGraph can run more handlers first.
 
 ## Retries
 

@@ -280,7 +280,6 @@ When `RunAgentInput.state` is populated alongside a resume:
 - The client state reaches the handlers when the paused handler finishes. A handler that pauses again in the resume stores the client state of each resume when it finishes. The re-run of the paused handler does not see it.
 - A stop that cuts the resume stores no client state.
 - When the thread is not paused, the adapter drops the answer and applies the client state as on a fresh run. A thread with a pending run but no open interrupt refuses the client state with `RUN_ERROR` code `pending_run_takes_no_client_state`. See [Run outcomes](#run-outcomes).
-- When each answered handler names `langgraph.types.interrupt` in its code, the run is refused before the graph runs, with `RUN_ERROR` code `raw_interrupt_takes_no_client_state`. A call in a helper function that the handler calls is not seen, see [Stop on a signal](control-flow.md#stop-on-a-signal-cancelledonsignal). Such a call cannot take client state. The thread keeps its questions. Resume without `state`, or return the `Interrupted` from the handler.
 - **A domain-driven reducer wins for a shared key.** A backend channel stays intact, whatever the client echoes.
 - An `@on(FrontendStateMutated)` handler fires on resume, once, as on a fresh run.
 
@@ -321,7 +320,7 @@ adapter = AGUIAdapter(graph, seed_factory=seed_factory)
 
 A client reads two fields of `RUN_ERROR`: `code` and `message`. A refusal always sets `code`. A generic error has no `code`. A client branches on the presence of `code`.
 
-`connect()` calls no factory, so a refusal cannot occur there.
+`connect()` calls no factory, so a factory refusal cannot occur there. A `connect()` on a thread with an unreadable interrupt still ends with `RUN_ERROR` code `unreadable_interrupt`. See [Run outcomes](#run-outcomes).
 
 The adapter catches `RunRefusedError` only from the two factories. A handler that raises `RunRefusedError` gets the same treatment as any other exception: a generic `RUN_ERROR` without a `code`. This path logs at `ERROR` with a traceback, and the traceback includes the `message` of the refusal. The graph has run by then, so the run can have stored events.
 
@@ -594,7 +593,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. With LangGraph older than 1.2.20, LangGraph derives it from the paused handler step only. So a handler that pauses twice sends the same id for its second question. On these versions, a client must not treat the id as unique for each question, because a repeated first answer answers the second question. From LangGraph 1.2.20, each question gets its own id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
+| `id` | The LangGraph id of the interrupt. With LangGraph older than 1.2.20, LangGraph derives it from the paused handler step only. So when one handler step asks a second question, the second question has the same id as the first. On these versions, a client must not treat the id as unique for each question, because a repeated first answer answers the second question. From LangGraph 1.2.20, each question gets its own id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 
@@ -602,7 +601,7 @@ The adapter also sends the `interrupted` custom event, as before. A client that 
 
 A `FrontendToolCallRequested` is a frontend tool call, not an interrupt. AG-UI 1.0 ends such a run as a success. The client answers the call with a tool message in the next input, and it finds the open call in the `TOOL_CALL_START` events. So the outcome does not name it. When a real interrupt is also open, the outcome names only the real interrupt.
 
-A run on a paused thread with no answer runs no handler. It ends with the interrupt outcome again, so the client gets another chance to answer. One exception: when each open interrupt is a `langgraph.types.interrupt(None)`, the run ends with `RUN_ERROR`, and the thread stays paused. To free such a thread, call [`abandon()`](control-flow.md#ending-a-pause-without-answering-it-abandon). A cancelled run waits for nothing, so a 1.0 client clears its pending interrupts. The next run then sends no answer and gets the interrupt outcome again.
+A run on a paused thread with no answer runs no handler. It ends with the interrupt outcome again, so the client gets another chance to answer. A cancelled run waits for nothing, so a 1.0 client clears its pending interrupts. The next run then sends no answer and gets the interrupt outcome again.
 
 A run can answer a thread that is not paused. A thread is paused while its checkpoint has a scheduled node or an open interrupt, as for `astream_resume()`. Examples are a double submit of one answer, two views that answer the same question, and a thread that `abandon()` closed. The rule is the same for a resume list and for the `resume_factory`:
 
@@ -613,7 +612,9 @@ A run can answer a thread that is not paused. A thread is paused while its check
 
 The adapter does not call `astream_resume()` for such a run, so `EventGraph(on_unresumable=...)` does not apply to it. A paused handler that was renamed without `previously=` also leaves the thread not paused, so its answers are dropped in the same way.
 
-With LangGraph older than 1.2.20, a double submit is not always dropped. When the handler paused again in the same step, the thread is paused, and the next question has the id of the answered question. The repeated answer then answers the next question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
+With LangGraph older than 1.2.20, a double submit is not always dropped. When the handler step asked a second question, the thread is paused, and the next question has the id of the answered question. The repeated answer then answers the next question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
+
+A thread can wait on an interrupt whose value is not an `Interrupted`, from stored data. Each run and each `connect()` on such a thread ends with `RUN_ERROR` code `unreadable_interrupt`, before any handler runs. The thread stays paused. The message names the next step. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 
 A thread can have a scheduled node but no open interrupt, for example after a handler failed. The adapter resumes such a thread, as `astream_resume()` does. Client state cannot ride in that resume, so a run with client state ends with `RUN_ERROR` code `pending_run_takes_no_client_state`, and the thread keeps its pending run.
 
@@ -634,12 +635,10 @@ Before the graph runs, the adapter refuses the list with `RUN_ERROR` in two case
 | Case | `RUN_ERROR.code` |
 |---|---|
 | Two entries name the same interrupt | `duplicate_resume_entry` |
-| A `resolved` entry names an interrupt without `agui_answer()`, or an entry names an interrupt that is not an `Interrupted` | `unanswerable_interrupt` |
+| A `resolved` entry names an interrupt without `agui_answer()` | `unanswerable_interrupt` |
 | The `resume_factory` returns an event, and not exactly one `FrontendToolCallRequested` is open without an entry | `unanswerable_interrupt` |
 
 AG-UI 1.0 answers a frontend tool call with a tool message, not with a resume entry. So, beside a resume list, the adapter still calls the `resume_factory`. An event that it returns, for example from `detect_new_tool_results`, answers the one open `FrontendToolCallRequested`. A `None` adds no answer.
-
-A raw `langgraph.types.interrupt(value)` with a value that is not an `Interrupted` is in the interrupt outcome, because it is open. A 1.0 client cannot answer it or dismiss it: each entry for it ends with `unanswerable_interrupt`. Pause with an `Interrupted` subclass for a question that a 1.0 client answers.
 
 An interrupt reads its own answer. Implement `agui_answer()`, the `AGUIAnswerable` protocol, on each `Interrupted` subclass that a 1.0 client answers:
 

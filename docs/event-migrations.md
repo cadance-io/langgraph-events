@@ -43,12 +43,7 @@ A pydantic model whose class no longer imports reads as a `dict` of its stored f
 | Find such a thread | Run a [plan](migration-gate.md#a-checkpoint-that-a-plan-refuses). It refuses a thread whose log holds `None` or a `dict`. A plan needs a graph with `NamespaceAwareSerde` |
 | Prevent the damage | Give the graph a `NamespaceAwareSerde`, for example with `EventGraph.from_namespaces`. A read of an event class that does not import then raises `Cannot revive`, and the run writes no checkpoint. Then declare the migration of the [change table](#what-changes-safely) |
 
-A pending interrupt whose `Interrupted` class LangGraph cannot rebuild follows the same versions when the library reads it from the checkpoint. A reconnect of `AGUIAdapter` reads it there. A stream that pauses on two or more interrupts reads the value of each `InterruptFrame` there too.
-
-| `langgraph-checkpoint` | The interrupt value | A reconnect of `AGUIAdapter` | An `InterruptFrame` read from the checkpoint |
-|---|---|---|---|
-| Older than 4.3.0 | `None` | Reports no interrupt | Not given |
-| 4.3.0 or newer | A `dict` of the stored fields | The interrupt outcome holds `Interrupt(reason="dict")`. The reconnect sends the `dict` through the mapper chain. With `on_unmapped="raise"`, the reconnect raises `UnmappedEventError: dict has no AG-UI mapping` | Given, with the `dict` as its `value` |
+A pending interrupt whose `Interrupted` class LangGraph cannot rebuild reads as `None` or as a `dict` too, by the same versions. Each reader of the open questions refuses it with `UnreadableInterruptError` on each version. `AGUIAdapter` ends the run with `RUN_ERROR` code `unreadable_interrupt`. The message names the type that the reader returned, `NoneType` or `dict`. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 
 ## Two tracks, one model
 

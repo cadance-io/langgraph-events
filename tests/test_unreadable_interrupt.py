@@ -266,3 +266,22 @@ def describe_a_stored_raw_pause():
                 events = _resumed(graph, "raw")
 
                 assert events[1:] == [Ended(result="ReviewApproved")]
+
+
+def describe_the_calls_that_accept_the_thread():
+    @_STORED_KINDS
+    def it_accepts_a_resume_by_interrupt_id(paused):
+        graph = paused("accept-resume")
+        [pending] = graph.compiled.get_state(_config("accept-resume")).interrupts
+
+        graph.resume({pending.id: ReviewApproved()}, config=_config("accept-resume"))
+
+        assert graph.compiled.get_state(_config("accept-resume")).interrupts == ()
+
+    @_STORED_KINDS
+    def it_accepts_abandon(paused):
+        graph = paused("accept-abandon")
+
+        graph.event_store.abandon(_config("accept-abandon"))
+
+        assert graph.compiled.get_state(_config("accept-abandon")).next == ()
