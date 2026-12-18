@@ -63,6 +63,7 @@ from langgraph_events._handler import (
     ServiceRequirement,
     on,
 )
+from langgraph_events._handler_call import RawInterruptError
 from langgraph_events._namespace import NamespaceModel
 from langgraph_events._namespace._command_privacy import CommandPrivacyError
 from langgraph_events._namespace._smells import (
@@ -176,6 +177,7 @@ __all__ = [
     "OrphanedEventWarning",
     "PauseSignal",
     "QueryTool",
+    "RawInterruptError",
     "Reducer",
     "ReducerNotSetError",
     "Reflection",

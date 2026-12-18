@@ -50,7 +50,6 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableConfig  # noqa: TC002 -- @on resolves it
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command as LGCommand
-from langgraph.types import interrupt as lg_interrupt
 from pydantic import BaseModel
 
 from langgraph_events import (
@@ -341,22 +340,10 @@ def ask_ship(event: UserAsked) -> ApprovalRequested:
 
 
 @on(UserAsked)
-def ask_twice(event: UserAsked) -> AgentReplied:
-    lg_interrupt(ApprovalRequested(draft="first"))
-    lg_interrupt(ApprovalRequested(draft="second"))
-    return AgentReplied(message=AIMessage(content="Approved twice!"))
-
-
-@on(UserAsked)
-def ask_twice_for_answers(event: UserAsked) -> AgentReplied:
-    """Pauses two times in one step, and replies with the two answers in order."""
-    first: ApprovalGiven = lg_interrupt(ApprovalRequested(draft="first"))
-    second: ApprovalGiven = lg_interrupt(ApprovalRequested(draft="second"))
-    return AgentReplied(
-        message=AIMessage(
-            content=f"{first.draft}={first.approved},{second.draft}={second.approved}"
-        )
-    )
+def ask_each(event: UserAsked) -> ApprovalRequested:
+    """Asks with the question as the draft. With two ``UserAsked`` in one step,
+    one handler step asks a first and a second question."""
+    return ApprovalRequested(draft=event.question)
 
 
 @on(UserAsked)
@@ -372,6 +359,11 @@ def approve(event: ApprovalGiven) -> AgentReplied:
 @on(ApprovalGiven)
 def finish(event: ApprovalGiven) -> AgentReplied:
     return AgentReplied(message=AIMessage(content="done"))
+
+
+@on(ApprovalGiven)
+def echo_answer(event: ApprovalGiven) -> AgentReplied:
+    return AgentReplied(message=AIMessage(content=f"{event.draft}={event.approved}"))
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +410,10 @@ def _graph(*handlers: Any, **overrides: Any) -> EventGraph:
     """``EventGraph`` with the ``message_reducer()`` these tests always install."""
     overrides.setdefault("reducers", [message_reducer()])
     return EventGraph(list(handlers), **overrides)
+
+
+_TWO_QUESTIONS = [UserAsked(question="first"), UserAsked(question="second")]
+"""Two seeds that ``ask_each`` takes in one step."""
 
 
 def _refusing(*_: Any) -> NoReturn:
@@ -1986,11 +1982,11 @@ def describe_AGUIAdapter():
                 assert events[-1].type == EventType.RUN_FINISHED
                 assert _roled(events, "assistant")[-1].content == "Approved!"
 
-        def when_one_handler_pauses_twice():
+        def when_one_handler_step_asks_a_second_question():
             async def it_replays_the_second_interrupt_on_connect():
-                graph = _graph(ask_twice, checkpointer=MemorySaver())
+                graph = _graph(ask_each, approve, checkpointer=MemorySaver())
                 config = _config("t-pause-twice-connect")
-                await graph.ainvoke(UserAsked(question="go"), config=config)
+                await graph.ainvoke(_TWO_QUESTIONS, config=config)
                 await _resume(graph, _make_input(thread_id="t-pause-twice-connect"))
 
                 events = await _connect(
@@ -2002,15 +1998,18 @@ def describe_AGUIAdapter():
                 ]
 
             async def it_resumes_the_second_interrupt():
-                graph = _graph(ask_twice, checkpointer=MemorySaver())
+                graph = _graph(ask_each, approve, checkpointer=MemorySaver())
                 config = _config("t-pause-twice")
-                await graph.ainvoke(UserAsked(question="go"), config=config)
+                await graph.ainvoke(_TWO_QUESTIONS, config=config)
                 await _resume(graph, _make_input(thread_id="t-pause-twice"))
 
                 events = await _resume(graph, _make_input(thread_id="t-pause-twice"))
 
                 assert events[-1].type == EventType.RUN_FINISHED
-                assert _roled(events, "assistant")[-1].content == "Approved twice!"
+                assert [m.content for m in _roled(events, "assistant")] == [
+                    "Approved!",
+                    "Approved!",
+                ]
 
         def when_the_resume_factory_is_async():
             async def it_resumes_the_run_from_the_awaited_event():
@@ -6049,7 +6048,7 @@ def describe_run_finished_outcome():
                     "Dropping AG-UI resume entries that name no open interrupt: 1."
                 ]
 
-        def when_one_handler_pauses_twice_in_one_step():
+        def when_one_handler_step_asks_a_second_question():
             def when_the_first_answer_is_sent_again():
                 async def _resend_first_answer(
                     thread_id: str,
@@ -6059,10 +6058,8 @@ def describe_run_finished_outcome():
                     Returns the graph, the id of the second question and the
                     events of the repeated run.
                     """
-                    graph = _graph(ask_twice_for_answers, checkpointer=MemorySaver())
-                    await graph.ainvoke(
-                        UserAsked(question="go"), config=_config(thread_id)
-                    )
+                    graph = _graph(ask_each, echo_answer, checkpointer=MemorySaver())
+                    await graph.ainvoke(_TWO_QUESTIONS, config=_config(thread_id))
                     (first_id,) = await _open_interrupt_ids(graph, thread_id)
                     answer = _make_input(
                         thread_id=thread_id,
@@ -6083,10 +6080,10 @@ def describe_run_finished_outcome():
                         assert events[-1] == RunFinishedEvent(
                             thread_id="o-resend-old", run_id="run-1"
                         )
-                        assert (
-                            _roled(events, "assistant")[-1].content
-                            == "first=True,second=True"
-                        )
+                        assert [m.content for m in _roled(events, "assistant")] == [
+                            "first=True",
+                            "second=True",
+                        ]
 
                 def when_langgraph_is_1_2_20_or_newer():
                     @pytest.mark.skipif(
@@ -6568,59 +6565,7 @@ def describe_the_client_state_of_a_resume():
         assert seen == [{"focus": "x"}]
 
 
-@on(UserAsked)
-def ask_raw(event: UserAsked) -> AgentReplied:
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return AgentReplied(message=AIMessage(content=f"approved={answer.approved}"))
-
-
-@on(UserAsked)
-def ask_raw_declared(event: UserAsked) -> ApprovalRequested | AgentReplied:
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return AgentReplied(message=AIMessage(content=f"approved={answer.approved}"))
-
-
 def describe_client_state_for_a_paused_handler():
-    def when_the_handler_paused_on_a_raw_interrupt():
-        @pytest.mark.parametrize("handler", [ask_raw, ask_raw_declared])
-        async def it_refuses_the_run_and_keeps_the_question(handler):
-            graph = _graph(handler, checkpointer=MemorySaver())
-            await graph.ainvoke(UserAsked(question="go"), config=_config("raw-state"))
-            (interrupt_id,) = await _open_interrupt_ids(graph, "raw-state")
-            stored = await _stored_events(graph, "raw-state")
-
-            events = await _stream(
-                graph,
-                _make_input(
-                    thread_id="raw-state",
-                    state={"focus": "x"},
-                    resume=[_resolved(interrupt_id, {"approved": True})],
-                ),
-            )
-
-            assert _types(events) == [EventType.RUN_STARTED, EventType.RUN_ERROR]
-            assert events[-1].code == "raw_interrupt_takes_no_client_state"
-            assert await _open_interrupt_ids(graph, "raw-state") == [interrupt_id]
-            assert await _stored_events(graph, "raw-state") == stored
-
-        def when_the_input_carries_no_client_state():
-            async def it_answers_the_question():
-                graph = _graph(ask_raw, checkpointer=MemorySaver())
-                await graph.ainvoke(
-                    UserAsked(question="go"), config=_config("raw-plain")
-                )
-                (interrupt_id,) = await _open_interrupt_ids(graph, "raw-plain")
-
-                events = await _stream(
-                    graph,
-                    _make_input(
-                        thread_id="raw-plain",
-                        resume=[_resolved(interrupt_id, {"approved": True})],
-                    ),
-                )
-
-                assert _roled(events, "assistant")[-1].content == "approved=True"
-
     def when_the_handler_pauses_a_second_time():
         async def it_stores_the_client_state_of_each_resume():
             graph = _graph(ask_approval, approve, checkpointer=MemorySaver())

@@ -9,7 +9,6 @@ from _testing_fixtures import (
     CardDeclinedError,
     Counter,
     Counters,
-    NestedState,
     ask_approval,
     draft_invoice,
     graph_of,
@@ -30,7 +29,6 @@ from conftest import (
     StockReserved,
 )
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import START, StateGraph
 from langgraph.types import interrupt
 
 from langgraph_events import (
@@ -613,9 +611,12 @@ def describe_TestThread():
 
         def when_a_handler_raises_in_the_round_of_a_refused_question():
             async def it_adds_the_refusal_to_the_error_of_the_handler():
+                class LostRequested(Interrupted):
+                    pass
+
                 @on(OrderPlaced)
-                def ask(event: OrderPlaced) -> Approved:
-                    return Approved(by=interrupt("who?"))
+                def ask(event: OrderPlaced) -> LostRequested:
+                    return LostRequested()
 
                 @on(OrderPlaced)
                 def charge(event: OrderPlaced) -> PaymentTaken:
@@ -648,9 +649,12 @@ def describe_TestThread():
 
         def when_an_answer_opens_a_refused_question():
             async def _answered() -> TestThread:
+                class LostRequested(Interrupted):
+                    pass
+
                 @on(Approved)
-                def ask_who(event: Approved) -> PaymentTaken:
-                    return PaymentTaken(reference=interrupt("who?"))
+                def ask_who(event: Approved) -> LostRequested:
+                    return LostRequested()
 
                 thread = await TestThread.start(graph_of(ask_approval, ask_who))
                 await thread.send(OrderPlaced(total=5))
@@ -676,25 +680,29 @@ def describe_TestThread():
 
                 assert raised.value.__context__ is None
 
-        def when_a_handler_calls_the_interrupt_of_langgraph():
-            async def it_refuses_a_payload_that_is_no_Interrupted():
+        def when_the_class_of_a_question_cannot_be_rebuilt():
+            # The class is local, so the default serde of the checkpointer
+            # cannot import it again.
+            async def _refused(*handlers: object) -> TestThread:
+                class LostRequested(Interrupted):
+                    pass
+
                 @on(OrderPlaced)
-                def ask(event: OrderPlaced) -> Approved:
-                    return Approved(by=interrupt("who?"))
+                def ask(event: OrderPlaced) -> LostRequested:
+                    return LostRequested()
 
-                thread = await TestThread.start(graph_of(ask))
-
+                thread = await TestThread.start(graph_of(ask, *handlers))
                 with pytest.raises(NotImplementedError, match="Return an Interrupted"):
                     await thread.send(OrderPlaced())
+                return thread
+
+            async def it_refuses_the_question():
+                thread = await _refused()
+
+                assert thread.open_questions == {}
 
             async def it_refuses_a_later_send_before_it_runs():
-                @on(OrderPlaced)
-                def ask(event: OrderPlaced) -> Approved:
-                    return Approved(by=interrupt("who?"))
-
-                thread = await TestThread.start(graph_of(ask, send_receipt))
-                with suppress(NotImplementedError):
-                    await thread.send(OrderPlaced())
+                thread = await _refused(send_receipt)
 
                 with pytest.raises(
                     NotImplementedError, match="Return an Interrupted"
@@ -703,72 +711,19 @@ def describe_TestThread():
 
                 assert raised.value.__context__ is None
 
-            async def it_gives_each_answer_to_its_call():
+        def when_a_handler_catches_a_raw_interrupt_itself():
+            async def it_takes_the_next_question():
                 @on(OrderPlaced)
-                def ask(event: OrderPlaced) -> CountGiven:
-                    first = interrupt(CountRequested(sku="a"))
-                    second = interrupt(CountRequested(sku="b"))
-                    return CountGiven(count=first.count - second.count)
+                def ask(event: OrderPlaced) -> CountRequested:
+                    with suppress(Exception):
+                        interrupt(CountRequested(sku="a"))
+                    return CountRequested(sku="b")
 
                 thread = await TestThread.start(graph_of(ask))
 
                 await thread.send(OrderPlaced())
-                assert thread.open_questions == {"ask": CountRequested(sku="a")}
-                await thread.answer(CountGiven(count=5))
+
                 assert thread.open_questions == {"ask": CountRequested(sku="b")}
-                await thread.answer(CountGiven(count=2))
-
-                assert list(thread.log)[1:] == [CountGiven(count=3)]
-
-            def when_the_handler_catches_the_first():
-                async def it_takes_the_next_question():
-                    @on(OrderPlaced)
-                    def ask(event: OrderPlaced) -> CountRequested:
-                        with suppress(Exception):
-                            interrupt(CountRequested(sku="a"))
-                        return CountRequested(sku="b")
-
-                    thread = await TestThread.start(graph_of(ask))
-
-                    await thread.send(OrderPlaced())
-
-                    assert thread.open_questions == {"ask": CountRequested(sku="b")}
-
-        def when_a_nested_langgraph_graph_asks():
-            def _nested(*nodes: str) -> EventGraph:
-                def node(state: NestedState) -> NestedState:
-                    return {"by": interrupt(ApprovalRequested()).by}
-
-                inner = StateGraph(NestedState)
-                for name in nodes:
-                    inner.add_node(name, node)
-                    inner.add_edge(START, name)
-                nested = inner.compile()
-
-                @on(OrderPlaced)
-                async def ask(event: OrderPlaced) -> Approved:
-                    return Approved(by=(await nested.ainvoke({"by": ""}))["by"])
-
-                return graph_of(ask)
-
-            async def it_waits_for_the_answer():
-                thread = await TestThread.start(_nested("a"))
-
-                await thread.send(OrderPlaced())
-                await thread.answer(Approved(by="ann"))
-
-                assert thread.log.latest(Approved) == Approved(by="ann")
-
-            def when_two_nodes_of_the_nested_graph_ask():
-                async def it_refuses_two_questions_of_one_handler():
-                    thread = await TestThread.start(_nested("a", "b"))
-
-                    with pytest.raises(
-                        NotImplementedError, match="'ask' has two or more"
-                    ):
-                        await thread.send(OrderPlaced())
-
-                    assert thread.open_questions == {}
 
     def describe_a_handler_that_raises():
         def when_no_raises_declares_the_exception():

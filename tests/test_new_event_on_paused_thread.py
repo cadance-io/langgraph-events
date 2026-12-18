@@ -5,9 +5,9 @@ import time
 import typing
 
 import pytest
+from conftest import store_raw_pause
 from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import interrupt as lg_interrupt
 
 from langgraph_events import (
     Dismissed,
@@ -58,11 +58,6 @@ def ask_address(event: OrderPlaced) -> AddressRequested:
 @on(OrderPlaced)
 def ask_gift_note(event: OrderPlaced) -> GiftNoteRequested:
     return GiftNoteRequested(order_id=event.order_id)
-
-
-@on(OrderPlaced)
-def ask_raw(event: OrderPlaced) -> None:
-    lg_interrupt("which address?")
 
 
 @on(OrderPlaced)
@@ -174,8 +169,11 @@ def describe_new_event():
             for pending in interrupts:
                 assert f"{type(pending.value).__name__} (id {pending.id!r})" in message
 
-        def it_refuses_on_a_raw_interrupt_call():
-            graph = _paused(ask_raw)
+        def it_refuses_on_a_stored_raw_pause():
+            saver = InMemorySaver()
+            graph = EventGraph([ask_address, store_note], checkpointer=saver)
+            graph.invoke(_PLACED, config=_CONFIG)
+            store_raw_pause(saver, _CONFIG, "which address?")
             with pytest.raises(ThreadPausedError):
                 graph.invoke(_NOTE, config=_CONFIG)
 

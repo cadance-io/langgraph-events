@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Interrupt
 from packaging.version import Version
 
 from langgraph_events import (
@@ -275,6 +276,25 @@ def strip_channels(saver: MemorySaver, config: dict[str, Any], *channels: str) -
         }
     }
     saver.put(base, checkpoint, tup.metadata, {})
+
+
+def store_raw_pause(saver: MemorySaver, config: dict[str, Any], value: object) -> None:
+    """Replace the one open question of the thread with *value*.
+
+    Simulates a pause that an older release stored for a handler that called
+    ``langgraph.types.interrupt(value)``. The library now refuses that call,
+    so the test writes the pause through the checkpointer instead. The
+    interrupt keeps its id and its task.
+    """
+    tup = saver.get_tuple(config)
+    assert tup is not None
+    [(task_id, [pending])] = [
+        (task_id, written)
+        for task_id, channel, written in tup.pending_writes or []
+        if channel == "__interrupt__"
+    ]
+    raw = Interrupt(value=value, id=pending.id)
+    saver.put_writes(tup.config, [("__interrupt__", (raw,))], task_id)
 
 
 def typed_services(**fields: tuple[Any, object]) -> object:

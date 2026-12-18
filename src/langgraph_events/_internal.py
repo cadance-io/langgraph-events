@@ -7,8 +7,8 @@ that implement the hub-and-spoke reactive loop on top of LangGraph's StateGraph.
 import asyncio
 import logging
 import operator
-from collections.abc import Awaitable, Callable, Coroutine, Mapping  # noqa: TC003
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
+from collections.abc import Awaitable, Callable, Mapping  # noqa: TC003
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
 )
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
@@ -49,6 +50,12 @@ from langgraph_events._event import (
 )
 from langgraph_events._event_log import EventLog
 from langgraph_events._handler import BoundHandler, HandlerMeta  # noqa: TC001
+from langgraph_events._handler_call import (
+    RawInterruptError,
+    check_sync_invocation_of_async,
+    invoke_async_path,
+    invoke_sync_path,
+)
 from langgraph_events._inputs import NodeCall
 from langgraph_events._pause import _pause_budget, _PauseBudget
 from langgraph_events._reducer import FoldReducer, StateRead
@@ -569,56 +576,6 @@ def _check_invariants_post(
     )
 
 
-def _check_sync_invocation_of_async(meta: HandlerMeta) -> None:
-    """Raise if an async handler is invoked from within a running event loop.
-
-    This check is framework-level (not a domain error) and must run *outside*
-    the ``try/except meta.raises`` boundary, otherwise a user who declares
-    ``raises=RuntimeError`` would silently swallow the diagnostic.
-    """
-    if not meta.is_async:
-        return
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    raise RuntimeError(
-        f"Handler {meta.name!r} is async but invoke() was called "
-        "from within a running event loop (e.g. Jupyter, FastAPI). "
-        "Use ainvoke() instead."
-    )
-
-
-def _invoke_sync_path(
-    meta: HandlerMeta, event: Event, call_inject: dict[str, Any]
-) -> HandlerReturn:
-    """Invoke a handler from the sync dispatch path.
-
-    The async-in-loop precondition is checked by
-    :func:`_check_sync_invocation_of_async` at the top of the handler node.
-    """
-    if meta.is_async:
-        coro = cast(
-            "Coroutine[Any, Any, HandlerReturn]",
-            meta.fn(event, **call_inject),
-        )
-        return asyncio.run(coro)
-    return meta.fn(event, **call_inject)
-
-
-async def _invoke_async_path(
-    meta: HandlerMeta, event: Event, call_inject: dict[str, Any]
-) -> HandlerReturn:
-    """Invoke a handler from the async dispatch path."""
-    if meta.is_async:
-        coro = cast(
-            "Coroutine[Any, Any, HandlerReturn]",
-            meta.fn(event, **call_inject),
-        )
-        return await coro
-    return meta.fn(event, **call_inject)
-
-
 def _record_causes(
     new_causes: list[CauseEntry],
     new_events: list[Event],
@@ -678,7 +635,9 @@ def _process_events_sync(
         attempt = 1
         while True:
             try:
-                result = _invoke_sync_path(meta, event, call_inject)
+                result = invoke_sync_path(meta, event, call_inject)
+            except GraphInterrupt as exc:
+                raise RawInterruptError(meta.name, exc) from None
             except meta.raises as exc:
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
@@ -728,7 +687,9 @@ async def _process_events_async(
         attempt = 1
         while True:
             try:
-                result = await _invoke_async_path(meta, event, call_inject)
+                result = await invoke_async_path(meta, event, call_inject)
+            except GraphInterrupt as exc:
+                raise RawInterruptError(meta.name, exc) from None
             except meta.raises as exc:
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
@@ -831,7 +792,7 @@ def make_handler_node(
     def _run_handler_sync(state: StateDict, config: RunnableConfig) -> StateDict:
         # Precondition check — outside the raises= catch boundary so a user
         # with raises=RuntimeError can't swallow this framework diagnostic.
-        _check_sync_invocation_of_async(meta)
+        check_sync_invocation_of_async(meta)
         matching, inject, budget = _prepare(state, config)
         new_events: list[Event] = []
         new_causes: list[CauseEntry] = []

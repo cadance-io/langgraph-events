@@ -15,7 +15,6 @@ from conftest import (
     to_processed,
 )
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import interrupt as lg_interrupt
 
 from langgraph_events import (
     Cancelled,
@@ -1117,25 +1116,6 @@ def describe_resume_seeds():
 
             assert await _notes(graph, config) == ["one", "two"]
 
-    def when_the_handler_paused_on_a_raw_interrupt():
-        async def it_raises_and_keeps_the_question():
-            @on(Started)
-            async def ask(event: Started) -> Ended:
-                answer = lg_interrupt(ApprovalRequested(draft="raw"))
-                return Ended(result=type(answer).__name__)
-
-            graph = EventGraph([ask], checkpointer=MemorySaver())
-            config = {"configurable": {"thread_id": "seeds-raw"}}
-            await graph.ainvoke(Started(data="go"), config=config)
-
-            with pytest.raises(ValueError, match="raw"):
-                async for _item in graph.astream_resume(
-                    Answered(), seeds=[Noted(text="x")], config=config
-                ):
-                    pass
-
-            assert (await graph.aget_state(config)).is_interrupted
-
     def when_the_answers_name_no_open_interrupt():
         async def it_raises_and_keeps_the_question():
             @on(Started)
@@ -1154,32 +1134,3 @@ def describe_resume_seeds():
 
             assert (await graph.aget_state(config)).is_interrupted
             assert await _notes(graph, config) == []
-
-
-@on(Started)
-async def _ask_raw_declared(event: Started) -> ApprovalRequested | Ended:
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return Ended(result=type(answer).__name__)
-
-
-@on(Started)
-async def _ask_raw_unannotated(event: Started):
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return Ended(result=type(answer).__name__)
-
-
-def describe_resume_seeds_for_a_raw_interrupt():
-    @pytest.mark.parametrize("handler", [_ask_raw_declared, _ask_raw_unannotated])
-    async def it_raises_before_the_run(handler):
-        graph = EventGraph([handler], checkpointer=MemorySaver())
-        config = {"configurable": {"thread_id": f"raw-{handler.__name__}"}}
-        await graph.ainvoke(Started(data="go"), config=config)
-
-        with pytest.raises(ValueError, match="raw"):
-            async for _item in graph.astream_resume(
-                Answered(), seeds=[Noted(text="x")], config=config
-            ):
-                pass
-
-        assert (await graph.aget_state(config)).is_interrupted
-        assert await _notes(graph, config) == []

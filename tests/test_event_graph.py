@@ -25,6 +25,7 @@ from conftest import (
     ReviewApproved,
     Started,
     count_to_twenty,
+    store_raw_pause,
     to_processed,
 )
 from langchain_core.messages import (
@@ -39,7 +40,6 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END
 from langgraph.types import Command as LGCommand
 from langgraph.types import StateUpdate
-from langgraph.types import interrupt as lg_interrupt
 
 from langgraph_events import (
     STATE_SNAPSHOT_EVENT_NAME,
@@ -1278,26 +1278,6 @@ def describe_EventGraph():
                 assert graph.get_state(config).interrupted == _PauseRequested(
                     order_id="A2"
                 )
-
-        def when_the_second_pause_is_a_raw_interrupt():
-            def it_has_no_interrupted_to_expose():
-                @on(Started)
-                def need_input(event: Started) -> _PauseRequested:
-                    return _PauseRequested(order_id=event.data)
-
-                @on(_Go)
-                def pause_raw(event: _Go) -> None:
-                    lg_interrupt("raw payload")
-
-                graph = EventGraph([need_input, pause_raw], checkpointer=MemorySaver())
-                config = {"configurable": {"thread_id": "get-state-raw-pause"}}
-                graph.invoke(Started(data="A1"), config=config)
-
-                graph.resume(_Go(), config=config)
-                state = graph.get_state(config)
-
-                assert state.is_interrupted
-                assert state.interrupted is None
 
         def when_two_questions_are_open():
             async def it_exposes_the_first_in_task_order():
@@ -3318,9 +3298,9 @@ def describe_EventGraph():
                             {"note": "lost"},
                         ]
 
-        def when_one_handler_pauses_twice_in_one_step():
+        def when_one_handler_step_asks_a_second_question():
             async def _first_and_second_id(thread_id: str) -> tuple[str, str]:
-                graph = EventGraph([_pause_twice], checkpointer=MemorySaver())
+                graph = EventGraph([_two_items, _ask_each], checkpointer=MemorySaver())
                 config = {"configurable": {"thread_id": thread_id}}
                 first = await _adrain(
                     graph.astream_events(
@@ -3364,7 +3344,9 @@ def describe_EventGraph():
 
             def when_the_first_answer_is_sent_again():
                 async def _resend_first_answer(thread_id: str) -> EventLog:
-                    graph = EventGraph([_ask_twice], checkpointer=MemorySaver())
+                    graph = EventGraph(
+                        [_two_items, _ask_each], checkpointer=MemorySaver()
+                    )
                     config = {"configurable": {"thread_id": thread_id}}
                     await graph.ainvoke(Started(data="x"), config=config)
                     snapshot = await graph.compiled.aget_state(config)
@@ -3382,9 +3364,7 @@ def describe_EventGraph():
                     async def it_gives_the_first_answer_to_the_second_question():
                         log = await _resend_first_answer("if-resend-old")
 
-                        ended = log.latest(Ended)
-                        assert ended is not None
-                        assert ended.result == "Ada,Ada"
+                        assert _answers(log) == [("first", "Ada"), ("second", "Ada")]
 
                 def when_langgraph_is_1_2_20_or_newer():
                     @pytest.mark.skipif(
@@ -5144,27 +5124,35 @@ def _completes(event: Started) -> None:
     return None
 
 
-@on(Started)
-def _raw_pause(event: Started) -> None:
-    """Pauses via a bare `langgraph.types.interrupt(...)`, not
-    `Interrupted` — leaves a non-Event payload on the task."""
-    lg_interrupt("raw payload")
+class _Item(IntegrationEvent):
+    name: str = ""
+
+
+class _ItemAsked(Interrupted):
+    name: str = ""
 
 
 @on(Started)
-def _pause_twice(event: Started) -> Ended:
-    """Pauses two times in one run of the handler."""
-    lg_interrupt("first")
-    lg_interrupt("second")
-    return Ended(result="went")
+def _two_items(event: Started) -> Scatter[_Item]:
+    """Gives two events that ``_ask_each`` takes in one step."""
+    return Scatter([_Item(name="first"), _Item(name="second")])
 
 
-@on(Started)
-def _ask_twice(event: Started) -> Ended:
-    """Pauses two times in one run, and returns the two answers in order."""
-    first: Completed = lg_interrupt("first")
-    second: Completed = lg_interrupt("second")
-    return Ended(result=f"{first.result},{second.result}")
+@on(_Item)
+def _ask_each(event: _Item) -> _ItemAsked:
+    """Asks once for each ``_Item``. With the two items of ``_two_items``,
+    one handler step asks a first and a second question."""
+    return _ItemAsked(name=event.name)
+
+
+def _answers(log: EventLog) -> list[tuple[str, str]]:
+    """The name of each answered ``_ItemAsked`` with the result of its
+    ``Completed`` answer, in log order."""
+    return [
+        (r.interrupted.name, r.value.result)
+        for r in log.filter(Resumed)
+        if isinstance(r.interrupted, _ItemAsked) and isinstance(r.value, Completed)
+    ]
 
 
 _RESUME_ENTRYPOINTS = pytest.mark.parametrize(
@@ -5396,20 +5384,22 @@ def describe_on_unresumable():
 
             assert graph.get_state(cfg).events.latest(Ended) == Ended(result="went")
 
-    def when_one_handler_pauses_twice():
+    def when_one_handler_step_asks_a_second_question():
         def it_reports_the_second_pause_as_interrupted():
             cfg = {"configurable": {"thread_id": "unres-pause-twice-state"}}
-            graph = EventGraph([_pause_twice], checkpointer=MemorySaver())
+            graph = EventGraph([_two_items, _ask_each], checkpointer=MemorySaver())
             graph.invoke(Started(data="x"), config=cfg)
 
             graph.resume(_Go(), config=cfg)
 
-            assert graph.get_state(cfg).is_interrupted
+            assert graph.get_state(cfg).interrupted == _ItemAsked(name="second")
 
         @_RESUME_ENTRYPOINTS
         def it_resumes_the_second_pause(drive):
             cfg = {"configurable": {"thread_id": "unres-pause-twice"}}
-            graph = EventGraph([_pause_twice], checkpointer=MemorySaver())
+            graph = EventGraph(
+                [_two_items, _ask_each, _go_ends], checkpointer=MemorySaver()
+            )
             graph.invoke(Started(data="x"), config=cfg)
             drive(graph, _Go(), cfg)
 
@@ -5492,19 +5482,20 @@ def describe_abandon():
             assert names == {"_PauseA", "_PauseB"}
 
         def it_ignores_a_non_event_interrupt_payload():
-            # A bare `interrupt(...)` leaves a plain string, not an Event
-            # — dropping the `isinstance` filter would record "str" here
-            # instead of "".
+            # An older release stored a plain string for a raw
+            # `interrupt(...)` call. Dropping the `isinstance` filter would
+            # record "str" here instead of "".
             saver = MemorySaver()
             cfg = {"configurable": {"thread_id": "abandon-raw-interrupt"}}
-            graph = EventGraph([_raw_pause], checkpointer=saver)
+            graph = EventGraph([_waiter], checkpointer=saver)
             graph.invoke(Started(data="x"), config=cfg)
-            assert graph.get_state(cfg).is_interrupted
+            store_raw_pause(saver, cfg, "raw payload")
 
             graph.event_store.abandon(cfg)
 
             log = graph.get_state(cfg).events
             assert log.latest(Abandoned).discarded == ""
+            assert graph.compiled.get_state(cfg).next == ()
 
         def it_records_the_reason():
             graph, cfg = _paused_pair(MemorySaver(), "abandon-reason")
