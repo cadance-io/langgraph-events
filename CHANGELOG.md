@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The docstring of `InterruptFrame` and the `id` row of the AG-UI `Interrupt` table stated that a second interrupt of one handler step gets the same id. That is true only before LangGraph 1.2.20. From LangGraph 1.2.20, each interrupt of a step gets its own id. Both texts now state the version range, and a test checks each range. See #285.
+
 ## [0.61.0] - 2026-12-15
 
 ### Breaking

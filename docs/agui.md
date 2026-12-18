@@ -594,7 +594,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. LangGraph derives it from the paused handler step. So a handler that pauses two times sends the same id for its second question. |
+| `id` | The LangGraph id of the interrupt. Before LangGraph 1.2.20, LangGraph derives it from the paused handler step only. So a handler that pauses two times sends the same id for its second question. From LangGraph 1.2.20, each question gets its own id. |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 

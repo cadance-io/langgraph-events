@@ -6,6 +6,7 @@ import threading
 import time
 import typing
 import warnings
+from importlib.metadata import version
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from langgraph.graph import END
 from langgraph.types import Command as LGCommand
 from langgraph.types import StateUpdate
 from langgraph.types import interrupt as lg_interrupt
+from packaging.version import Version
 
 from langgraph_events import (
     STATE_SNAPSHOT_EVENT_NAME,
@@ -87,6 +89,9 @@ from langgraph_events.testing import apre_seed, pre_seed
 # ---------------------------------------------------------------------------
 # Helpers (prefixed with _ to exclude from collection)
 # ---------------------------------------------------------------------------
+
+_EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
+"""From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
 
 
 class _StepInterrupted(Interrupted):
@@ -3157,6 +3162,50 @@ def describe_EventGraph():
                 )
 
                 assert [v.step for v in _interrupt_values(items)] == [1, 2]
+
+        def when_one_handler_pauses_two_times_in_one_step():
+            async def _first_and_second_id(thread_id: str) -> tuple[str, str]:
+                graph = EventGraph([_pause_twice], checkpointer=MemorySaver())
+                config = {"configurable": {"thread_id": thread_id}}
+                first = await _adrain(
+                    graph.astream_events(
+                        Started(data="x"), include_custom_events=True, config=config
+                    )
+                )
+                second = await _adrain(
+                    graph.astream_resume(
+                        _Go(), include_custom_events=True, config=config
+                    )
+                )
+                [first_id] = [
+                    i.interrupt_id for i in first if isinstance(i, InterruptFrame)
+                ]
+                [second_id] = [
+                    i.interrupt_id for i in second if isinstance(i, InterruptFrame)
+                ]
+                return first_id, second_id
+
+            def when_langgraph_is_older_than_1_2_20():
+                @pytest.mark.skipif(
+                    _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    reason="LangGraph 1.2.20 gives each interrupt its own id",
+                )
+                @pytest.mark.asyncio
+                async def it_gives_the_second_interrupt_the_id_of_the_first():
+                    first_id, second_id = await _first_and_second_id("if-twice-old")
+
+                    assert second_id == first_id
+
+            def when_langgraph_is_1_2_20_or_newer():
+                @pytest.mark.skipif(
+                    not _EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    reason="LangGraph before 1.2.20 repeats the id of the step",
+                )
+                @pytest.mark.asyncio
+                async def it_gives_the_second_interrupt_a_new_id():
+                    first_id, second_id = await _first_and_second_id("if-twice-new")
+
+                    assert second_id != first_id
 
     def describe_reflection_loop():
 
