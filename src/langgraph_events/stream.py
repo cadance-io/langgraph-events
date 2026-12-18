@@ -10,7 +10,6 @@ stays focused on event-authoring vocabulary (``Event``, ``@on``,
 
 from langgraph_events._graph import (
     CustomEventFrame,
-    InterruptFrame,
     LLMStreamEnd,
     LLMToken,
     LLMToolCallChunk,
@@ -18,6 +17,7 @@ from langgraph_events._graph import (
     StreamFrame,
     StreamItem,
 )
+from langgraph_events._open_questions import InterruptFrame
 
 __all__ = [
     "CustomEventFrame",

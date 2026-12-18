@@ -162,8 +162,9 @@ class _PendingInterrupts(NamedTuple):
     See :meth:`EventStore._read_pending_interrupts`.
 
     ``has_interrupt`` is ``True`` for any pending ``__interrupt__``
-    write, including a non-``Event`` payload (e.g. a raw
-    ``langgraph.types.interrupt("...")`` call) or an unrevivable one:
+    write, including a non-``Event`` payload (e.g. a pause that an older
+    release stored for a raw ``langgraph.types.interrupt("...")`` call) or
+    an unrevivable one:
     what ``require_interrupt`` and ``event_type=None`` discovery gate
     on. ``events`` narrows that set to successfully-revived ``Event``
     payloads, deduped by qualname: what a class filter matches against.

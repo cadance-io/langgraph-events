@@ -759,9 +759,9 @@ class Abandoned(Halted):
     bare ``"ApprovalRequested"``. The qualname stays unambiguous under
     nesting. It is what a checkpoint records, so it stays the same
     whether the class still imports or was already deleted. ``""`` when
-    there was no pending interrupt, including a raw
-    ``langgraph.types.interrupt(...)`` call, which has no identity to
-    record.
+    there was no pending interrupt, including a pause that an older release
+    stored for a raw ``langgraph.types.interrupt(...)`` call, which has no
+    identity to record.
 
     Joined with ``", "`` and deduped across a fanned-out dispatch. Two
     tasks paused on the same type add one name, not two. A single-value

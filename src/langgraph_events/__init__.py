@@ -70,6 +70,7 @@ from langgraph_events._namespace._smells import (
     CommandChainWarning,
     DomainPatternWarning,
 )
+from langgraph_events._open_questions import UnreadableInterruptError
 from langgraph_events._reducer import (
     RESET,
     SKIP,
@@ -201,6 +202,7 @@ __all__ = [
     "ThreadRewrite",
     "UnjudgedLoss",
     "UnknownCause",
+    "UnreadableInterruptError",
     "Unresumable",
     "UnresumableError",
     "ValidationFailed",

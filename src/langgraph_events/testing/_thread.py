@@ -3,6 +3,7 @@
 import copy
 import uuid
 from contextlib import asynccontextmanager
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
@@ -15,10 +16,11 @@ from langgraph_events._graph import (
     require_checkpointer,
 )
 from langgraph_events._internal import make_seed_node
+from langgraph_events._open_questions import UnreadableInterruptError, read_questions
 from langgraph_events._reducer import StateRead
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.types import Interrupt, StateSnapshot
@@ -55,7 +57,7 @@ class TestThread:
     _values: dict[str, Any]
     _log: EventLog
     _questions: dict[str, Interrupt]
-    _refusal: str | None
+    _refusal: Callable[[], Exception] | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         raise TypeError(
@@ -231,7 +233,7 @@ class TestThread:
         an error of the read is added to it as a note too.
         """
         if self._refusal is not None:
-            raise NotImplementedError(self._refusal)
+            raise self._refusal()
         if self._active:
             raise RuntimeError(
                 f"{call} got {event!r}, but an earlier send() or answer() of this "
@@ -246,7 +248,7 @@ class TestThread:
                 error.add_note(notes[type(error)])
             try:
                 await self._read()
-            except NotImplementedError as refusal:
+            except (NotImplementedError, UnreadableInterruptError) as refusal:
                 error.add_note(str(refusal))
             except Exception as read_error:
                 error.add_note(
@@ -270,8 +272,11 @@ class TestThread:
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
             questions = _questions(snapshot)
+        except UnreadableInterruptError as refusal:
+            self._refusal = partial(UnreadableInterruptError, refusal.interrupts)
+            raise
         except NotImplementedError as refusal:
-            self._refusal = str(refusal)
+            self._refusal = partial(NotImplementedError, str(refusal))
             raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
@@ -324,25 +329,22 @@ class TestThread:
 def _questions(snapshot: StateSnapshot) -> dict[str, Interrupt]:
     """Each open interrupt of *snapshot*, by the node name of its handler.
 
-    Raises ``NotImplementedError`` for a question that is not an
-    ``Interrupted``, and for two open questions of one handler node.
+    Raises :class:`UnreadableInterruptError` for a question that is not an
+    ``Interrupted``. Raises ``NotImplementedError`` for two open questions of
+    one handler node.
     """
+    named = named_interrupts(snapshot)
+    read_questions(pending for _, pending in named)
     questions: dict[str, Interrupt] = {}
-    for name, pending in named_interrupts(snapshot):
-        if not isinstance(pending.value, Interrupted):
-            raise NotImplementedError(
-                f"A handler called langgraph.types.interrupt() with "
-                f"{pending.value!r}. A TestThread supports only an Interrupted "
-                f"event as a question. Return an Interrupted from the handler, "
-                f"or run EventGraph.resume()."
-            )
+    for name, pending in named:
         if name in questions:
             raise NotImplementedError(
                 f"The handler {name!r} has two or more open questions, for example "
-                f"from two nodes of a LangGraph graph that it runs. A TestThread "
-                f"names each question by its handler, so it supports one open "
-                f"question for each handler. Run EventGraph.resume() with the "
-                f"answers by interrupt id."
+                f"on LangGraph older than 1.2.13, which reports the answered "
+                f"question of a step beside the next one. A TestThread names "
+                f"each question by its handler, so it supports one open question "
+                f"for each handler. Run EventGraph.resume() with the answers by "
+                f"interrupt id."
             )
         questions[name] = pending
     return questions

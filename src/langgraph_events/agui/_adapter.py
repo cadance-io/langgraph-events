@@ -28,6 +28,7 @@ from ag_ui.core import (
 
 from langgraph_events._event import CancelledOnSignal, Event, Interrupted
 from langgraph_events._graph import _snapshot_interrupts
+from langgraph_events._open_questions import UnreadableInterruptError, read_questions
 from langgraph_events._pause import _FRAMEWORK_KEY_PREFIX
 from langgraph_events._run_signals import ResumeStoppedError, _RunSignals
 from langgraph_events.stream import (
@@ -76,7 +77,7 @@ class CheckpointState(TypedDict):
     reducers: dict[str, Any]
     events: Any
     messages: Any
-    pending_interrupts: list[Any]
+    pending_interrupts: list[Interrupted]
     is_interrupted: bool
     snapshot: Any  # raw LangGraph StateSnapshot for advanced access
 
@@ -101,6 +102,24 @@ _SERVER_ONLY_KEYS = frozenset({"thread_id", "checkpoint_id", "checkpoint_ns"})
 
 type _Outcome = RunFinishedCancelledOutcome | RunFinishedInterruptOutcome
 type _RunItem = BaseEvent | _Outcome
+
+
+_UNREADABLE_INTERRUPT = "unreadable_interrupt"
+"""The ``RUN_ERROR`` code of a run on a thread with an open interrupt whose
+value is not an ``Interrupted``."""
+
+
+def _close_open_streams(ctx: MapperContext) -> list[BaseEvent]:
+    """The end event of each text message and tool call that *ctx* holds open."""
+    ends: list[BaseEvent] = [
+        TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=message_id)
+        for message_id in ctx.drain_open_stream_message_ids()
+    ]
+    ends.extend(
+        ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id=tc_id)
+        for tc_id in ctx.drain_open_tool_call_ids()
+    )
+    return ends
 
 
 class _FactoryRefusalError(Exception):
@@ -238,9 +257,15 @@ class AGUIAdapter:
         return []  # pragma: no cover — FallbackMapper always claims
 
     @staticmethod
-    def _interrupts_from_snapshot(snapshot: StateSnapshot) -> list[Any]:
-        """Extract Interrupted payload events from a checkpoint snapshot."""
-        return [i.value for i in _snapshot_interrupts(snapshot) if i.value is not None]
+    def _questions(snapshot: StateSnapshot) -> list[InterruptFrame]:
+        """The open questions of *snapshot*, in checkpoint task order.
+
+        Raises:
+            UnreadableInterruptError: The value of an open interrupt is not an
+                :class:`Interrupted`. The run ends with ``RUN_ERROR`` code
+                ``unreadable_interrupt``.
+        """
+        return read_questions(_snapshot_interrupts(snapshot))
 
     async def _aget_checkpoint_snapshot(
         self, config: RunnableConfig
@@ -260,7 +285,7 @@ class AGUIAdapter:
         """
         values = snapshot.values if isinstance(snapshot.values, dict) else {}
         reducers = {name: copy.copy(value) for name, value in values.items()}
-        pending = AGUIAdapter._interrupts_from_snapshot(snapshot)
+        pending = [q.value for q in AGUIAdapter._questions(snapshot)]
         return {
             "reducers": reducers,
             "events": reducers.get("events"),
@@ -427,13 +452,10 @@ class AGUIAdapter:
         yield from self._snapshot_events(checkpoint)
         if checkpoint is None:
             return
-        for interrupted in self._interrupts_from_snapshot(checkpoint):
-            yield from self._map_event(interrupted, ctx)
-        outcome = interrupt_outcome(
-            (i.id, i.value)
-            for i in _snapshot_interrupts(checkpoint)
-            if i.value is not None
-        )
+        questions = self._questions(checkpoint)
+        for question in questions:
+            yield from self._map_event(question.value, ctx)
+        outcome = interrupt_outcome((q.interrupt_id, q.value) for q in questions)
         if outcome is not None:
             yield outcome
 
@@ -463,7 +485,7 @@ class AGUIAdapter:
         the messages, not in the list. So the event of the resume factory
         answers the one open ``FrontendToolCallRequested``.
         """
-        open_interrupts = {i.id: i.value for i in _snapshot_interrupts(checkpoint)}
+        open_interrupts = {q.interrupt_id: q.value for q in self._questions(checkpoint)}
         try:
             answers = answers_by_interrupt_id(input_data.resume or [], open_interrupts)
         except RunRefusedError as refusal:
@@ -628,20 +650,6 @@ class AGUIAdapter:
                     "The thread has a pending run but no open interrupt, so the "
                     "answer cannot carry RunAgentInput.state. Resume without "
                     "state.",
-                )
-            )
-        if (
-            fsm is not None
-            and snapshot is not None
-            and self._graph.seed_target(resume_event, snapshot) is None
-        ):
-            raise _FactoryRefusalError(
-                RunRefusedError(
-                    "raw_interrupt_takes_no_client_state",
-                    "Each answered handler paused with a raw "
-                    "langgraph.types.interrupt() call, which cannot take "
-                    "RunAgentInput.state. Resume without state, or return the "
-                    "Interrupted from the handler.",
                 )
             )
         async for item in self._graph.astream_resume(
@@ -926,16 +934,8 @@ class AGUIAdapter:
             if isinstance(event, CancelledOnSignal):
                 yield RunFinishedCancelledOutcome()
 
-        for message_id in ctx.drain_open_stream_message_ids():
-            yield TextMessageEndEvent(
-                type=EventType.TEXT_MESSAGE_END,
-                message_id=message_id,
-            )
-        for tc_id in ctx.drain_open_tool_call_ids():
-            yield ToolCallEndEvent(
-                type=EventType.TOOL_CALL_END,
-                tool_call_id=tc_id,
-            )
+        for end_event in _close_open_streams(ctx):
+            yield end_event
         outcome = interrupt_outcome((f.interrupt_id, f.value) for f in pending)
         if outcome is not None:
             yield outcome
@@ -1049,7 +1049,9 @@ class AGUIAdapter:
 
         If *source* raises, close each open message and tool call, then end
         the stream with ``RUN_ERROR`` instead of ``RUN_FINISHED``. A factory
-        refusal ends it with ``RUN_ERROR`` that carries the refusal code.
+        refusal ends it with ``RUN_ERROR`` that carries the refusal code. An
+        open interrupt whose value is not an ``Interrupted`` ends it with
+        ``RUN_ERROR`` code ``unreadable_interrupt``.
         """
         yield RunStartedEvent(
             type=EventType.RUN_STARTED,
@@ -1071,16 +1073,8 @@ class AGUIAdapter:
         except ResumeStoppedError:
             # The stop came before the resume applied its answers. The thread
             # stays paused on its questions.
-            for message_id in ctx.drain_open_stream_message_ids():
-                yield TextMessageEndEvent(
-                    type=EventType.TEXT_MESSAGE_END,
-                    message_id=message_id,
-                )
-            for tc_id in ctx.drain_open_tool_call_ids():
-                yield ToolCallEndEvent(
-                    type=EventType.TOOL_CALL_END,
-                    tool_call_id=tc_id,
-                )
+            for end_event in _close_open_streams(ctx):
+                yield end_event
             outcome = RunFinishedCancelledOutcome()
 
         except UnmappedEventError:
@@ -1098,18 +1092,21 @@ class AGUIAdapter:
             )
             return
 
+        except UnreadableInterruptError as exc:
+            logger.warning("AG-UI run refused: %s", _UNREADABLE_INTERRUPT)
+            for end_event in _close_open_streams(ctx):
+                yield end_event
+            yield RunErrorEvent(
+                type=EventType.RUN_ERROR,
+                code=_UNREADABLE_INTERRUPT,
+                message=str(exc),
+            )
+            return
+
         except Exception as exc:
             logger.exception("AG-UI run failed")
-            for message_id in ctx.drain_open_stream_message_ids():
-                yield TextMessageEndEvent(
-                    type=EventType.TEXT_MESSAGE_END,
-                    message_id=message_id,
-                )
-            for tc_id in ctx.drain_open_tool_call_ids():
-                yield ToolCallEndEvent(
-                    type=EventType.TOOL_CALL_END,
-                    tool_call_id=tc_id,
-                )
+            for end_event in _close_open_streams(ctx):
+                yield end_event
             yield RunErrorEvent(
                 type=EventType.RUN_ERROR,
                 message=self._error_message or str(exc),

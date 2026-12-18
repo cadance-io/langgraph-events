@@ -21,6 +21,7 @@ from langgraph_events._event import (
     Unresumable,
 )
 from langgraph_events._event_log import EventLog
+from langgraph_events._open_questions import InterruptFrame, read_questions
 from langgraph_events._reducer_registry import ReducerSelection, StreamState
 from langgraph_events._rewrite import (
     _INTERRUPT_CHANNEL,
@@ -90,10 +91,9 @@ class GraphState(NamedTuple):
 
     ``interrupted`` is the question that the thread waits on. When two or more
     questions are open, it is the first in checkpoint task order.
-    ``compiled.get_state(config).interrupts`` holds each one with its id. It is
-    ``None`` on a paused thread when each open interrupt holds a value that is
-    not an :class:`Interrupted`, for example after
-    ``langgraph.types.interrupt("text")``.
+    ``compiled.get_state(config).interrupts`` holds each one with its id.
+    :meth:`EventGraph.get_state` raises :class:`UnreadableInterruptError` for
+    an open interrupt whose value is not an :class:`Interrupted`.
 
     It can be an answered question in three cases. LangGraph older than 1.2.13
     reports each question of a step until the step completes. With a
@@ -156,27 +156,6 @@ class CustomEventFrame(NamedTuple):
 
     name: str
     data: Any
-
-
-class InterruptFrame(NamedTuple):
-    """An interrupt that the run left pending.
-
-    The async stream yields one frame for each pending interrupt, after the
-    run ends, in checkpoint task order. Only the stream with
-    ``include_llm_tokens`` or ``include_custom_events`` yields it. The other
-    stream paths keep their item types, so a consumer of those paths gets no
-    new item type.
-
-    ``value`` is the payload of the interrupt. For a handler that returns an
-    :class:`Interrupted` event, the value is that event. ``interrupt_id`` is
-    the LangGraph id of the interrupt. With LangGraph older than 1.2.20,
-    LangGraph derives it from the paused handler step only. So a second
-    interrupt of the same step gets the same id. From LangGraph 1.2.20, each
-    interrupt of a step gets its own id.
-    """
-
-    value: Any
-    interrupt_id: str
 
 
 class StateSnapshotFrame(NamedTuple):
@@ -702,21 +681,19 @@ class EventGraph:
         await self._arefuse_paused(kwargs.get("config"), None)
         return await self._arun(self._prepare_input(seed), signals, **kwargs)
 
-    def seed_target(self, value: ResumeValue, snapshot: StateSnapshot) -> str | None:
+    def seed_target(self, value: ResumeValue, snapshot: StateSnapshot) -> str:
         """The open interrupt whose answer carries the ``seeds=`` of a resume.
 
-        It is the first answered interrupt, in checkpoint task order, whose
-        handler paused by returning it. ``None`` when each answered interrupt
-        comes from a ``langgraph.types.interrupt()`` call in a handler body.
-        Such a call receives the resume value as it is, so it cannot unwrap
-        the seeds.
+        It is the first answered interrupt, in checkpoint task order.
 
         Raises:
             ValueError: *value* answers no open interrupt of *snapshot*.
+            UnreadableInterruptError: The value of an answered interrupt is
+                not an :class:`Interrupted`.
         """
         answered = [
-            (name, pending)
-            for name, pending in named_interrupts(snapshot)
+            pending
+            for pending in _snapshot_interrupts(snapshot)
             if isinstance(value, Event) or pending.id in value
         ]
         if not answered:
@@ -725,14 +702,7 @@ class EventGraph:
                 f"its seeds=. The open interrupt ids are "
                 f"{[i.id for i in _snapshot_interrupts(snapshot)]!r}."
             )
-        return next(
-            (
-                pending.id
-                for name, pending in answered
-                if self._topology.returns_interrupt(name, pending.value)
-            ),
-            None,
-        )
+        return read_questions(answered)[0].interrupt_id
 
     def _with_seeds(
         self, value: ResumeValue, seeds: list[Event], snapshot: StateSnapshot | None
@@ -740,14 +710,12 @@ class EventGraph:
         """*value*, with *seeds* in the answer of :meth:`seed_target`."""
         if not seeds:
             return value
-        target = None if snapshot is None else self.seed_target(value, snapshot)
-        if target is None:
+        if snapshot is None:
             raise ValueError(
-                "resume() got seeds=, but each answered interrupt comes from a "
-                "raw langgraph.types.interrupt() call in a handler body, which "
-                "cannot take them. Return the Interrupted from the handler, or "
-                "resume without seeds=."
+                "resume() got seeds=, but no config, so it cannot read the open "
+                "interrupts. Pass the config of the paused thread."
             )
+        target = self.seed_target(value, snapshot)
         if isinstance(value, Event):
             return SeededAnswer(answer=value, seeds=tuple(seeds))
         return {**value, target: SeededAnswer(answer=value[target], seeds=tuple(seeds))}
@@ -1041,17 +1009,20 @@ class EventGraph:
         """
         # An Interrupted joins the log only with its answer, so the log never
         # holds the open question.
-        questions = (i.value for i in _snapshot_interrupts(snapshot))
+        questions = read_questions(_snapshot_interrupts(snapshot))
         return GraphState(
             events=EventStore._events(snapshot),
             is_interrupted=self._is_interrupted(snapshot),
-            interrupted=next(
-                (q for q in questions if isinstance(q, Interrupted)), None
-            ),
+            interrupted=questions[0].value if questions else None,
         )
 
     def get_state(self, config: RunnableConfig) -> GraphState:
-        """Get event-level state of a checkpointed thread."""
+        """Get event-level state of a checkpointed thread.
+
+        Raises:
+            UnreadableInterruptError: The value of an open interrupt is not an
+                :class:`Interrupted`.
+        """
         require_checkpointer(self, "get_state")
         return self._graph_state(self.compiled.get_state(config))
 
@@ -1272,11 +1243,7 @@ class EventGraph:
         if len(streamed) > 1 and config is not None:
             after = await self.compiled.aget_state(config)
             interrupts = _snapshot_interrupts(after)
-        return [
-            InterruptFrame(value=i.value, interrupt_id=i.id)
-            for i in interrupts
-            if i.value is not None
-        ]
+        return read_questions(interrupts)
 
     def _stream_sync(
         self,
@@ -1408,10 +1375,10 @@ class EventGraph:
                 answer, and the next round dispatches them. A stop that cuts
                 the replay stores neither. A handler that pauses again stores
                 them when it finishes. Used by ``AGUIAdapter`` to route
-                ``FrontendStateMutated`` on resume. A paused handler that
-                called ``langgraph.types.interrupt()`` in its body cannot take
-                them: ``ValueError``. A resume that answers no open interrupt
-                cannot take them: ``ValueError``.
+                ``FrontendStateMutated`` on resume. A resume that answers no
+                open interrupt cannot take them: ``ValueError``. An answered
+                interrupt whose value is not an ``Interrupted`` cannot take
+                them: ``UnreadableInterruptError``.
             include_reducers: When truthy, yields ``StreamFrame`` tuples
                 instead of bare events.  Pass ``True`` for all reducers or
                 a list of reducer names for selective inclusion.
@@ -1517,10 +1484,10 @@ class EventGraph:
                 answer, and the next round dispatches them. A stop that cuts
                 the replay stores neither. A handler that pauses again stores
                 them when it finishes. Used by ``AGUIAdapter`` to route
-                ``FrontendStateMutated`` on resume. A paused handler that
-                called ``langgraph.types.interrupt()`` in its body cannot take
-                them: ``ValueError``. A resume that answers no open interrupt
-                cannot take them: ``ValueError``.
+                ``FrontendStateMutated`` on resume. A resume that answers no
+                open interrupt cannot take them: ``ValueError``. An answered
+                interrupt whose value is not an ``Interrupted`` cannot take
+                them: ``UnreadableInterruptError``.
             include_reducers: When truthy, yields ``StreamFrame`` tuples
                 instead of bare events.  Pass ``True`` for all reducers or
                 a list of reducer names for selective inclusion.

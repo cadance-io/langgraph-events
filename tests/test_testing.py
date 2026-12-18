@@ -48,6 +48,7 @@ from langgraph_events import (
     RunPausedOnSignal,
     Scatter,
     ThreadPausedError,
+    UnreadableInterruptError,
     Unresumable,
     UnresumableError,
     on,
@@ -627,7 +628,7 @@ def describe_TestThread():
                 with pytest.raises(CardDeclinedError, match="no funds") as raised:
                     await thread.send(OrderPlaced())
 
-                assert any("Return an Interrupted" in n for n in raised.value.__notes__)
+                assert any("abandon(config)" in n for n in raised.value.__notes__)
 
         def when_the_read_after_an_error_fails():
             async def it_raises_the_error_of_the_handler(monkeypatch):
@@ -658,7 +659,7 @@ def describe_TestThread():
 
                 thread = await TestThread.start(graph_of(ask_approval, ask_who))
                 await thread.send(OrderPlaced(total=5))
-                with pytest.raises(NotImplementedError, match="Return an Interrupted"):
+                with pytest.raises(UnreadableInterruptError):
                     await thread.answer(Approved())
                 return thread
 
@@ -673,9 +674,7 @@ def describe_TestThread():
             async def it_refuses_a_later_answer_before_it_runs():
                 thread = await _answered()
 
-                with pytest.raises(
-                    NotImplementedError, match="Return an Interrupted"
-                ) as raised:
+                with pytest.raises(UnreadableInterruptError) as raised:
                     await thread.answer(Approved())
 
                 assert raised.value.__context__ is None
@@ -692,7 +691,7 @@ def describe_TestThread():
                     return LostRequested()
 
                 thread = await TestThread.start(graph_of(ask, *handlers))
-                with pytest.raises(NotImplementedError, match="Return an Interrupted"):
+                with pytest.raises(UnreadableInterruptError):
                     await thread.send(OrderPlaced())
                 return thread
 
@@ -704,9 +703,7 @@ def describe_TestThread():
             async def it_refuses_a_later_send_before_it_runs():
                 thread = await _refused(send_receipt)
 
-                with pytest.raises(
-                    NotImplementedError, match="Return an Interrupted"
-                ) as raised:
+                with pytest.raises(UnreadableInterruptError) as raised:
                     await thread.send(PaymentTaken())
 
                 assert raised.value.__context__ is None

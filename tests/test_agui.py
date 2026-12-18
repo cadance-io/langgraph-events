@@ -2432,59 +2432,34 @@ def describe_connect():
                     )
                     return graph
 
+                async def _refusal(thread_id: str) -> RunErrorEvent:
+                    graph = await _paused_on_a_lost_class(thread_id)
+
+                    events = await _connect(graph, _make_input(thread_id=thread_id))
+
+                    assert events[-1].type == EventType.RUN_ERROR
+                    assert events[-1].code == "unreadable_interrupt"
+                    return events[-1]
+
                 def when_langgraph_checkpoint_is_older_than_4_3_0():
                     @pytest.mark.skipif(
                         A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
                         reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
                     )
-                    async def it_reports_no_interrupt():
-                        graph = await _paused_on_a_lost_class("t-lost-old")
+                    async def it_refuses_the_none_that_it_reads():
+                        refusal = await _refusal("t-lost-old")
 
-                        events = await _connect(
-                            graph, _make_input(thread_id="t-lost-old")
-                        )
-
-                        assert _types(events) == [
-                            EventType.RUN_STARTED,
-                            EventType.STATE_SNAPSHOT,
-                            EventType.MESSAGES_SNAPSHOT,
-                            EventType.RUN_FINISHED,
-                        ]
-                        assert events[-1].outcome is None
+                        assert "['NoneType']" in refusal.message
 
                 def when_langgraph_checkpoint_is_4_3_0_or_newer():
                     @pytest.mark.skipif(
                         not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
                         reason="langgraph-checkpoint older than 4.3.0 returns None",
                     )
-                    async def it_names_dict_as_the_reason_of_the_interrupt():
-                        graph = await _paused_on_a_lost_class("t-lost-new")
-                        (interrupt_id,) = await _open_interrupt_ids(graph, "t-lost-new")
+                    async def it_refuses_the_dict_that_it_reads():
+                        refusal = await _refusal("t-lost-new")
 
-                        events = await _connect(
-                            graph, _make_input(thread_id="t-lost-new")
-                        )
-
-                        assert events[-1].outcome == RunFinishedInterruptOutcome(
-                            interrupts=[AguiInterrupt(id=interrupt_id, reason="dict")]
-                        )
-
-                    def when_on_unmapped_is_raise():
-                        @pytest.mark.skipif(
-                            not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                            reason="langgraph-checkpoint older than 4.3.0 returns None",
-                        )
-                        async def it_raises_unmapped_event_error_for_the_dict():
-                            graph = await _paused_on_a_lost_class("t-lost-raise")
-                            adapter = _adapter(graph, on_unmapped="raise")
-
-                            with pytest.raises(
-                                UnmappedEventError, match="dict has no AG-UI mapping"
-                            ):
-                                async for _ in adapter.connect(
-                                    _make_input(thread_id="t-lost-raise")
-                                ):
-                                    pass
+                        assert "['dict']" in refusal.message
 
         def when_new_thread():
 

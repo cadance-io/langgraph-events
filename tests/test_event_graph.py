@@ -67,6 +67,7 @@ from langgraph_events import (
     ScalarReducer,
     Scatter,
     SystemPromptSet,
+    UnreadableInterruptError,
     Unresumable,
     UnresumableError,
     aemit_custom,
@@ -1089,15 +1090,13 @@ def describe_EventGraph():
         def it_pauses_and_resumes():
             from langgraph.checkpoint.memory import MemorySaver
 
-            class ConfirmationRequested(Interrupted):
-                data: str
-
             class Confirmed(IntegrationEvent):
                 pass
 
+            # A module-level class, so that the checkpoint can rebuild it.
             @on(Started)
-            def need_input(event: Started) -> ConfirmationRequested:
-                return ConfirmationRequested(data=event.data)
+            def need_input(event: Started) -> ApprovalRequested:
+                return ApprovalRequested(draft=event.data)
 
             @on(Confirmed)
             def handle_confirm(event: Confirmed) -> Ended:
@@ -3248,7 +3247,7 @@ def describe_EventGraph():
                 # The frames of two interrupts come from the checkpoint. The
                 # class below is local, so LangGraph's default serde cannot
                 # import it again.
-                async def _values(thread_id: str) -> list[Any]:
+                async def _refusal(thread_id: str) -> UnreadableInterruptError:
                     class _Unimportable(Interrupted):
                         note: str = ""
 
@@ -3264,8 +3263,7 @@ def describe_EventGraph():
                         [pause_rebuilt, pause_lost], checkpointer=MemorySaver()
                     )
                     config = {"configurable": {"thread_id": thread_id}}
-
-                    return _interrupt_values(
+                    with pytest.raises(UnreadableInterruptError) as caught:
                         await _adrain(
                             graph.astream_events(
                                 Started(data="go"),
@@ -3273,7 +3271,7 @@ def describe_EventGraph():
                                 config=config,
                             )
                         )
-                    )
+                    return caught.value
 
                 def when_langgraph_checkpoint_is_older_than_4_3_0():
                     @pytest.mark.skipif(
@@ -3281,10 +3279,10 @@ def describe_EventGraph():
                         reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
                     )
                     @pytest.mark.asyncio
-                    async def it_yields_no_frame_for_it():
-                        assert await _values("if-lost-old") == [
-                            _StepInterrupted(step=1)
-                        ]
+                    async def it_raises_for_the_none_that_it_reads():
+                        refusal = await _refusal("if-lost-old")
+
+                        assert "['NoneType']" in str(refusal)
 
                 def when_langgraph_checkpoint_is_4_3_0_or_newer():
                     @pytest.mark.skipif(
@@ -3292,11 +3290,10 @@ def describe_EventGraph():
                         reason="langgraph-checkpoint older than 4.3.0 returns None",
                     )
                     @pytest.mark.asyncio
-                    async def it_yields_its_stored_fields_as_a_dict():
-                        assert await _values("if-lost-new") == [
-                            _StepInterrupted(step=1),
-                            {"note": "lost"},
-                        ]
+                    async def it_raises_for_the_dict_that_it_reads():
+                        refusal = await _refusal("if-lost-new")
+
+                        assert "['dict']" in str(refusal)
 
         def when_one_handler_step_asks_a_second_question():
             async def _first_and_second_id(thread_id: str) -> tuple[str, str]:
@@ -5017,15 +5014,13 @@ def describe_handler_evolution():
 
                 from langgraph_events.serde import assert_resume_recovers
 
-                class ConfirmationRequested(Interrupted):
-                    data: str
-
                 class Confirmed(IntegrationEvent):
                     pass
 
+                # A module-level class, so that the checkpoint can rebuild it.
                 @on(Started)
-                def await_input(event: Started) -> ConfirmationRequested:
-                    return ConfirmationRequested(data=event.data)
+                def await_input(event: Started) -> ApprovalRequested:
+                    return ApprovalRequested(draft=event.data)
 
                 @on(Confirmed)
                 def handle_confirm(event: Confirmed) -> Ended:
@@ -5036,8 +5031,8 @@ def describe_handler_evolution():
 
                 # Rename the paused handler; declare its old node name as alias.
                 @on(Started, previously="await_input")
-                def gather_input(event: Started) -> ConfirmationRequested:
-                    return ConfirmationRequested(data=event.data)
+                def gather_input(event: Started) -> ApprovalRequested:
+                    return ApprovalRequested(draft=event.data)
 
                 after = EventGraph([gather_input, handle_confirm], checkpointer=saver)
                 log = assert_resume_recovers(

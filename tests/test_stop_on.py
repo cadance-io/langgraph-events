@@ -1116,6 +1116,16 @@ def describe_resume_seeds():
 
             assert await _notes(graph, config) == ["one", "two"]
 
+    def when_the_call_has_no_config():
+        async def it_raises_before_the_run():
+            graph = EventGraph([_ask_draft], checkpointer=MemorySaver())
+
+            with pytest.raises(ValueError, match="no config"):
+                async for _item in graph.astream_resume(
+                    Answered(), seeds=[Noted(text="x")]
+                ):
+                    pass
+
     def when_the_answers_name_no_open_interrupt():
         async def it_raises_and_keeps_the_question():
             @on(Started)
