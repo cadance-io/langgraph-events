@@ -26,6 +26,11 @@ class InterruptFrame(NamedTuple):
     new item type.
 
     ``value`` is the :class:`Interrupted` event that the handler returned.
+    With one pending interrupt, the frame holds the value of the run. With two
+    or more, the stream reads the values from the checkpoint, and raises
+    :class:`UnreadableInterruptError` for a value that does not read as an
+    ``Interrupted``.
+
     ``interrupt_id`` is the LangGraph id of the interrupt. With LangGraph
     older than 1.2.20, LangGraph derives it from the paused handler step
     only. So a second interrupt of the same step gets the same id. From
@@ -40,8 +45,9 @@ class UnreadableInterruptError(ValueError):
     """A thread waits on an interrupt whose value does not read as an ``Interrupted``.
 
     Only stored data gives such a value: a class that the serde of the
-    checkpointer cannot rebuild, or a pause that an older release stored for
-    a raw ``langgraph.types.interrupt()`` call.
+    checkpointer cannot rebuild, a migration that maps a stored
+    ``Interrupted`` onto a class that is not one, or a pause that an older
+    release stored for a raw ``langgraph.types.interrupt()`` call.
     """
 
     def __init__(self, unreadable: list[Interrupt]) -> None:
@@ -52,12 +58,14 @@ class UnreadableInterruptError(ValueError):
             "not read as an Interrupted, with the value type(s) "
             f"{[type(i.value).__name__ for i in unreadable]!r} and the id(s) "
             f"{[i.id for i in unreadable]!r}. The serde cannot rebuild the "
-            "stored class, or an older release stored a raw "
+            "stored class, a migration maps it onto a class that is not an "
+            "Interrupted, or an older release stored a raw "
             "langgraph.types.interrupt() call. For a class, make it importable "
-            "again. For a raw call, answer it with graph.resume({id: answer}). "
-            "To drop the question, end the pause with "
-            "graph.event_store.abandon(config). See 'A pending interrupt that is "
-            "not an Interrupted' in docs/control-flow.md."
+            "again, or make the target of the migration an Interrupted. To drop "
+            "the question, end the pause with graph.event_store.abandon(config). "
+            "A resume by interrupt id answers a raw call only in some cases. See "
+            "'A pending interrupt that is not an Interrupted' in "
+            "docs/control-flow.md."
         )
 
 

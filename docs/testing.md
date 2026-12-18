@@ -345,10 +345,9 @@ A `TestThread` refuses these cases with an error that names the next step:
 - An item of `history` that is an `Interrupted`, a `Resumed` or a `Halted`, or that a handler of the test graph takes. See [Start in the middle](#start-in-the-middle).
 - `answer(asked_by=...)` with a name that is not a key of `open_questions`. It raises `ValueError`, and the message names the open keys.
 - A question that is not an `Interrupted`, for example of a class that the serde cannot rebuild. The run that opens it raises `UnreadableInterruptError`. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
-- Two or more open questions of one handler node, for example on LangGraph older than 1.2.13, which reports the answered question of a step beside the next one. The run that opens them raises `NotImplementedError`.
 - A value that is not an `Event`.
 
-After an `UnreadableInterruptError` or a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+After an `UnreadableInterruptError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
 
 When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
 

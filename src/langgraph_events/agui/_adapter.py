@@ -108,6 +108,13 @@ _UNREADABLE_INTERRUPT = "unreadable_interrupt"
 """The ``RUN_ERROR`` code of a run on a thread with an open interrupt whose
 value is not an ``Interrupted``."""
 
+_UNREADABLE_INTERRUPT_MESSAGE = (
+    "The thread waits on a question that the server cannot read. "
+    "The server log names the next step."
+)
+"""The ``RUN_ERROR`` message of the code ``unreadable_interrupt``. The ids and
+the next step go to the server log only."""
+
 
 def _close_open_streams(ctx: MapperContext) -> list[BaseEvent]:
     """The end event of each text message and tool call that *ctx* holds open."""
@@ -1051,7 +1058,8 @@ class AGUIAdapter:
         the stream with ``RUN_ERROR`` instead of ``RUN_FINISHED``. A factory
         refusal ends it with ``RUN_ERROR`` that carries the refusal code. An
         open interrupt whose value is not an ``Interrupted`` ends it with
-        ``RUN_ERROR`` code ``unreadable_interrupt``.
+        ``RUN_ERROR`` code ``unreadable_interrupt``. Its message holds no
+        detail of the thread. The log holds the detail and the thread id.
         """
         yield RunStartedEvent(
             type=EventType.RUN_STARTED,
@@ -1093,13 +1101,18 @@ class AGUIAdapter:
             return
 
         except UnreadableInterruptError as exc:
-            logger.warning("AG-UI run refused: %s", _UNREADABLE_INTERRUPT)
+            logger.warning(
+                "AG-UI run refused: %s on thread %r. %s",
+                _UNREADABLE_INTERRUPT,
+                ctx.thread_id,
+                exc,
+            )
             for end_event in _close_open_streams(ctx):
                 yield end_event
             yield RunErrorEvent(
                 type=EventType.RUN_ERROR,
                 code=_UNREADABLE_INTERRUPT,
-                message=str(exc),
+                message=_UNREADABLE_INTERRUPT_MESSAGE,
             )
             return
 

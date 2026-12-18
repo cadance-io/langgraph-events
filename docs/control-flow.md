@@ -188,20 +188,61 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 
 ### A raw `interrupt()` in a handler
 
-A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in a handler raises [`RawInterruptError`](api.md#errors), a `TypeError`. The call can be in the handler body, in a function that the handler calls, or in a tool or a LangGraph graph that the handler runs. The answer of such a call goes back to the call and not into the event log, so the library refuses it.
+A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in the user code of a graph step raises [`RawInterruptError`](api.md#errors), a `TypeError`, where the call is made. The user code of a step is the handler body, its invariants, the reducers, a `Derived` and a service factory. Each function, tool or LangGraph graph that one of them runs is user code too. The answer of such a call goes back to the call and not into the event log, so the library refuses it.
 
-- The handler node raises the error before LangGraph stores the pause. The run raises it, and the thread opens no question.
+- The call takes no answer, and the thread opens no question. The run raises the error.
 - `raises=Exception` on the handler does not catch it.
-- LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the handler.
+- A handler can catch the error itself and go on. The refused call took no answer, so an `Interrupted` that the handler then returns gets the answer of the next resume.
+- LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the code.
+- A `GraphInterrupt` that user code raises itself, such as the deprecated `NodeInterrupt`, gets the same error.
 - To fix the handler, return an `Interrupted` subclass from it. Its answer comes back as an event, which another handler takes.
 
-WARNING: The refusal does not see a call whose exception the handler catches itself, for example with `contextlib.suppress(Exception)` or `except BaseException`. The handler then goes on, and the thread opens no question for that call. Do not catch the exception of `interrupt()` in a handler.
+For two questions, return one `Interrupted` from each of two handler calls. The answer to the first question starts the second handler call:
+
+```python
+class CityRequested(Interrupted):
+    traveller: str
+
+
+class CityGiven(IntegrationEvent):
+    city: str
+
+
+class DateRequested(Interrupted):
+    city: str
+
+
+class DateGiven(IntegrationEvent):
+    date: str
+
+
+@on(TripPlanned)
+def ask_city(event: TripPlanned) -> CityRequested:
+    return CityRequested(traveller=event.traveller)
+
+
+@on(CityGiven)
+def ask_date(event: CityGiven) -> DateRequested:
+    return DateRequested(city=event.city)
+
+
+@on(DateGiven)
+def book(event: DateGiven, log: EventLog) -> TripBooked:
+    return TripBooked(city=log.latest(DateRequested).city, date=event.date)
+```
+
+These uses of `interrupt()` have no replacement:
+
+- A LangGraph subgraph, a prebuilt agent or a tool that pauses inside a handler.
+- A question that is not an event, for example a `str` or a `dict`.
+- `interrupt(..., response_schema=)`.
 
 ### A pending interrupt that is not an `Interrupted`
 
 Only stored data can hold such a pending interrupt:
 
 - An `Interrupted` whose class the serde cannot rebuild. With LangGraph's default serde, it reads as `None` or as a `dict`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
+- A stored `Interrupted` that a migration maps onto a class that is not an `Interrupted`. See [Retiring an Interrupted subclass](retiring-interrupted.md).
 - A pause that an older release stored for a raw `interrupt()` call.
 
 Each reader of the open questions refuses such a thread with [`UnreadableInterruptError`](api.md#errors), a `ValueError`. The message names the type and the id of each such interrupt. These readers refuse it:
@@ -209,20 +250,28 @@ Each reader of the open questions refuses such a thread with [`UnreadableInterru
 | Reader | Result |
 |---|---|
 | `get_state()`, `aget_state()` | Raise the error |
-| The `InterruptFrame` of a stream | The stream raises the error after the run |
+| The `InterruptFrame` of a stream | The stream raises the error after a run that leaves two or more interrupts pending, because it then reads their values from the checkpoint. With one pending interrupt, the frame holds the value of the run, so the stream does not raise for a class that the serde cannot rebuild |
 | `resume()`, `stream_resume()` and their async forms, with `seeds=` | Raise the error before the run |
 | `AGUIAdapter.stream()` and `connect()` | `RUN_ERROR` with code `unreadable_interrupt`. See [Run outcomes](agui.md#run-outcomes) |
 | `TestThread` | Raises the error. See [What a TestThread refuses](testing.md#what-a-testthread-refuses) |
 
 `abandon()`, `threads_paused_on()` and a `resume()` by interrupt id with no `seeds=` accept such a thread.
 
-To free a thread that an older release left paused on a raw call, do these steps:
+It is recommended to answer each thread that is paused on a raw call on the older release, before you deploy this release. After the deploy, do these steps:
 
 1. Find the paused threads with `graph.event_store.threads_paused_on(None, thread_ids=...)`. A thread for which `get_state(config)` raises `UnreadableInterruptError` is such a thread.
-2. To answer the call, read its id from `graph.compiled.get_state(config).interrupts`, then call `graph.resume({id: answer}, config=config)`. The paused handler runs again from its start. An `Interrupted` that it now returns gets the answer. A raw call that it still makes gets the answer as its return value.
+2. To answer the call, read its id from `graph.compiled.get_state(config).interrupts`, then call `graph.resume({id: answer}, config=config)`. The paused handler runs again from its start. The result depends on the place of the stored call and on the handler code of this release:
+
+    | The stored call was in | The handler now | Result |
+    |---|---|---|
+    | The handler body, or a function that it calls | Returns an `Interrupted` | The `Interrupted` gets the answer, and the run goes on |
+    | The handler body, or a function that it calls | Still calls `interrupt()` | `RawInterruptError`. The thread stays paused on the stored call |
+    | A LangGraph graph that the handler runs | Returns an `Interrupted` | The answer is lost. The thread pauses on the `Interrupted`, with a new id |
+    | A LangGraph graph that the handler runs | Still runs that graph | The call in that graph gets the answer, and the run goes on |
+
 3. To drop the question instead, call `graph.event_store.abandon(config)`. It records `Abandoned(discarded="")`.
 
-For a class that the serde cannot rebuild, make the class importable again before the thread runs again, or call `abandon()`.
+For a class that the serde cannot rebuild, make the class importable again before the thread runs again, or call `abandon()`. For a migration, make its target class an `Interrupted`, or call `abandon()`.
 
 ### Reading the open question
 

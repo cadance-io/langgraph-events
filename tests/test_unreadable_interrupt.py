@@ -7,6 +7,7 @@ raw value. Each reader refuses the thread, and the error names the next step.
 """
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -184,7 +185,27 @@ def describe_agui_adapter():
 
             assert events[-1].type == EventType.RUN_ERROR
             assert events[-1].code == "unreadable_interrupt"
-            assert "graph.event_store.abandon(config)" in events[-1].message
+
+        async def it_sends_no_detail_of_the_thread_to_the_client():
+            graph = _raw_paused("client")
+
+            events = await _agui(_adapter(graph).connect(_input("client")))
+
+            assert events[-1].message == (
+                "The thread waits on a question that the server cannot read. "
+                "The server log names the next step."
+            )
+
+        async def it_logs_the_detail_for_the_server(caplog):
+            graph = _raw_paused("logged")
+            [pending] = graph.compiled.get_state(_config("logged")).interrupts
+
+            with caplog.at_level(logging.WARNING, logger="langgraph_events.agui"):
+                await _agui(_adapter(graph).connect(_input("logged")))
+
+            assert "'logged'" in caplog.text
+            assert pending.id in caplog.text
+            assert "graph.event_store.abandon(config)" in caplog.text
 
     def describe_stream():
         def when_the_run_sends_a_new_event():

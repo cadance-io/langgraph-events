@@ -16,14 +16,18 @@ from langgraph_events._graph import (
     require_checkpointer,
 )
 from langgraph_events._internal import make_seed_node
-from langgraph_events._open_questions import UnreadableInterruptError, read_questions
+from langgraph_events._open_questions import (
+    InterruptFrame,
+    UnreadableInterruptError,
+    read_questions,
+)
 from langgraph_events._reducer import StateRead
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.types import Interrupt, StateSnapshot
+    from langgraph.types import StateSnapshot
 
     from langgraph_events._event_log import EventLog
     from langgraph_events._graph import EventGraph
@@ -56,8 +60,8 @@ class TestThread:
     _active: bool
     _values: dict[str, Any]
     _log: EventLog
-    _questions: dict[str, Interrupt]
-    _refusal: Callable[[], Exception] | None
+    _questions: dict[str, InterruptFrame]
+    _refusal: Callable[[], UnreadableInterruptError] | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         raise TypeError(
@@ -216,7 +220,7 @@ class TestThread:
                 f"handler is open. The open questions are of "
                 f"{list(self._questions)!r}. Pass one of these names."
             )
-        return {self._questions[asked_by].id: event}
+        return {self._questions[asked_by].interrupt_id: event}
 
     @asynccontextmanager
     async def _run(
@@ -248,7 +252,7 @@ class TestThread:
                 error.add_note(notes[type(error)])
             try:
                 await self._read()
-            except (NotImplementedError, UnreadableInterruptError) as refusal:
+            except UnreadableInterruptError as refusal:
                 error.add_note(str(refusal))
             except Exception as read_error:
                 error.add_note(
@@ -275,9 +279,6 @@ class TestThread:
         except UnreadableInterruptError as refusal:
             self._refusal = partial(UnreadableInterruptError, refusal.interrupts)
             raise
-        except NotImplementedError as refusal:
-            self._refusal = partial(NotImplementedError, str(refusal))
-            raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
         self._questions = questions
@@ -294,7 +295,7 @@ class TestThread:
         has the qualname of its ``Command``.
         """
         return MappingProxyType(
-            {name: pending.value for name, pending in self._questions.items()}
+            {name: frame.value for name, frame in self._questions.items()}
         )
 
     @property
@@ -326,28 +327,15 @@ class TestThread:
         return selection.values({**self._values, **stored})
 
 
-def _questions(snapshot: StateSnapshot) -> dict[str, Interrupt]:
-    """Each open interrupt of *snapshot*, by the node name of its handler.
+def _questions(snapshot: StateSnapshot) -> dict[str, InterruptFrame]:
+    """Each open question of *snapshot*, by the node name of its handler.
 
     Raises :class:`UnreadableInterruptError` for a question that is not an
-    ``Interrupted``. Raises ``NotImplementedError`` for two open questions of
-    one handler node.
+    ``Interrupted``.
     """
     named = named_interrupts(snapshot)
-    read_questions(pending for _, pending in named)
-    questions: dict[str, Interrupt] = {}
-    for name, pending in named:
-        if name in questions:
-            raise NotImplementedError(
-                f"The handler {name!r} has two or more open questions, for example "
-                f"on LangGraph older than 1.2.13, which reports the answered "
-                f"question of a step beside the next one. A TestThread names "
-                f"each question by its handler, so it supports one open question "
-                f"for each handler. Run EventGraph.resume() with the answers by "
-                f"interrupt id."
-            )
-        questions[name] = pending
-    return questions
+    frames = read_questions(pending for _, pending in named)
+    return {name: frame for (name, _), frame in zip(named, frames, strict=True)}
 
 
 def _refuse_history_event(graph: EventGraph, index: int, event: Event) -> None:

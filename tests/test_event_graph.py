@@ -3180,6 +3180,32 @@ def describe_EventGraph():
                 assert isinstance(items[-1], InterruptFrame)
                 assert [v.step for v in _interrupt_values(items)] == [1]
 
+            def when_the_class_of_the_interrupt_cannot_be_rebuilt():
+                # The frame of one interrupt holds the value of the run, not a
+                # value read from the checkpoint. The class below is local, so
+                # LangGraph's default serde cannot import it again.
+                @pytest.mark.asyncio
+                async def it_yields_the_interrupted_that_the_handler_returned():
+                    class _Unimportable(Interrupted):
+                        note: str = ""
+
+                    @on(Started)
+                    def pause_lost(event: Started) -> _Unimportable:
+                        return _Unimportable(note="lost")
+
+                    graph = EventGraph([pause_lost], checkpointer=MemorySaver())
+                    config = {"configurable": {"thread_id": "if-one-lost"}}
+
+                    items = await _adrain(
+                        graph.astream_events(
+                            Started(data="go"),
+                            include_custom_events=True,
+                            config=config,
+                        )
+                    )
+
+                    assert _interrupt_values(items) == [_Unimportable(note="lost")]
+
         def when_the_run_does_not_pause():
             @pytest.mark.asyncio
             async def it_yields_no_interrupt_frame():

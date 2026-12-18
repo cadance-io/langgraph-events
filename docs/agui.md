@@ -614,7 +614,7 @@ The adapter does not call `astream_resume()` for such a run, so `EventGraph(on_u
 
 With LangGraph older than 1.2.20, a double submit is not always dropped. When the handler step asked a second question, the thread is paused, and the next question has the id of the answered question. The repeated answer then answers the next question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
 
-A thread can wait on an interrupt whose value is not an `Interrupted`, from stored data. Each run and each `connect()` on such a thread ends with `RUN_ERROR` code `unreadable_interrupt`, before any handler runs. The thread stays paused. The message names the next step. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
+A thread can wait on an interrupt whose value is not an `Interrupted`, from stored data. Each run and each `connect()` on such a thread ends with `RUN_ERROR` code `unreadable_interrupt`, before any handler runs. The thread stays paused. The `message` of the `RUN_ERROR` holds no detail of the thread, and `error_message=` does not replace it, as for each refusal code. The adapter logs the detail and the next step at `WARNING`, with the thread id. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 
 A thread can have a scheduled node but no open interrupt, for example after a handler failed. The adapter resumes such a thread, as `astream_resume()` does. Client state cannot ride in that resume, so a run with client state ends with `RUN_ERROR` code `pending_run_takes_no_client_state`, and the thread keeps its pending run.
 

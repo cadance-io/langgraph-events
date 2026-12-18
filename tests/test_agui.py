@@ -33,7 +33,6 @@ from ag_ui.core import Interrupt as AguiInterrupt
 from ag_ui.core import ToolMessage as AguiToolMessage
 from ag_ui.core import UserMessage as AguiUserMessage
 from conftest import (
-    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     EACH_INTERRUPT_HAS_ITS_OWN_ID,
     Counted,
     LoadCountingSaver,
@@ -2414,52 +2413,6 @@ def describe_connect():
                 interrupted = _custom(events, "interrupted")
                 assert len(interrupted) == 1
                 assert interrupted[0].value["draft"] == "pending"
-
-            def when_the_class_of_the_open_interrupt_cannot_be_rebuilt():
-                # The class is local, so LangGraph's default serde cannot
-                # import it again.
-                async def _paused_on_a_lost_class(thread_id: str) -> EventGraph:
-                    class _Unimportable(Interrupted):
-                        note: str = ""
-
-                    @on(UserAsked)
-                    def ask_lost(event: UserAsked) -> _Unimportable:
-                        return _Unimportable(note="lost")
-
-                    graph = _graph(ask_lost, checkpointer=MemorySaver())
-                    await graph.ainvoke(
-                        UserAsked(question="go"), config=_config(thread_id)
-                    )
-                    return graph
-
-                async def _refusal(thread_id: str) -> RunErrorEvent:
-                    graph = await _paused_on_a_lost_class(thread_id)
-
-                    events = await _connect(graph, _make_input(thread_id=thread_id))
-
-                    assert events[-1].type == EventType.RUN_ERROR
-                    assert events[-1].code == "unreadable_interrupt"
-                    return events[-1]
-
-                def when_langgraph_checkpoint_is_older_than_4_3_0():
-                    @pytest.mark.skipif(
-                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-                    )
-                    async def it_refuses_the_none_that_it_reads():
-                        refusal = await _refusal("t-lost-old")
-
-                        assert "['NoneType']" in refusal.message
-
-                def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                    @pytest.mark.skipif(
-                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint older than 4.3.0 returns None",
-                    )
-                    async def it_refuses_the_dict_that_it_reads():
-                        refusal = await _refusal("t-lost-new")
-
-                        assert "['dict']" in refusal.message
 
         def when_new_thread():
 

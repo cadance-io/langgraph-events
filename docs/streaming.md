@@ -52,7 +52,7 @@ async for item in graph.astream_events(
 | `include_custom_events=True` | Custom event passthrough | `CustomEventFrame(name, data)`, `StateSnapshotFrame(data)` |
 | `include_llm_tokens=True` or `include_custom_events=True` | The interrupts that the run leaves pending, after the run, in checkpoint task order. `value` is the `Interrupted` that the handler returned | `InterruptFrame(value, interrupt_id)` |
 
-A pending interrupt whose value is not an `Interrupted` makes the stream raise `UnreadableInterruptError` after the run. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
+A run that leaves two or more interrupts pending reads their values from the checkpoint after the run. A value that does not read as an `Interrupted` then makes the stream raise `UnreadableInterruptError`. With one pending interrupt, the frame holds the value of the run, so the stream does not raise for a class that the serde cannot rebuild. `get_state()` raises for it. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 
 In a list for `include_reducers`, an unknown name raises `ValueError`, and an element that is not a `str` raises `TypeError`. A bare `str`, for example `include_reducers="data_items"`, raises `TypeError`. Pass a list, for example `["data_items"]`.
 
