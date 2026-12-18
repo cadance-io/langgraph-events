@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 from langchain_core.runnables import (
     RunnableConfig,  # noqa: TC002 - LangChain reads the node signatures at run time
 )
-from langgraph.errors import GraphInterrupt
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
@@ -52,6 +51,7 @@ from langgraph_events._event_log import EventLog
 from langgraph_events._handler import BoundHandler, HandlerMeta  # noqa: TC001
 from langgraph_events._handler_call import (
     RawInterruptError,
+    RawInterruptGuard,
     check_sync_invocation_of_async,
     invoke_async_path,
     invoke_sync_path,
@@ -202,6 +202,20 @@ def make_seed_node(
         return result
 
     return seed
+
+
+def make_seed_leaf(reducers: dict[str, BaseReducer]) -> RunnableLambda:
+    """The seed node of a graph. Its reducers run under a :class:`RawInterruptGuard`."""
+    seed_node = make_seed_node(reducers=reducers)
+
+    def seed(state: StateDict, config: RunnableConfig) -> StateDict:
+        with RawInterruptGuard("A reducer of the seed events").scope(config):
+            return seed_node(state)
+
+    async def aseed(state: StateDict, config: RunnableConfig) -> StateDict:
+        return seed(state, config)
+
+    return _leaf_node(seed, aseed, "__seed__")
 
 
 def make_router_node(
@@ -617,7 +631,7 @@ def _process_events_sync(
     inject: dict[str, Any],
     new_events: list[Event],
     new_causes: list[CauseEntry],
-    lg_interrupt: Callable[[Any], Any],
+    pause: Callable[[Event], object],
     budget: _PauseBudget,
     return_contract: ReturnContract | None = None,
 ) -> None:
@@ -636,8 +650,8 @@ def _process_events_sync(
         while True:
             try:
                 result = invoke_sync_path(meta, event, call_inject)
-            except GraphInterrupt as exc:
-                raise RawInterruptError(meta.name, exc) from None
+            except RawInterruptError:
+                raise
             except meta.raises as exc:
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
@@ -650,7 +664,7 @@ def _process_events_sync(
             _collect_and_check(
                 result,
                 new_events,
-                lg_interrupt,
+                pause,
                 meta,
                 state,
                 event,
@@ -669,7 +683,7 @@ async def _process_events_async(
     inject: dict[str, Any],
     new_events: list[Event],
     new_causes: list[CauseEntry],
-    lg_interrupt: Callable[[Any], Any],
+    pause: Callable[[Event], object],
     budget: _PauseBudget,
     return_contract: ReturnContract | None = None,
 ) -> None:
@@ -688,8 +702,8 @@ async def _process_events_async(
         while True:
             try:
                 result = await invoke_async_path(meta, event, call_inject)
-            except GraphInterrupt as exc:
-                raise RawInterruptError(meta.name, exc) from None
+            except RawInterruptError:
+                raise
             except meta.raises as exc:
                 delay = _next_delay_or_give_up(
                     meta, event, exc, attempt, new_events, budget
@@ -702,7 +716,7 @@ async def _process_events_async(
             _collect_and_check(
                 result,
                 new_events,
-                lg_interrupt,
+                pause,
                 meta,
                 state,
                 event,
@@ -737,7 +751,6 @@ def make_handler_node(
         adispatch_custom_event,
         dispatch_custom_event,
     )
-    from langgraph.types import interrupt as lg_interrupt  # noqa: PLC0415
 
     meta = bound.meta
     reds = reducers or {}
@@ -793,54 +806,58 @@ def make_handler_node(
         # Precondition check — outside the raises= catch boundary so a user
         # with raises=RuntimeError can't swallow this framework diagnostic.
         check_sync_invocation_of_async(meta)
-        matching, inject, budget = _prepare(state, config)
-        new_events: list[Event] = []
-        new_causes: list[CauseEntry] = []
-        tokens = _bind_custom_emitters(config)
-        try:
-            _process_events_sync(
+        guard = RawInterruptGuard(f"Handler {meta.name!r}")
+        with guard.scope(config) as guarded:
+            matching, inject, budget = _prepare(state, guarded)
+            new_events: list[Event] = []
+            new_causes: list[CauseEntry] = []
+            tokens = _bind_custom_emitters(guarded)
+            try:
+                _process_events_sync(
+                    meta,
+                    matching,
+                    state,
+                    inject,
+                    new_events,
+                    new_causes,
+                    guard.pause,
+                    budget,
+                    return_contract,
+                )
+            finally:
+                _reset_custom_emitters(tokens)
+            return _finalize({"events": new_events, "causes": new_causes})
+
+    async def _run_handler_async(state: StateDict, config: RunnableConfig) -> StateDict:
+        guard = RawInterruptGuard(f"Handler {meta.name!r}")
+        with guard.scope(config) as guarded:
+            matching, inject, budget = _prepare(state, guarded)
+            new_events: list[Event] = []
+            new_causes: list[CauseEntry] = []
+            tokens = _bind_custom_emitters(guarded)
+            work = _process_events_async(
                 meta,
                 matching,
                 state,
                 inject,
                 new_events,
                 new_causes,
-                lg_interrupt,
+                guard.pause,
                 budget,
                 return_contract,
             )
-        finally:
-            _reset_custom_emitters(tokens)
-        return _finalize({"events": new_events, "causes": new_causes})
-
-    async def _run_handler_async(state: StateDict, config: RunnableConfig) -> StateDict:
-        matching, inject, budget = _prepare(state, config)
-        new_events: list[Event] = []
-        new_causes: list[CauseEntry] = []
-        tokens = _bind_custom_emitters(config)
-        work = _process_events_async(
-            meta,
-            matching,
-            state,
-            inject,
-            new_events,
-            new_causes,
-            lg_interrupt,
-            budget,
-            return_contract,
-        )
-        try:
-            if await run_step(work, config):
-                return _finalize(
-                    {"events": [], "causes": [], STOPPED_HANDLERS: [meta.name]}
-                )
-        except asyncio.CancelledError:
-            if replay_is_stopped(config):
-                raise ResumeStoppedError from None
-            return _finalize(pad_causes({"events": [Cancelled()]}, FRAMEWORK))
-        finally:
-            _reset_custom_emitters(tokens)
-        return _finalize({"events": new_events, "causes": new_causes})
+            try:
+                if await run_step(work, guarded):
+                    return _finalize(
+                        {"events": [], "causes": [], STOPPED_HANDLERS: [meta.name]}
+                    )
+            except asyncio.CancelledError:
+                if replay_is_stopped(guarded):
+                    raise ResumeStoppedError from None
+                return _finalize(pad_causes({"events": [Cancelled()]}, FRAMEWORK))
+            finally:
+                _reset_custom_emitters(tokens)
+            return _finalize({"events": new_events, "causes": new_causes})
 
     return _leaf_node(_run_handler_sync, _run_handler_async, meta.name)
 
@@ -848,7 +865,7 @@ def make_handler_node(
 def _collect_result(
     result: HandlerReturn,
     new_events: list[Event],
-    lg_interrupt: Callable[[Any], Any],
+    pause: Callable[[Event], object],
     meta: HandlerMeta | None = None,
     return_contract: ReturnContract | None = None,
 ) -> None:
@@ -867,13 +884,13 @@ def _collect_result(
 
     _assert_no_private_leak(result, meta)
 
-    result._collect_into(new_events, lg_interrupt)
+    result._collect_into(new_events, pause)
 
 
 def _collect_and_check(
     result: HandlerReturn,
     new_events: list[Event],
-    lg_interrupt: Callable[[Any], Any],
+    pause: Callable[[Event], object],
     meta: HandlerMeta,
     state: StateDict,
     event: Event,
@@ -893,7 +910,7 @@ def _collect_and_check(
     seeds: list[Event] = []
 
     def answer_of(question: Event) -> object:
-        value = lg_interrupt(question)
+        value = pause(question)
         if isinstance(value, SeededAnswer):
             seeds.extend(value.seeds)
             return value.answer

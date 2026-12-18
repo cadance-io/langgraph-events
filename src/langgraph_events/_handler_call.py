@@ -1,12 +1,19 @@
-"""The call of a user handler from a handler node, and the refusal of a raw pause."""
+"""The call of user code from a graph node, and the refusal of a raw pause in it."""
 
 import asyncio
-from typing import TYPE_CHECKING, Any, cast
+import dataclasses
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, NoReturn, cast
+
+from langchain_core.runnables.config import var_child_runnable_config
+from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
+from langgraph.errors import GraphInterrupt
+from langgraph.types import interrupt
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Iterator
 
-    from langgraph.errors import GraphInterrupt
+    from langchain_core.runnables import RunnableConfig
 
     from langgraph_events._event import Event
     from langgraph_events._handler import HandlerMeta
@@ -14,24 +21,97 @@ if TYPE_CHECKING:
 
 
 class RawInterruptError(TypeError):
-    """A handler paused with a raw ``langgraph.types.interrupt()`` call.
+    """User code of a graph step called a raw ``langgraph.types.interrupt()``.
 
-    The call can be in the handler body, in a function that it calls, or in a
-    tool or a LangGraph graph that it runs. The handler node raises this error
-    before LangGraph stores the pause. So the step fails, and the thread opens
-    no question.
+    The call can be in a handler body, an invariant, a reducer, a ``Derived``
+    or a service factory, or in a function, a tool or a graph that one of
+    them runs. The call raises this error where it is made. It takes no
+    answer, and the thread opens no question. A ``GraphInterrupt`` that user
+    code raises itself, such as the deprecated ``NodeInterrupt``, gets this
+    error too.
     """
 
-    def __init__(self, handler: str, exc: GraphInterrupt) -> None:
-        values = [i.value for i in exc.args[0]] if exc.args else []
+    def __init__(self, caller: str, call: str) -> None:
         super().__init__(
-            f"Handler {handler!r} paused with a raw langgraph.types.interrupt() "
-            f"call, with the value(s) {values!r}. The call can be in a function, "
-            "a tool or a graph that the handler runs. The library refuses it, "
-            "because its answer goes back to the call and not into the event "
-            "log. Return an Interrupted subclass from the handler instead. Its "
+            f"{caller} {call}. It can be in the handler body, an invariant, a "
+            "reducer, a Derived or a service factory, or in a function, a tool "
+            "or a graph that one of them runs. The library refuses it, because "
+            "its answer goes back to the call and not into the event log. "
+            "Return an Interrupted subclass from the handler instead. Its "
             "answer comes back as an event."
         )
+
+
+class RawInterruptGuard:
+    """The one owner of the refusal of a raw pause in a graph step.
+
+    ``langgraph.types.interrupt()`` reads the pause state of the step from
+    the config of the running node. In :meth:`scope`, user code reads a copy
+    of that config. In the copy, each read of the pause state raises
+    :class:`RawInterruptError`. So a raw call takes no answer and moves no
+    counter of LangGraph. :meth:`pause` asks the question of the library
+    with the real state.
+    """
+
+    def __init__(self, caller: str) -> None:
+        self._caller = caller
+        self._real: RunnableConfig | None = None
+        self._own: GraphInterrupt | None = None
+
+    def _refuse(self, *_: object) -> NoReturn:
+        raise RawInterruptError(self._caller, "called langgraph.types.interrupt()")
+
+    def _guarded(self, config: RunnableConfig) -> RunnableConfig:
+        """A copy of *config* whose pause state refuses each raw call."""
+        configurable = config["configurable"]
+        refusing = dataclasses.replace(
+            configurable[CONFIG_KEY_SCRATCHPAD],
+            interrupt_counter=self._refuse,
+            get_null_resume=self._refuse,
+        )
+        return {
+            **config,
+            "configurable": {**configurable, CONFIG_KEY_SCRATCHPAD: refusing},
+        }
+
+    @contextmanager
+    def scope(self, config: RunnableConfig) -> Iterator[RunnableConfig]:
+        """Run the body of a node with a guarded config.
+
+        *config* is the config that the node receives. The scope yields its
+        guarded copy, for the user code that reads the config.
+
+        Raises:
+            RawInterruptError: User code raised a ``GraphInterrupt`` itself.
+        """
+        real = var_child_runnable_config.get()
+        if real is None:
+            raise RuntimeError(
+                f"{self._caller} ran outside a LangGraph node. This is a framework bug."
+            )
+        self._real = real
+        token = var_child_runnable_config.set(self._guarded(real))
+        try:
+            yield self._guarded(config)
+        except GraphInterrupt as exc:
+            if exc is self._own:
+                raise
+            raise RawInterruptError(
+                self._caller, f"raised {type(exc).__name__}"
+            ) from None
+        finally:
+            var_child_runnable_config.reset(token)
+
+    def pause(self, question: Event) -> object:
+        """Ask *question* with the real pause state, and return its answer."""
+        token = var_child_runnable_config.set(self._real)
+        try:
+            return interrupt(question)
+        except GraphInterrupt as exc:
+            self._own = exc
+            raise
+        finally:
+            var_child_runnable_config.reset(token)
 
 
 def check_sync_invocation_of_async(meta: HandlerMeta) -> None:

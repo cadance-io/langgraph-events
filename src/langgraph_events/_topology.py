@@ -47,7 +47,7 @@ from langgraph_events._internal import (
     make_dispatch,
     make_handler_node,
     make_router_node,
-    make_seed_node,
+    make_seed_leaf,
     router_dispatches,
 )
 from langgraph_events._labels import distinct_labels, escalating_labels
@@ -950,19 +950,13 @@ class EventTopology:
         )
 
         # --- nodes ---
-        seed_node = make_seed_node(reducers=reducers)
         router_node = make_router_node(max_rounds)
         dispatch_fn = make_dispatch(handler_metas)
-
-        async def aseed(state: StateDict) -> StateDict:
-            return seed_node(state)
 
         async def arouter(state: StateDict, config: RunnableConfig) -> StateDict:
             return router_node(state, config)
 
-        graph.add_node(
-            "__seed__", cast("Any", _leaf_node(seed_node, aseed, "__seed__"))
-        )
+        graph.add_node("__seed__", cast("Any", make_seed_leaf(reducers)))
         graph.add_node(
             "__router__", cast("Any", _leaf_node(router_node, arouter, "__router__"))
         )

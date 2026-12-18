@@ -26,6 +26,7 @@ from langgraph_events import (
     Abandoned,
     EventGraph,
     Interrupted,
+    RawInterruptError,
     UnreadableInterruptError,
     message_reducer,
     on,
@@ -225,29 +226,15 @@ def describe_a_stored_raw_pause():
 
         assert [c["configurable"]["thread_id"] for c in found] == ["found"]
 
-    def it_is_freed_by_abandon():
-        graph = _raw_paused("abandoned")
-
-        graph.event_store.abandon(_config("abandoned"))
-
-        state = graph.get_state(_config("abandoned"))
-        assert (state.is_interrupted, state.events.latest(Abandoned).discarded) == (
-            False,
-            "",
-        )
-
     def describe_a_resume_by_interrupt_id():
-        def _resumed(graph: EventGraph, thread_id: str) -> list[object]:
-            [pending] = graph.compiled.get_state(_config(thread_id)).interrupts
-            graph.resume({pending.id: ReviewApproved()}, config=_config(thread_id))
-            return list(graph.get_state(_config(thread_id)).events)
-
         def when_the_handler_now_returns_an_interrupted():
             def it_gives_the_answer_to_the_returned_question():
                 graph = _raw_paused("fixed")
+                [pending] = graph.compiled.get_state(_config("fixed")).interrupts
 
-                events = _resumed(graph, "fixed")
+                graph.resume({pending.id: ReviewApproved()}, config=_config("fixed"))
 
+                events = list(graph.get_state(_config("fixed")).events)
                 assert events[1:] == [
                     ApprovalRequested(draft="go"),
                     ReviewApproved(),
@@ -256,32 +243,41 @@ def describe_a_stored_raw_pause():
                 ]
 
         def when_the_handler_still_calls_the_raw_interrupt():
-            def it_gives_the_answer_to_the_call():
+            def it_keeps_the_question_open():
                 saver = MemorySaver()
                 before = EventGraph([ask, end], checkpointer=saver)
                 before.invoke(Started(data="go"), config=_config("raw"))
                 store_raw_pause(saver, _config("raw"), "which one?")
                 graph = EventGraph([ask_raw, end], checkpointer=saver)
+                [pending] = graph.compiled.get_state(_config("raw")).interrupts
 
-                events = _resumed(graph, "raw")
+                with pytest.raises(RawInterruptError):
+                    graph.resume({pending.id: ReviewApproved()}, config=_config("raw"))
 
-                assert events[1:] == [Ended(result="ReviewApproved")]
+                snapshot = graph.compiled.get_state(_config("raw"))
+                assert [i.value for i in snapshot.interrupts] == ["which one?"]
 
 
 def describe_the_calls_that_accept_the_thread():
-    @_STORED_KINDS
-    def it_accepts_a_resume_by_interrupt_id(paused):
-        graph = paused("accept-resume")
-        [pending] = graph.compiled.get_state(_config("accept-resume")).interrupts
+    def describe_abandon():
+        @_STORED_KINDS
+        def it_frees_the_thread(paused):
+            graph = paused("abandon")
 
-        graph.resume({pending.id: ReviewApproved()}, config=_config("accept-resume"))
+            graph.event_store.abandon(_config("abandon"))
 
-        assert graph.compiled.get_state(_config("accept-resume")).interrupts == ()
+            state = graph.get_state(_config("abandon"))
+            assert (state.is_interrupted, state.events.latest(Abandoned).discarded) == (
+                False,
+                "",
+            )
 
-    @_STORED_KINDS
-    def it_accepts_abandon(paused):
-        graph = paused("accept-abandon")
+    def describe_a_resume_by_interrupt_id():
+        def when_the_class_cannot_be_rebuilt():
+            def it_answers_the_question():
+                graph = _lost_paused("resume")
+                [pending] = graph.compiled.get_state(_config("resume")).interrupts
 
-        graph.event_store.abandon(_config("accept-abandon"))
+                graph.resume({pending.id: ReviewApproved()}, config=_config("resume"))
 
-        assert graph.compiled.get_state(_config("accept-abandon")).next == ()
+                assert graph.compiled.get_state(_config("resume")).interrupts == ()

@@ -2,7 +2,6 @@
 
 import asyncio
 import time
-from contextlib import suppress
 
 import pytest
 from _testing_fixtures import (
@@ -29,7 +28,6 @@ from conftest import (
     StockReserved,
 )
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import interrupt
 
 from langgraph_events import (
     CancelledOnSignal,
@@ -707,20 +705,6 @@ def describe_TestThread():
                     await thread.send(PaymentTaken())
 
                 assert raised.value.__context__ is None
-
-        def when_a_handler_catches_a_raw_interrupt_itself():
-            async def it_takes_the_next_question():
-                @on(OrderPlaced)
-                def ask(event: OrderPlaced) -> CountRequested:
-                    with suppress(Exception):
-                        interrupt(CountRequested(sku="a"))
-                    return CountRequested(sku="b")
-
-                thread = await TestThread.start(graph_of(ask))
-
-                await thread.send(OrderPlaced())
-
-                assert thread.open_questions == {"ask": CountRequested(sku="b")}
 
     def describe_a_handler_that_raises():
         def when_no_raises_declares_the_exception():
