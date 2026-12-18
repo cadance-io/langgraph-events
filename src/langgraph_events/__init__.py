@@ -99,7 +99,6 @@ from langgraph_events._run_signals import ResumeStoppedError
 from langgraph_events._services import RunScoped
 from langgraph_events._store import EventStore
 from langgraph_events._thread_phase import (
-    Blocked,
     Failed,
     NotStarted,
     OpenInterrupt,
@@ -147,7 +146,6 @@ __all__ = [
     "STATE_SNAPSHOT_EVENT_NAME",
     "Abandoned",
     "BaseReducer",
-    "Blocked",
     "Cancelled",
     "CancelledOnSignal",
     "Cause",

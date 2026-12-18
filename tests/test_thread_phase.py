@@ -17,7 +17,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from langgraph_events import (
     Abandoned,
-    Blocked,
     Cancelled,
     CancelledOnSignal,
     EventGraph,
@@ -743,15 +742,15 @@ def describe_get_phase():
 
         def when_the_run_exceeded_max_rounds():
             @_NEWER
-            def it_is_blocked_on_the_max_rounds_event():
+            def it_is_stopped_on_the_max_rounds_event():
                 phase = _spun("t").get_phase(_cfg("t"))
 
-                assert phase == Blocked(MaxRoundsExceeded(rounds=3))
+                assert phase == Stopped(MaxRoundsExceeded(rounds=3))
 
             def when_a_new_event_follows():
                 @_NEWER
-                def it_dispatches_nothing():
-                    assert not _dispatches_ping(_spun("t"), "t")
+                def it_dispatches_the_event():
+                    assert _dispatches_ping(_spun("t"), "t")
 
                 @_NEWER
                 def it_is_settled():
@@ -759,31 +758,6 @@ def describe_get_phase():
                     graph.invoke(Ping(), config=_cfg("t"))
 
                     assert graph.get_phase(_cfg("t")) == Settled()
-
-                def when_a_second_event_follows():
-                    @_NEWER
-                    def it_dispatches_the_second_event():
-                        graph = _spun("t")
-                        graph.invoke(Ping(), config=_cfg("t"))
-
-                        assert _dispatches_ping(graph, "t")
-
-            def when_the_thread_is_abandoned():
-                @_NEWER
-                def it_is_stopped_on_abandoned():
-                    graph = _spun("t")
-
-                    graph.event_store.abandon(_cfg("t"), require_interrupt=False)
-
-                    assert graph.get_phase(_cfg("t")) == Stopped(Abandoned())
-
-                def when_a_new_event_follows():
-                    @_NEWER
-                    def it_dispatches_the_event():
-                        graph = _spun("t")
-                        graph.event_store.abandon(_cfg("t"), require_interrupt=False)
-
-                        assert _dispatches_ping(graph, "t")
 
         def when_the_graph_does_not_register_the_paused_handler():
             @_NEWER

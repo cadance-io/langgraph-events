@@ -305,14 +305,13 @@ For a class that the serde cannot rebuild, make the class importable again befor
 
 ### The phase of a thread
 
-`graph.get_phase(config)` and `await graph.aget_phase(config)` read the latest checkpoint of a thread. They need LangGraph 1.2.20 or later. Call `get_phase()` to decide the next call on a thread. Call `get_state()` to read the event log and the reducer values. The result is one of eight cases:
+`graph.get_phase(config)` and `await graph.aget_phase(config)` read the latest checkpoint of a thread. They need LangGraph 1.2.20 or later. Call `get_phase()` to decide the next call on a thread. Call `get_state()` to read the event log and the reducer values. The result is one of seven cases:
 
 | Phase | The thread | What the phase holds |
 |---|---|---|
 | `NotStarted` | Holds no event | Nothing |
 | `Settled` | The run ended, and the log does not end with a stop event | Nothing |
-| `Stopped` | The run stopped on a deadline, a pause signal, a stop signal, a cancel, `abandon()`, a refused resume or a returned `Halted`. The next event is dispatched | `event`, the last event of the log |
-| `Blocked` | The run stopped on `MaxRoundsExceeded`. The next run stores its new event and dispatches nothing | `event`, the `MaxRoundsExceeded` |
+| `Stopped` | The run stopped on a deadline, a pause signal, a stop signal, a cancel, `MaxRoundsExceeded`, `abandon()`, a refused resume or a returned `Halted`. The next event is dispatched | `event`, the last event of the log |
 | `Waiting` | Waits on one question | One `OpenInterrupt` |
 | `Waiting` | Waits on two parallel questions | Two interrupts with two ids. After an answer to one by its id, the other stays |
 | `Waiting` | Waits on the second question of one step. A handler that takes two events in one step asks one question for each | One `OpenInterrupt` with a new id |
@@ -329,7 +328,6 @@ For a class that the serde cannot rebuild, make the class importable again befor
 from typing import assert_never
 
 from langgraph_events import (
-    Blocked,
     Failed,
     NotStarted,
     Settled,
@@ -344,8 +342,6 @@ match await graph.aget_phase(config):
         print("Send an event")
     case Stopped(event=event):
         print(f"The run stopped on {type(event).__name__}. Send an event")
-    case Blocked(event=event):
-        print(f"{type(event).__name__} blocks the next event. Call abandon()")
     case Waiting(interrupts=open_interrupts):
         for open_interrupt in open_interrupts:
             print(open_interrupt.interrupt_id, open_interrupt.value)
@@ -389,8 +385,6 @@ match await graph.aget_phase(config):
 - `resume(event)` with one event raises the `RuntimeError` of LangGraph for two or more open interrupts. Answer by id.
 - A new event raises [`ThreadPausedError`](api.md#warnings).
 - `graph.event_store.abandon(config)` drops each open question and stores `Abandoned`. The phase is then `Stopped`.
-
-**Recover a blocked thread.** The next run reads `MaxRoundsExceeded` again, so it stores its new event and dispatches nothing. The run after it dispatches its event. To keep the next event, call `graph.event_store.abandon(config, require_interrupt=False)` first. The phase is then `Stopped`, and the next event is dispatched.
 
 `get_phase()` refuses these cases:
 
@@ -506,7 +500,7 @@ if log.latest(RunPaused):
     ...
 ```
 
-Unlike `MaxRoundsExceeded`, `RunPaused` is **not terminal across runs**. The router advances the cursor past it, so the next call excludes the old `RunPaused` from `new_events`. Unlike `Interrupted`, which writes a pending interrupt task that `resume()` answers with `Command(resume=value)`, `RunPaused` writes **no** checkpoint task. The caller makes the next call with the same `thread_id` and a fresh deadline, and LangGraph replays from the last completed node.
+The router advances the cursor past `RunPaused`, so the next call excludes the old `RunPaused` from `new_events`. The cursor also ends past each `Halted` event, `MaxRoundsExceeded` included, so the next call dispatches its own seeds. Unlike a `Halted` event, a `RunPaused` can reach a handler. Unlike `Interrupted`, which writes a pending interrupt task that `resume()` answers with `Command(resume=value)`, `RunPaused` writes **no** checkpoint task. The caller makes the next call with the same `thread_id` and a fresh deadline, and LangGraph replays from the last completed node.
 
 Rules, shared with the signal pause:
 

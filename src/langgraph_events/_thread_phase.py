@@ -12,7 +12,6 @@ from langgraph.types import Interrupt
 from langgraph_events._event import Halted, Interrupted, RunPaused
 from langgraph_events._open_questions import read_questions
 from langgraph_events._rewrite import interrupt_entries
-from langgraph_events._routing import first_halt, unread_events
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -62,35 +61,16 @@ class Settled:
 class Stopped:
     """No step is left to run, no interrupt is open, and the log ends on a stop event.
 
-    `event` is the last event of the log: a `Halted` or a `RunPaused`. It is
-    never a `MaxRoundsExceeded`, because that event gives `Blocked`. A
+    `event` is the last event of the log: a `Halted` or a `RunPaused`. A
     deadline, a pause signal, a stop signal, a cancel of the run task,
-    `abandon()`, a resume that `on_unresumable="halt"` refused and a handler
-    that returns a `Halted` each end a run this way. The next event is
-    dispatched.
+    `MaxRoundsExceeded`, `abandon()`, a resume that `on_unresumable="halt"`
+    refused and a handler that returns a `Halted` each end a run this way.
+    The next event is dispatched.
     An event of the stopped round can have no handler call. No later call of
     core dispatches it.
     """
 
     event: Halted | RunPaused
-
-
-@dataclass(frozen=True)
-class Blocked:
-    """No step is left to run, and a stop event blocks the next dispatch.
-
-    `event` is a `Halted` at or after the cursor of the router. The next run
-    reads it again, and dispatch ends that run before a handler runs. The
-    router leaves its cursor on a `MaxRoundsExceeded` only, so `event` is that
-    event.
-    A new event is stored, and no handler takes it. That run moves the cursor
-    past both events, so the phase is then `Settled`, and the event after it
-    is dispatched.
-    `abandon(config, require_interrupt=False)` also moves the cursor past
-    `event`. The phase is then `Stopped`, and the next event is dispatched.
-    """
-
-    event: Halted
 
 
 @dataclass(frozen=True)
@@ -171,7 +151,7 @@ class Stranded:
 
 
 type ThreadPhase = (
-    NotStarted | Settled | Stopped | Blocked | Waiting | Failed | Unfinished | Stranded
+    NotStarted | Settled | Stopped | Waiting | Failed | Unfinished | Stranded
 )
 
 _PHASE_FLOOR = (1, 2, 20)
@@ -241,15 +221,12 @@ def thread_phase(
 
 def _phase_with_no_interrupt(
     snapshot: StateSnapshot,
-) -> NotStarted | Settled | Stopped | Blocked | Unfinished:
+) -> NotStarted | Settled | Stopped | Unfinished:
     if snapshot.next:
         return Unfinished(tuple(snapshot.next))
     events = snapshot.values.get("events")
     if not events:
         return NotStarted()
-    halt = first_halt(unread_events(snapshot.values))
-    if halt is not None:
-        return Blocked(halt)
     if isinstance(events[-1], (Halted, RunPaused)):
         return Stopped(events[-1])
     return Settled()

@@ -73,7 +73,7 @@ def make_seed_node(
     def seed(state: StateDict) -> StateDict:
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
-        new_events = unread_events(state)
+        new_events = all_events[prev_cursor:]
 
         result: dict[str, Any] = {
             "_cursor": len(all_events),
@@ -140,7 +140,7 @@ def make_router_node(
 
     def router(state: StateDict, config: RunnableConfig) -> StateDict:
         events = state["events"]
-        new_events = unread_events(state)
+        new_events = events[state["_cursor"] :]
         has_resume = any(isinstance(e, Resumed) for e in new_events)
         current_round = 1 if has_resume else state.get("_round", 0) + 1
 
@@ -163,15 +163,14 @@ def make_router_node(
             return pad_causes(update, FRAMEWORK)
 
         # A new run on the same thread reads its new events from the cursor.
-        # The cursor moves past a stop or a pause, so the next run continues.
-        # It stays on MaxRoundsExceeded, so the next run reads that halt again
-        # and dispatches nothing. The seed of that run moves the cursor past it.
+        # The cursor moves past each event that the router stores, so the
+        # next run dispatches its own seeds.
         end = len(events)
         if cancelled is not None:
             return route([cancelled], end + 1, cancelled)
         if current_round > max_rounds:
             halted = MaxRoundsExceeded(rounds=max_rounds)
-            return route([halted], end, halted)
+            return route([halted], end + 1, halted)
         # The resume round always dispatches, like the seed round. A pause
         # here would store the resume value and never dispatch it.
         paused = None if has_resume else _pause_budget(config).pause_now()
@@ -185,21 +184,6 @@ def make_router_node(
         return route(new_events, end)
 
     return router
-
-
-def unread_events(state: StateDict) -> list[Event]:
-    """The events from ``_cursor`` on. The next seed or router round reads them.
-
-    The router leaves ``_cursor`` on ``MaxRoundsExceeded``, so the next run
-    reads that event again.
-    """
-    events: list[Event] = state["events"][state.get("_cursor", 0) :]
-    return events
-
-
-def first_halt(events: list[Event]) -> Halted | None:
-    """The first ``Halted`` of *events*. Dispatch sends a round with one to END."""
-    return next((e for e in events if isinstance(e, Halted)), None)
 
 
 _RECORDS_ONLY = (HandlerAbandonedOnSignal, HandlerCutOnSignal)
@@ -219,9 +203,7 @@ def dispatchable(state: StateDict) -> list[tuple[int, Event]]:
     """The pending events that a handler can take, each with its log index.
 
     The pending events sit at [_cursor - len(_pending), _cursor) in events on
-    every path that dispatches a handler: the seed, the router and RunPaused.
-    MaxRoundsExceeded leaves _cursor at the halted event, but dispatch sends a
-    Halted event to END, so no handler reads it.
+    every path: the seed, the router, RunPaused and each Halted event.
 
     A router round never dispatches a ``HandlerAbandonedOnSignal``. Its run
     pauses over it. When a sibling handler interrupts in the same superstep,
@@ -257,7 +239,8 @@ def make_dispatch(
         if not pending:
             return END
 
-        if first_halt(pending) is not None:
+        # Check for Halted
+        if any(isinstance(e, Halted) for e in pending):
             return END
 
         # Find handlers whose event_types match any pending event. Route by
