@@ -1,8 +1,11 @@
 """Tests for the runs of a ``TestThread``: what each call starts, and how it ends."""
 
 import asyncio
+import gc
 import time
+import warnings
 from contextlib import suppress
+from typing import TypedDict
 
 import pytest
 from _testing_fixtures import (
@@ -74,6 +77,14 @@ class CountRequested(Interrupted):
     sku: str
 
 
+class UrgentApprovalRequested(ApprovalRequested):
+    reason: str = ""
+
+
+class TagsRequested(Interrupted):
+    tags: list[str]
+
+
 class Desk(Namespace):
     class Ask(Command):
         class Requested(Interrupted):
@@ -94,7 +105,7 @@ def describe_TestThread():
                 paid = PaymentTaken(reference="r1")
                 assert list(thread.log) == [paid, ReceiptSent(text="Paid: r1")]
                 assert thread.log.causes == (None, Cause(paid, "send_receipt"))
-                assert thread.open_questions == {}
+                assert thread.open_questions == ()
 
         def when_no_handler_matches():
             async def it_keeps_the_event():
@@ -163,13 +174,58 @@ def describe_TestThread():
                     await thread.send(OrderPlaced(total=50))
 
                 assert raised.value.__notes__ == [
-                    "Answer an open question first: thread.answer(event, "
-                    "asked_by=name), with a name of ['ask_approval']."
+                    "Answer the open question first with thread.answer(event). "
+                    "Open questions: (ApprovalRequested(draft='', total=40),)."
                 ]
-                assert thread.open_questions == {
-                    "ask_approval": ApprovalRequested(total=40)
-                }
+                assert thread.open_questions == (ApprovalRequested(total=40),)
                 assert names(thread) == ["OrderPlaced"]
+
+            async def it_names_to_in_the_note_for_multiple_open_questions():
+                @on(OrderPlaced)
+                def ask_address(event: OrderPlaced) -> AddressRequested:
+                    return AddressRequested()
+
+                thread = await TestThread.start(graph_of(ask_approval, ask_address))
+                await thread.send(OrderPlaced(total=40))
+
+                with pytest.raises(ThreadPausedError) as raised:
+                    await thread.send(OrderPlaced(total=50))
+
+                assert raised.value.__notes__ == [
+                    "Answer an open question first with thread.answer(event, to=...). "
+                    "Open questions: "
+                    "(ApprovalRequested(draft='', total=40), AddressRequested())."
+                ]
+
+            async def it_gives_a_fallback_note_if_the_read_also_fails(monkeypatch):
+                graph = shop()
+                thread = await TestThread.start(graph)
+                real_aget_state = graph.compiled.aget_state
+                calls = 0
+
+                async def flaky_aget_state(*args: object, **kwargs: object):
+                    nonlocal calls
+                    snapshot = await real_aget_state(*args, **kwargs)
+                    if snapshot.interrupts:
+                        calls += 1
+                        if calls in {1, 3}:
+                            raise ConnectionError("store down")
+                    return snapshot
+
+                monkeypatch.setattr(graph.compiled, "aget_state", flaky_aget_state)
+
+                with pytest.raises(ConnectionError, match="store down"):
+                    await thread.send(OrderPlaced(total=40))
+                assert thread.open_questions == ()
+
+                with pytest.raises(ThreadPausedError) as raised:
+                    await thread.send(OrderPlaced(total=50))
+
+                assert (
+                    "Answer the open question first with thread.answer(event)."
+                    in raised.value.__notes__
+                )
+                assert any("store down" in n for n in raised.value.__notes__)
 
     def describe_answer():
         def when_a_handler_waits():
@@ -177,9 +233,7 @@ def describe_TestThread():
                 thread = await TestThread.start(shop())
 
                 await thread.send(OrderPlaced(total=40))
-                assert thread.open_questions == {
-                    "ask_approval": ApprovalRequested(total=40)
-                }
+                assert thread.open_questions == (ApprovalRequested(total=40),)
                 await thread.answer(Approved(by="ann"))
 
                 asked = ApprovalRequested(total=40)
@@ -239,11 +293,11 @@ def describe_TestThread():
                 thread = await TestThread.start(graph_of(split, ask))
 
                 await thread.send(OrderPlaced())
-                assert thread.open_questions == {"ask": CountRequested(sku="a")}
+                assert thread.open_questions == (CountRequested(sku="a"),)
                 await thread.answer(CountGiven(count=1))
-                assert thread.open_questions == {"ask": CountRequested(sku="b")}
+                assert thread.open_questions == (CountRequested(sku="b"),)
                 await thread.answer(CountGiven(count=2))
-                assert thread.open_questions == {}
+                assert thread.open_questions == ()
                 assert asked == ["a", "a", "b", "a", "b"]
 
                 assert [e.count for e in thread.log.filter(CountGiven)] == [1, 2]
@@ -306,9 +360,9 @@ def describe_TestThread():
 
                 await thread.send(OrderPlaced(total=3))
                 await thread.answer(Approved())
-                assert thread.open_questions == {"ask_address": AddressRequested()}
+                assert thread.open_questions == (AddressRequested(),)
                 await thread.answer(AddressGiven(street="Main"))
-                assert thread.open_questions == {}
+                assert thread.open_questions == ()
 
                 assert thread.log.count(Resumed) == 2
 
@@ -322,6 +376,16 @@ def describe_TestThread():
                 assert raised.value.__notes__ == [
                     "No question is open. Send the event with thread.send()."
                 ]
+
+            def when_to_is_passed():
+                async def it_refuses_and_suggests_send():
+                    thread = await TestThread.start(shop())
+
+                    with pytest.raises(
+                        ValueError,
+                        match=r"ApprovalRequested.*no question is open.*send",
+                    ):
+                        await thread.answer(Approved(), to=ApprovalRequested)
 
             def when_the_graph_halts_on_an_unresumable_answer():
                 async def it_stores_Unresumable_in_the_log():
@@ -341,7 +405,138 @@ def describe_TestThread():
                 with pytest.raises(TypeError, match="must be an Event"):
                     await thread.answer("yes")  # type: ignore[arg-type]
 
-                assert thread.open_questions == {"ask_approval": ApprovalRequested()}
+                assert thread.open_questions == (ApprovalRequested(),)
+
+        def when_the_selector_is_invalid():
+            async def it_refuses_where_given_alone():
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(ValueError, match=r"where=.*to="):
+                    await thread.answer(Approved(), where=lambda q: True)  # type: ignore[call-overload]
+
+                assert thread.open_questions == (ApprovalRequested(),)
+
+            async def it_refuses_a_non_class_as_to():
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"to=.*Interrupted"):
+                    await thread.answer(Approved(), to="ask_approval")  # type: ignore[call-overload]
+
+                with pytest.raises(TypeError, match=r"to=.*ApprovalRequested.*where="):
+                    await thread.answer(
+                        Approved(),
+                        to=ApprovalRequested(),  # type: ignore[call-overload]
+                    )
+
+            async def it_names_the_qualname_of_a_nested_Interrupted_instance():
+                graph = EventGraph.from_namespaces(Desk, checkpointer=InMemorySaver())
+                thread = await TestThread.start(graph)
+                await thread.send(Desk.Ask())
+
+                with pytest.raises(TypeError, match=r"Pass to=Desk\.Ask\.Requested"):
+                    await thread.answer(
+                        Approved(),
+                        to=Desk.Ask.Requested(),  # type: ignore[call-overload]
+                    )
+
+            async def it_refuses_a_non_Interrupted_class_as_to():
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"to=.*OrderPlaced"):
+                    await thread.answer(Approved(), to=OrderPlaced)  # type: ignore[type-var]
+
+            async def it_refuses_a_non_callable_as_where():
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"where=.*callable"):
+                    await thread.answer(
+                        Approved(),
+                        to=ApprovalRequested,
+                        where="total",  # type: ignore[arg-type]
+                    )
+
+            async def it_refuses_an_async_function_as_where():
+                async def predicate(q: ApprovalRequested) -> bool:
+                    return q.total > 0
+
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"where=.*synchronous callable"):
+                    await thread.answer(
+                        Approved(),
+                        to=ApprovalRequested,
+                        where=predicate,  # type: ignore[arg-type]
+                    )
+
+                assert thread.open_questions == (ApprovalRequested(),)
+
+            async def it_refuses_an_async_callable_object_as_where():
+                class AsyncPredicate:
+                    async def __call__(self, q: ApprovalRequested) -> bool:
+                        return q.total > 0
+
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"where=.*synchronous callable"):
+                    await thread.answer(
+                        Approved(),
+                        to=ApprovalRequested,
+                        where=AsyncPredicate(),  # type: ignore[arg-type]
+                    )
+
+                assert thread.open_questions == (ApprovalRequested(),)
+
+            async def it_refuses_a_where_returning_a_coroutine():
+                async def check(total: float) -> bool:
+                    return total > 0
+
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    with pytest.raises(
+                        TypeError, match=r"where= returned an awaitable"
+                    ):
+                        await thread.answer(
+                            Approved(),
+                            to=ApprovalRequested,
+                            where=lambda q: check(q.total),  # type: ignore[arg-type, return-value]
+                        )
+                    gc.collect()
+
+                assert not [
+                    w
+                    for w in caught
+                    if issubclass(w.category, RuntimeWarning)
+                    and "never awaited" in str(w.message)
+                ]
+                assert thread.open_questions == (ApprovalRequested(),)
+
+            async def it_refuses_a_where_returning_a_non_coroutine_awaitable():
+                class AwaitableFlag:
+                    def __await__(self):
+                        if False:
+                            yield
+                        return True
+
+                thread = await TestThread.start(shop())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(TypeError, match=r"where= returned an awaitable"):
+                    await thread.answer(
+                        Approved(),
+                        to=ApprovalRequested,
+                        where=lambda q: AwaitableFlag(),  # type: ignore[arg-type, return-value]
+                    )
+
+                assert thread.open_questions == (ApprovalRequested(),)
 
     def describe_the_signals_of_a_run():
         def _value(keyword: str) -> object:
@@ -431,25 +626,19 @@ def describe_TestThread():
 
                 return graph_of(ask_approval, ask_address, ship, note)
 
-            async def it_names_each_question_by_the_handler_that_asked():
+            async def it_holds_each_question_as_a_tuple_in_registration_order():
                 thread = await TestThread.start(_two_questions())
 
                 await thread.send(OrderPlaced())
 
-                assert thread.open_questions == {
-                    "ask_approval": ApprovalRequested(),
-                    "ask_address": AddressRequested(),
-                }
+                assert isinstance(thread.open_questions, tuple)
+                assert thread.open_questions == (
+                    ApprovalRequested(),
+                    AddressRequested(),
+                )
 
-            async def it_gives_a_mapping_that_the_test_cannot_change():
-                thread = await TestThread.start(_two_questions())
-                await thread.send(OrderPlaced())
-
-                with pytest.raises(TypeError):
-                    thread.open_questions["ship"] = AddressRequested()  # type: ignore[index]
-
-            def when_the_answer_names_no_handler():
-                async def it_adds_the_open_names_to_the_error_of_langgraph():
+            def when_the_answer_gives_no_selector():
+                async def it_adds_to_and_open_questions_to_the_error_of_langgraph():
                     thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
@@ -459,42 +648,82 @@ def describe_TestThread():
                         await thread.answer(Approved())
 
                     assert raised.value.__notes__ == [
-                        "Pass asked_by=, one of: ['ask_approval', 'ask_address']."
+                        "Pass to= with the class of one open question. "
+                        "Add where= when two questions share a class. "
+                        "Open questions: "
+                        "(ApprovalRequested(draft='', total=0), AddressRequested())."
                     ]
 
-            def when_each_answer_names_its_handler():
+                async def it_names_both_open_questions_after_a_failed_read(
+                    monkeypatch,
+                ):
+                    graph = _two_questions()
+                    thread = await TestThread.start(graph)
+                    real_aget_state = graph.compiled.aget_state
+                    failed = False
+
+                    async def flaky_aget_state(*args: object, **kwargs: object):
+                        nonlocal failed
+                        snapshot = await real_aget_state(*args, **kwargs)
+                        if snapshot.interrupts and not failed:
+                            failed = True
+                            raise ConnectionError("store down")
+                        return snapshot
+
+                    monkeypatch.setattr(graph.compiled, "aget_state", flaky_aget_state)
+
+                    with pytest.raises(ConnectionError, match="store down"):
+                        await thread.send(OrderPlaced())
+                    assert thread.open_questions == ()
+
+                    with pytest.raises(
+                        RuntimeError, match="multiple pending"
+                    ) as raised:
+                        await thread.answer(Approved())
+
+                    assert raised.value.__notes__ == [
+                        "Pass to= with the class of one open question. "
+                        "Add where= when two questions share a class. "
+                        "Open questions: "
+                        "(ApprovalRequested(draft='', total=0), AddressRequested())."
+                    ]
+
+            def when_each_answer_selects_by_type():
                 async def it_runs_the_handlers_after_the_last_answer():
                     thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
-                    await thread.answer(Approved(), asked_by="ask_approval")
-                    assert thread.open_questions == {"ask_address": AddressRequested()}
+                    await thread.answer(Approved(), to=ApprovalRequested)
+                    assert thread.open_questions == (AddressRequested(),)
                     assert not thread.log.has(StockReserved)
                     await thread.answer(
-                        AddressGiven(street="Main"), asked_by="ask_address"
+                        AddressGiven(street="Main"), to=AddressRequested
                     )
 
-                    assert thread.open_questions == {}
+                    assert thread.open_questions == ()
                     assert thread.log.has(StockReserved)
                     assert thread.log.has(InvoiceDrafted)
                     assert thread.log.count(Resumed) == 2
 
                 @pytest.mark.parametrize(
                     "order",
-                    [("ask_approval", "ask_address"), ("ask_address", "ask_approval")],
+                    [
+                        (ApprovalRequested, AddressRequested),
+                        (AddressRequested, ApprovalRequested),
+                    ],
                 )
                 async def it_gives_one_final_log_for_each_order_of_the_answers(
-                    order: tuple[str, str],
+                    order: tuple[type[Interrupted], type[Interrupted]],
                 ):
-                    answers = {
-                        "ask_approval": Approved(),
-                        "ask_address": AddressGiven(street="Main"),
+                    answers: dict[type[Interrupted], Event] = {
+                        ApprovalRequested: Approved(),
+                        AddressRequested: AddressGiven(street="Main"),
                     }
                     thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
-                    for asked_by in order:
-                        await thread.answer(answers[asked_by], asked_by=asked_by)
+                    for question_type in order:
+                        await thread.answer(answers[question_type], to=question_type)
 
                     assert names(thread) == [
                         "OrderPlaced",
@@ -508,16 +737,16 @@ def describe_TestThread():
                         "StockReserved",
                     ]
 
-            def when_the_name_is_not_open():
-                async def it_refuses_and_names_the_open_handlers():
+            def when_no_open_question_matches_to():
+                async def it_refuses_and_names_the_open_questions():
                     thread = await TestThread.start(_two_questions())
                     await thread.send(OrderPlaced())
 
                     with pytest.raises(
                         ValueError,
-                        match=r"asked_by='ship'.*\['ask_approval', 'ask_address'\]",
+                        match=r"to=CountRequested.*ApprovalRequested.*AddressRequested",
                     ):
-                        await thread.answer(Approved(), asked_by="ship")
+                        await thread.answer(CountGiven(count=1), to=CountRequested)
 
                     assert len(thread.open_questions) == 2
 
@@ -525,16 +754,140 @@ def describe_TestThread():
                     async def it_refuses():
                         thread = await TestThread.start(_two_questions())
                         await thread.send(OrderPlaced())
-                        await thread.answer(Approved(), asked_by="ask_approval")
+                        await thread.answer(Approved(), to=ApprovalRequested)
 
                         with pytest.raises(
                             ValueError,
-                            match=r"asked_by='ask_approval'.*\['ask_address'\]",
+                            match=r"to=ApprovalRequested.*AddressRequested",
                         ):
-                            await thread.answer(Approved(), asked_by="ask_approval")
+                            await thread.answer(Approved(), to=ApprovalRequested)
+
+        def when_two_handlers_ask_one_question_type_for_different_values():
+            def _same_type_questions() -> EventGraph:
+                @on(OrderPlaced)
+                def ask_a(event: OrderPlaced) -> CountRequested:
+                    return CountRequested(sku="a")
+
+                @on(OrderPlaced)
+                def ask_b(event: OrderPlaced) -> CountRequested:
+                    return CountRequested(sku="b")
+
+                @on(OrderPlaced)
+                def ask_address(event: OrderPlaced) -> AddressRequested:
+                    return AddressRequested()
+
+                return graph_of(ask_a, ask_b, ask_address)
+
+            async def it_answers_each_question_by_where():
+                thread = await TestThread.start(_same_type_questions())
+                await thread.send(OrderPlaced())
+
+                await thread.answer(
+                    CountGiven(count=1),
+                    to=CountRequested,
+                    where=lambda q: q.sku == "a",
+                )
+                assert thread.open_questions == (
+                    CountRequested(sku="b"),
+                    AddressRequested(),
+                )
+                await thread.answer(
+                    CountGiven(count=2),
+                    to=Interrupted,
+                    where=lambda q: q == CountRequested(sku="b"),
+                )
+                assert thread.open_questions == (AddressRequested(),)
+                await thread.answer(AddressGiven(street="Main"), to=AddressRequested)
+
+                assert thread.open_questions == ()
+                assert sorted(e.count for e in thread.log.filter(CountGiven)) == [1, 2]
+
+            async def it_refuses_to_given_alone_and_asks_for_where():
+                thread = await TestThread.start(_same_type_questions())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(
+                    ValueError,
+                    match=(
+                        r"to=CountRequested.*2 open questions"
+                        r".*sku='a'.*sku='b'.*where="
+                    ),
+                ):
+                    await thread.answer(CountGiven(count=1), to=CountRequested)
+
+            async def it_refuses_where_matching_two_questions():
+                thread = await TestThread.start(_same_type_questions())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(
+                    ValueError,
+                    match=r"to=CountRequested.*where=.*2 open questions.*Narrow where=",
+                ):
+                    await thread.answer(
+                        CountGiven(count=1),
+                        to=CountRequested,
+                        where=lambda q: q.sku in {"a", "b"},
+                    )
+
+            async def it_refuses_where_matching_no_question():
+                thread = await TestThread.start(_same_type_questions())
+                await thread.send(OrderPlaced())
+
+                with pytest.raises(
+                    ValueError,
+                    match=r"to=CountRequested.*where=.*sku='a'.*sku='b'.*Adjust where=",
+                ):
+                    await thread.answer(
+                        CountGiven(count=1),
+                        to=CountRequested,
+                        where=lambda q: q.sku == "z",
+                    )
+
+        def when_a_question_is_a_subclass():
+            async def it_matches_by_parent_class():
+                @on(OrderPlaced)
+                def ask_urgent(event: OrderPlaced) -> UrgentApprovalRequested:
+                    return UrgentApprovalRequested(total=500, reason="sla")
+
+                @on(OrderPlaced)
+                def ask_address(event: OrderPlaced) -> AddressRequested:
+                    return AddressRequested()
+
+                thread = await TestThread.start(graph_of(ask_urgent, ask_address))
+                await thread.send(OrderPlaced())
+
+                await thread.answer(Approved(), to=ApprovalRequested)
+
+                assert thread.open_questions == (AddressRequested(),)
+
+            async def it_refuses_ambiguous_parent_and_allows_narrowing():
+                @on(OrderPlaced)
+                def ask_urgent(event: OrderPlaced) -> UrgentApprovalRequested:
+                    return UrgentApprovalRequested(total=500, reason="sla")
+
+                thread = await TestThread.start(graph_of(ask_approval, ask_urgent))
+                await thread.send(OrderPlaced(total=40))
+
+                with pytest.raises(
+                    ValueError,
+                    match=(
+                        r"2 open questions.*more specific Interrupted subclass"
+                        r" as to=, or pass where="
+                    ),
+                ):
+                    await thread.answer(Approved(), to=ApprovalRequested)
+
+                await thread.answer(Approved(), to=UrgentApprovalRequested)
+                assert thread.open_questions == (ApprovalRequested(total=40),)
+                await thread.answer(
+                    Approved(),
+                    to=ApprovalRequested,
+                    where=lambda q: type(q) is ApprovalRequested,
+                )
+                assert thread.open_questions == ()
 
         def when_a_Scatter_gives_two_events_to_each_of_two_asking_handlers():
-            async def it_keeps_one_name_for_each_until_each_answer():
+            async def it_answers_each_question_by_type():
                 @on(OrderPlaced)
                 def split(event: OrderPlaced) -> Scatter[ItemAdded]:
                     return Scatter([ItemAdded(sku="a"), ItemAdded(sku="b")])
@@ -549,25 +902,25 @@ def describe_TestThread():
 
                 thread = await TestThread.start(graph_of(split, ask_count, ask_address))
                 await thread.send(OrderPlaced())
-                assert thread.open_questions == {
-                    "ask_count": CountRequested(sku="a"),
-                    "ask_address": AddressRequested(),
-                }
+                assert thread.open_questions == (
+                    CountRequested(sku="a"),
+                    AddressRequested(),
+                )
 
-                await thread.answer(CountGiven(count=1), asked_by="ask_count")
+                await thread.answer(CountGiven(count=1), to=CountRequested)
 
-                assert thread.open_questions == {
-                    "ask_count": CountRequested(sku="b"),
-                    "ask_address": AddressRequested(),
-                }
+                assert thread.open_questions == (
+                    CountRequested(sku="b"),
+                    AddressRequested(),
+                )
 
-                await thread.answer(CountGiven(count=2), asked_by="ask_count")
-                assert thread.open_questions == {"ask_address": AddressRequested()}
-                await thread.answer(AddressGiven(street="a"), asked_by="ask_address")
-                assert thread.open_questions == {"ask_address": AddressRequested()}
-                await thread.answer(AddressGiven(street="b"), asked_by="ask_address")
+                await thread.answer(CountGiven(count=2), to=CountRequested)
+                assert thread.open_questions == (AddressRequested(),)
+                await thread.answer(AddressGiven(street="a"), to=AddressRequested)
+                assert thread.open_questions == (AddressRequested(),)
+                await thread.answer(AddressGiven(street="b"), to=AddressRequested)
 
-                assert thread.open_questions == {}
+                assert thread.open_questions == ()
                 assert list(thread.log.filter(CountGiven)) == [
                     CountGiven(count=1),
                     CountGiven(count=2),
@@ -578,16 +931,16 @@ def describe_TestThread():
                 ]
 
         def when_a_namespace_Command_asks():
-            async def it_names_the_question_by_the_qualname_of_the_Command():
+            async def it_holds_the_question_event():
                 graph = EventGraph.from_namespaces(Desk, checkpointer=InMemorySaver())
                 thread = await TestThread.start(graph)
 
                 await thread.send(Desk.Ask())
 
-                assert thread.open_questions == {"Desk.Ask": Desk.Ask.Requested()}
+                assert thread.open_questions == (Desk.Ask.Requested(),)
 
         def when_the_handler_has_a_node_name():
-            async def it_names_the_question_by_the_node_name():
+            async def it_ignores_the_node_name_in_open_questions():
                 @on(OrderPlaced, node_name="approval_v1")
                 def ask(event: OrderPlaced) -> ApprovalRequested:
                     return ApprovalRequested(total=event.total)
@@ -596,20 +949,41 @@ def describe_TestThread():
 
                 await thread.send(OrderPlaced(total=1))
 
-                assert thread.open_questions == {
-                    "approval_v1": ApprovalRequested(total=1)
-                }
+                assert thread.open_questions == (ApprovalRequested(total=1),)
 
-        def when_one_handler_is_in_the_graph_two_times():
-            async def it_suffixes_the_name_of_the_second():
+        def when_two_open_questions_are_equal():
+            async def it_refuses_duplicate_registrations_of_one_handler():
                 thread = await TestThread.start(graph_of(ask_approval, ask_approval))
 
-                await thread.send(OrderPlaced(total=1))
+                with pytest.raises(
+                    NotImplementedError,
+                    match=(
+                        r"equal.*ApprovalRequested\(draft='', total=1\)"
+                        r".*Interrupted subclass.*EventGraph\.resume"
+                    ),
+                ):
+                    await thread.send(OrderPlaced(total=1))
 
-                assert thread.open_questions == {
-                    "ask_approval": ApprovalRequested(total=1),
-                    "ask_approval_2": ApprovalRequested(total=1),
-                }
+                assert thread.open_questions == ()
+
+            async def it_refuses_equal_questions_holding_unhashable_fields():
+                @on(OrderPlaced)
+                def first(event: OrderPlaced) -> TagsRequested:
+                    return TagsRequested(tags=["a"])
+
+                @on(OrderPlaced)
+                def second(event: OrderPlaced) -> TagsRequested:
+                    return TagsRequested(tags=["a"])
+
+                thread = await TestThread.start(graph_of(first, second))
+
+                with pytest.raises(
+                    NotImplementedError,
+                    match=r"equal.*TagsRequested\(tags=\['a'\]\)",
+                ):
+                    await thread.send(OrderPlaced())
+
+                assert thread.open_questions == ()
 
         def when_a_handler_raises_in_the_round_of_a_refused_question():
             async def it_adds_the_refusal_to_the_error_of_the_handler():
@@ -661,9 +1035,7 @@ def describe_TestThread():
             async def it_keeps_the_question_and_the_log_of_one_moment():
                 thread = await _answered()
 
-                assert thread.open_questions == {
-                    "ask_approval": ApprovalRequested(total=5)
-                }
+                assert thread.open_questions == (ApprovalRequested(total=5),)
                 assert names(thread) == ["OrderPlaced"]
 
             async def it_refuses_a_later_answer_before_it_runs():
@@ -713,9 +1085,9 @@ def describe_TestThread():
                 thread = await TestThread.start(graph_of(ask))
 
                 await thread.send(OrderPlaced())
-                assert thread.open_questions == {"ask": CountRequested(sku="a")}
+                assert thread.open_questions == (CountRequested(sku="a"),)
                 await thread.answer(CountGiven(count=5))
-                assert thread.open_questions == {"ask": CountRequested(sku="b")}
+                assert thread.open_questions == (CountRequested(sku="b"),)
                 await thread.answer(CountGiven(count=2))
 
                 assert list(thread.log)[1:] == [CountGiven(count=3)]
@@ -732,7 +1104,7 @@ def describe_TestThread():
 
                     await thread.send(OrderPlaced())
 
-                    assert thread.open_questions == {"ask": CountRequested(sku="b")}
+                    assert thread.open_questions == (CountRequested(sku="b"),)
 
         def when_a_nested_langgraph_graph_asks():
             def _nested(*nodes: str) -> EventGraph:
@@ -760,15 +1132,59 @@ def describe_TestThread():
                 assert thread.log.latest(Approved) == Approved(by="ann")
 
             def when_two_nodes_of_the_nested_graph_ask():
-                async def it_refuses_two_questions_of_one_handler():
+                async def it_refuses_two_equal_questions():
                     thread = await TestThread.start(_nested("a", "b"))
 
                     with pytest.raises(
-                        NotImplementedError, match="'ask' has two or more"
+                        NotImplementedError, match=r"equal.*ApprovalRequested"
                     ):
                         await thread.send(OrderPlaced())
 
-                    assert thread.open_questions == {}
+                    assert thread.open_questions == ()
+
+                async def it_answers_two_distinct_questions():
+                    class PairState(TypedDict):
+                        a: int
+                        b: int
+
+                    def make_node(sku: str):
+                        def node(state: PairState) -> dict[str, int]:
+                            return {sku: interrupt(CountRequested(sku=sku)).count}
+
+                        return node
+
+                    inner = StateGraph(PairState)
+                    inner.add_node("a", make_node("a"))
+                    inner.add_node("b", make_node("b"))
+                    inner.add_edge(START, "a")
+                    inner.add_edge(START, "b")
+                    nested = inner.compile()
+
+                    @on(OrderPlaced)
+                    async def ask(event: OrderPlaced) -> CountGiven:
+                        res = await nested.ainvoke({"a": 0, "b": 0})
+                        return CountGiven(count=res["a"] + res["b"])
+
+                    thread = await TestThread.start(graph_of(ask))
+                    await thread.send(OrderPlaced())
+                    assert set(thread.open_questions) == {
+                        CountRequested(sku="a"),
+                        CountRequested(sku="b"),
+                    }
+
+                    await thread.answer(
+                        CountGiven(count=1),
+                        to=CountRequested,
+                        where=lambda q: q.sku == "a",
+                    )
+                    assert thread.open_questions == (CountRequested(sku="b"),)
+                    await thread.answer(
+                        CountGiven(count=2),
+                        to=CountRequested,
+                        where=lambda q: q.sku == "b",
+                    )
+                    assert thread.open_questions == ()
+                    assert thread.log.latest(CountGiven) == CountGiven(count=3)
 
     def describe_a_handler_that_raises():
         def when_no_raises_declares_the_exception():
@@ -834,9 +1250,7 @@ def describe_TestThread():
 
                     with pytest.raises(CardDeclinedError):
                         await thread.send(OrderPlaced())
-                    assert thread.open_questions == {
-                        "ask_approval": ApprovalRequested()
-                    }
+                    assert thread.open_questions == (ApprovalRequested(),)
                     await thread.answer(Approved())
 
                     assert names(thread) == [
@@ -904,10 +1318,25 @@ def describe_TestThread():
                     await thread.send(OrderPlaced())
                     with pytest.raises(CardDeclinedError):
                         await thread.answer(Approved(by="ann"))
-                    assert thread.open_questions == {"charge": ApprovalRequested()}
+                    assert thread.open_questions == (ApprovalRequested(),)
                     await thread.answer(Approved(by="bob"))
 
                     assert [e.by for e in thread.log.filter(Approved)] == ["bob"]
+
+                async def it_adds_no_selector_note_to_a_handler_RuntimeError():
+                    @on(Approved)
+                    def fail(event: Approved) -> PaymentTaken:
+                        raise RuntimeError("boom")
+
+                    thread = await TestThread.start(graph_of(ask_approval, fail))
+                    await thread.send(OrderPlaced())
+
+                    with pytest.raises(RuntimeError, match="boom") as raised:
+                        await thread.answer(Approved())
+
+                    assert not any(
+                        "to=" in n for n in getattr(raised.value, "__notes__", [])
+                    )
 
     def describe_a_cancelled_send():
         @on(OrderPlaced)

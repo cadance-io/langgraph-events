@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+Each row is one breaking change.
+
+| Before | Now | Fix |
+|---|---|---|
+| `TestThread.open_questions` was a `Mapping[str, Interrupted]` keyed by the node name of the handler that asked. `TestThread.answer()` took `asked_by=` with a node name. Two open questions of one handler node raised `NotImplementedError` | `TestThread.open_questions` is a `tuple[Interrupted, ...]` in LangGraph order. `TestThread.answer()` takes `to=` (an `Interrupted` subclass, matched with `isinstance`) and optional `where=` (a synchronous predicate on that question), and `asked_by=` is removed. Two or more equal open questions raise `NotImplementedError`. Two distinct simultaneous open questions of one handler node, for example from a nested LangGraph graph, are supported. `answer()` raises `ValueError` for `where=` without `to=`, or when zero or two or more open questions match, whatever the `on_unresumable` policy is. `answer()` raises `TypeError` when `to=` is not an `Interrupted` subclass, or when `where=` is not a synchronous callable or returns an awaitable. See #287 | Assert on `thread.open_questions` as a tuple of question events, for example `(ApprovalRequested(total=40),)`. Tuple equality checks order, which follows handler registration order. When order does not matter and each question is hashable, compare `set(thread.open_questions)`. Replace `answer(event, asked_by=...)` with `answer(event, to=QuestionClass)`, and add `where=lambda q: ...` when two open questions match that class. Where two handlers open equal questions, give each question its own `Interrupted` subclass or a field that sets them apart, or call `EventGraph.resume()` by interrupt id. See [Two open questions](docs/testing.md#two-open-questions) |
+
 ## [0.61.0] - 2026-12-15
 
 ### Breaking
