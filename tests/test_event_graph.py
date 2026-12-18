@@ -192,6 +192,37 @@ def _pause_graph(thread_id: str) -> tuple[EventGraph, dict[str, typing.Any]]:
     return graph, {"configurable": {"thread_id": thread_id}}
 
 
+class _Looped(IntegrationEvent):
+    pass
+
+
+class _Pinged(IntegrationEvent):
+    pass
+
+
+class _Ponged(IntegrationEvent):
+    pass
+
+
+@on(_Looped)
+def _loop_again(event: _Looped) -> _Looped:
+    return _Looped()
+
+
+@on(_Pinged)
+def _pong(event: _Pinged) -> _Ponged:
+    return _Ponged()
+
+
+def _halted_graph(thread_id: str) -> tuple[EventGraph, dict[str, typing.Any]]:
+    """Checkpointed graph with ``max_rounds=3`` whose thread halted on
+    ``MaxRoundsExceeded``, plus its config."""
+    graph = EventGraph([_loop_again, _pong], checkpointer=MemorySaver(), max_rounds=3)
+    config = {"configurable": {"thread_id": thread_id}}
+    graph.invoke(_Looped(), config=config)
+    return graph, config
+
+
 class _ConfirmationRequested(Interrupted):
     """Interrupt raised by :func:`_interrupting_graph` on ``Started``."""
 
@@ -3614,6 +3645,49 @@ def describe_EventGraph():
                 events = list(graph.stream_events(LoopEvent(n=0)))
                 assert any(isinstance(e, MaxRoundsExceeded) for e in events)
 
+            def describe_a_new_event_after_the_halt():
+
+                def it_dispatches_the_event_in_the_next_run():
+                    graph, config = _halted_graph("halt-then-ping")
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
+
+                @pytest.mark.asyncio
+                async def it_dispatches_the_event_in_the_next_async_run():
+                    graph, config = _halted_graph("halt-then-aping")
+
+                    log = await graph.ainvoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
+
+                def it_does_not_dispatch_the_events_of_the_halted_round():
+                    graph, config = _halted_graph("halt-drops-round")
+                    before = len(graph.get_state(config).events.filter(_Looped))
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert len(log.filter(_Looped)) == before
+
+                def it_counts_the_rounds_of_the_new_run_from_zero():
+                    graph, config = _halted_graph("halt-then-loop")
+                    first = len(graph.get_state(config).events.filter(_Looped))
+
+                    log = graph.invoke(_Looped(), config=config)
+
+                    assert len(log.filter(MaxRoundsExceeded)) == 2
+                    assert len(log.filter(_Looped)) == 2 * first
+
+                def it_dispatches_the_event_after_abandon():
+                    graph, config = _halted_graph("halt-abandon-ping")
+                    graph.event_store.abandon(config, require_interrupt=False)
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(Abandoned)
+                    assert log.has(_Ponged)
+
         def describe_streamed_recursion_limit():
 
             @pytest.mark.parametrize(
@@ -3710,10 +3784,6 @@ def describe_EventGraph():
                     """Fresh /run on the same thread excludes the old
                     RunPaused from new_events (cursor advanced past it)
                     and dispatches the new seeds normally.
-
-                    This is the resumable semantic that justifies
-                    RunPaused being a SystemEvent rather than a Halted
-                    subclass — MaxRoundsExceeded would re-terminate here.
                     """
                     graph, config = _pause_graph("deadline-resume")
 
