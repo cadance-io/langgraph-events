@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from _dict_saver import DictSaver
 from conftest import (
-    A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
+    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     Ended,
     Started,
 )
@@ -1007,12 +1007,17 @@ def describe_rewrite_store_refusals():
             thread = _only(graph.event_store.plan_rewrite(thread_ids=["t1"]))
 
             assert "delete_thread()" in thread.reason
+            assert (
+                "A run of the thread stores each entry again without its class. "
+                "So a restore revives an entry only if the thread has not run "
+                "since the class changed."
+            ) in thread.reason
             return thread.reason
 
         def when_langgraph_checkpoint_is_older_than_4_3_0():
             @pytest.mark.skipif(
-                A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                reason="langgraph-checkpoint 4.3.0 returns the stored fields",
+                A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
             )
             def it_refuses_the_thread_and_names_NoneType():
                 assert _refused_reason().startswith(
@@ -1022,8 +1027,8 @@ def describe_rewrite_store_refusals():
 
         def when_langgraph_checkpoint_is_4_3_0_or_newer():
             @pytest.mark.skipif(
-                not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                reason="langgraph-checkpoint before 4.3.0 returns None",
+                not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                reason="langgraph-checkpoint older than 4.3.0 returns None",
             )
             def it_refuses_the_thread_and_names_dict():
                 assert _refused_reason().startswith(
@@ -1069,8 +1074,8 @@ def describe_rewrite_store_refusals():
 
             def when_langgraph_checkpoint_is_older_than_4_3_0():
                 @pytest.mark.skipif(
-                    A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                    reason="langgraph-checkpoint 4.3.0 returns the stored fields",
+                    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                    reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
                 )
                 def it_names_the_task_the_channel_and_NoneType():
                     reason, start = _refusal()
@@ -1082,8 +1087,8 @@ def describe_rewrite_store_refusals():
 
             def when_langgraph_checkpoint_is_4_3_0_or_newer():
                 @pytest.mark.skipif(
-                    not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                    reason="langgraph-checkpoint before 4.3.0 returns None",
+                    not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                    reason="langgraph-checkpoint older than 4.3.0 returns None",
                 )
                 def it_names_the_task_the_channel_and_dict():
                     reason, start = _refusal()

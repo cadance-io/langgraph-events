@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import sys
 import threading
 import time
 import typing
@@ -10,6 +11,7 @@ from typing import Any
 
 import pytest
 from conftest import (
+    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     EACH_INTERRUPT_HAS_ITS_OWN_ID,
     ApprovalRequested,
     Completed,
@@ -74,6 +76,7 @@ from langgraph_events import (
     message_reducer,
     on,
 )
+from langgraph_events.serde import NamespaceAwareSerde
 from langgraph_events.stream import (
     CustomEventFrame,
     InterruptFrame,
@@ -126,6 +129,18 @@ class _PauseRequested(Interrupted):
     """Interrupt for the ``get_state().interrupted`` first-pause suite."""
 
     order_id: str = ""
+
+
+class _Vanishing(IntegrationEvent):
+    """An event whose class a test deletes from this module, then restores."""
+
+    note: str = ""
+
+
+@on(Started)
+def _emit_vanishing(event: Started) -> _Vanishing:
+    """Stores a ``_Vanishing`` in the log of the thread."""
+    return _Vanishing(note=event.data)
 
 
 class _UserMsgReceived(IntegrationEvent):
@@ -1302,6 +1317,96 @@ def describe_EventGraph():
                 state = await graph.aget_state(config)
 
                 assert state.interrupted == SecondQuestion(draft="second")
+
+        def when_a_stored_event_class_no_longer_imports():
+            # LangGraph's default serde wrote the event. The test deletes its
+            # class from this module, then restores it under its stored module
+            # and name.
+            restored = _Vanishing
+
+            def _deleted(monkeypatch, thread_id, saver):
+                config = {"configurable": {"thread_id": thread_id}}
+                EventGraph([_emit_vanishing], checkpointer=saver).invoke(
+                    Started(data="kept"), config=config
+                )
+                monkeypatch.delattr(sys.modules[__name__], "_Vanishing")
+                return config
+
+            def _restore(monkeypatch):
+                monkeypatch.setattr(
+                    sys.modules[__name__], "_Vanishing", restored, raising=False
+                )
+
+            def _events(saver, config):
+                return list(
+                    EventGraph([_echo], checkpointer=saver).get_state(config).events
+                )
+
+            def when_the_thread_runs_again_before_the_restore():
+                def _events_after_the_restore(monkeypatch, thread_id):
+                    saver = MemorySaver()
+                    config = _deleted(monkeypatch, thread_id, saver)
+                    EventGraph([_echo], checkpointer=saver).invoke(
+                        Started(data="again"), config=config
+                    )
+                    _restore(monkeypatch)
+                    return _events(saver, config)
+
+                def when_langgraph_checkpoint_is_older_than_4_3_0():
+                    @pytest.mark.skipif(
+                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+                    )
+                    def it_reads_the_entry_as_None(monkeypatch):
+                        events = _events_after_the_restore(monkeypatch, "gone-old")
+
+                        assert events[1] is None
+
+                def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                    @pytest.mark.skipif(
+                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint older than 4.3.0 returns None",
+                    )
+                    def it_reads_the_entry_as_a_dict_of_its_stored_fields(monkeypatch):
+                        events = _events_after_the_restore(monkeypatch, "gone-new")
+
+                        assert events[1] == {"note": "kept"}
+
+            def when_the_class_is_restored_before_the_thread_runs_again():
+                def it_revives_the_event(monkeypatch):
+                    saver = MemorySaver()
+                    config = _deleted(monkeypatch, "gone-restored", saver)
+                    # A read without a run stores nothing.
+                    _events(saver, config)
+
+                    _restore(monkeypatch)
+
+                    assert _events(saver, config)[1] == restored(note="kept")
+
+            def when_the_graph_has_a_NamespaceAwareSerde():
+                def it_raises_cannot_revive_on_the_next_run(monkeypatch):
+                    saver = MemorySaver(serde=NamespaceAwareSerde())
+                    config = _deleted(monkeypatch, "gone-strict", saver)
+
+                    with pytest.raises(ValueError, match="Cannot revive"):
+                        EventGraph([_echo], checkpointer=saver).invoke(
+                            Started(data="again"), config=config
+                        )
+
+                def it_keeps_the_stored_event_for_a_restore(monkeypatch):
+                    saver = MemorySaver(serde=NamespaceAwareSerde())
+                    config = _deleted(monkeypatch, "gone-strict-kept", saver)
+                    with pytest.raises(ValueError, match="Cannot revive"):
+                        EventGraph([_echo], checkpointer=saver).invoke(
+                            Started(data="again"), config=config
+                        )
+
+                    _restore(monkeypatch)
+
+                    assert _events(saver, config) == [
+                        Started(data="kept"),
+                        restored(note="kept"),
+                    ]
 
     def describe_field_matchers():
 
@@ -3158,6 +3263,60 @@ def describe_EventGraph():
                 )
 
                 assert [v.step for v in _interrupt_values(items)] == [1, 2]
+
+            def when_the_class_of_one_interrupt_cannot_be_rebuilt():
+                # The frames of two interrupts come from the checkpoint. The
+                # class below is local, so LangGraph's default serde cannot
+                # import it again.
+                async def _values(thread_id: str) -> list[Any]:
+                    class _Unimportable(Interrupted):
+                        note: str = ""
+
+                    @on(Started)
+                    async def pause_rebuilt(event: Started) -> _StepInterrupted:
+                        return _StepInterrupted(step=1)
+
+                    @on(Started)
+                    async def pause_lost(event: Started) -> _Unimportable:
+                        return _Unimportable(note="lost")
+
+                    graph = EventGraph(
+                        [pause_rebuilt, pause_lost], checkpointer=MemorySaver()
+                    )
+                    config = {"configurable": {"thread_id": thread_id}}
+
+                    return _interrupt_values(
+                        await _adrain(
+                            graph.astream_events(
+                                Started(data="go"),
+                                include_custom_events=True,
+                                config=config,
+                            )
+                        )
+                    )
+
+                def when_langgraph_checkpoint_is_older_than_4_3_0():
+                    @pytest.mark.skipif(
+                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+                    )
+                    @pytest.mark.asyncio
+                    async def it_yields_no_frame_for_it():
+                        assert await _values("if-lost-old") == [
+                            _StepInterrupted(step=1)
+                        ]
+
+                def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                    @pytest.mark.skipif(
+                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint older than 4.3.0 returns None",
+                    )
+                    @pytest.mark.asyncio
+                    async def it_yields_its_stored_fields_as_a_dict():
+                        assert await _values("if-lost-new") == [
+                            _StepInterrupted(step=1),
+                            {"note": "lost"},
+                        ]
 
         def when_one_handler_pauses_twice_in_one_step():
             async def _first_and_second_id(thread_id: str) -> tuple[str, str]:

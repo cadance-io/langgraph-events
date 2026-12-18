@@ -475,9 +475,11 @@ def _not_events(log: list[Any]) -> str | None:
         f"holds {count} as {kinds}, not as {noun}. "
         f"A serializer other than NamespaceAwareSerde wrote them, and their "
         f"class no longer imports or no longer takes the stored fields, so "
-        f"no migration reaches them. Restore each class under its stored "
-        f"module and name, or delete the thread with the checkpointer's "
-        f"delete_thread() if nobody needs it, then rerun{blocked}"
+        f"no migration reaches them. A run of the thread stores each entry "
+        f"again without its class. So a restore revives an entry only if the "
+        f"thread has not run since the class changed. Restore each class "
+        f"under its stored module and name, or delete the thread with the "
+        f"checkpointer's delete_thread() if nobody needs it, then rerun{blocked}"
     )
 
 

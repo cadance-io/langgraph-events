@@ -450,4 +450,4 @@ async def test_the_receipt_loads_with_the_serde_of_the_topology():
 
 The other examples on this page use a plain `InMemorySaver()`. Each one saves and loads in one release, and reads no data that an older release stored.
 
-WARNING: With the default serde of LangGraph, an unknown class loads as `None`, with no error. The test then passes on a value that production does not load. An application test must use the builder and the serde of production.
+WARNING: With the default serde of LangGraph, an unknown class loads with no error, as `None` or as a `dict` of its stored fields, by the version of `langgraph-checkpoint`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild). The test then passes on a value that production does not load. An application test must use the builder and the serde of production.

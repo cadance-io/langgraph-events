@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import ormsgpack
 import pytest
-from conftest import A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS, Started
+from conftest import A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT, Started
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -4262,8 +4262,8 @@ def describe_pending_reducer_write():
         def when_langgraph_checkpoint_is_older_than_4_3_0():
 
             @pytest.mark.skipif(
-                A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                reason="langgraph-checkpoint 4.3.0 returns the stored fields",
+                A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
             )
             def it_revives_the_event_as_None():
                 assert _revived() == _Contributions([None])
@@ -4271,8 +4271,8 @@ def describe_pending_reducer_write():
         def when_langgraph_checkpoint_is_4_3_0_or_newer():
 
             @pytest.mark.skipif(
-                not A_CLASS_THAT_CANNOT_BE_REBUILT_KEEPS_ITS_FIELDS,
-                reason="langgraph-checkpoint before 4.3.0 returns None",
+                not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                reason="langgraph-checkpoint older than 4.3.0 returns None",
             )
             def it_revives_the_event_as_a_dict_of_its_stored_fields():
                 assert _revived() == _Contributions([{"by": 3}])

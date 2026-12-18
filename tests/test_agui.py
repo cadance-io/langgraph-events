@@ -33,6 +33,7 @@ from ag_ui.core import Interrupt as AguiInterrupt
 from ag_ui.core import ToolMessage as AguiToolMessage
 from ag_ui.core import UserMessage as AguiUserMessage
 from conftest import (
+    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     EACH_INTERRUPT_HAS_ITS_OWN_ID,
     Counted,
     LoadCountingSaver,
@@ -2414,6 +2415,77 @@ def describe_connect():
                 interrupted = _custom(events, "interrupted")
                 assert len(interrupted) == 1
                 assert interrupted[0].value["draft"] == "pending"
+
+            def when_the_class_of_the_open_interrupt_cannot_be_rebuilt():
+                # The class is local, so LangGraph's default serde cannot
+                # import it again.
+                async def _paused_on_a_lost_class(thread_id: str) -> EventGraph:
+                    class _Unimportable(Interrupted):
+                        note: str = ""
+
+                    @on(UserAsked)
+                    def ask_lost(event: UserAsked) -> _Unimportable:
+                        return _Unimportable(note="lost")
+
+                    graph = _graph(ask_lost, checkpointer=MemorySaver())
+                    await graph.ainvoke(
+                        UserAsked(question="go"), config=_config(thread_id)
+                    )
+                    return graph
+
+                def when_langgraph_checkpoint_is_older_than_4_3_0():
+                    @pytest.mark.skipif(
+                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+                    )
+                    async def it_reports_no_interrupt():
+                        graph = await _paused_on_a_lost_class("t-lost-old")
+
+                        events = await _connect(
+                            graph, _make_input(thread_id="t-lost-old")
+                        )
+
+                        assert _types(events) == [
+                            EventType.RUN_STARTED,
+                            EventType.STATE_SNAPSHOT,
+                            EventType.MESSAGES_SNAPSHOT,
+                            EventType.RUN_FINISHED,
+                        ]
+                        assert events[-1].outcome is None
+
+                def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                    @pytest.mark.skipif(
+                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint older than 4.3.0 returns None",
+                    )
+                    async def it_names_dict_as_the_reason_of_the_interrupt():
+                        graph = await _paused_on_a_lost_class("t-lost-new")
+                        (interrupt_id,) = await _open_interrupt_ids(graph, "t-lost-new")
+
+                        events = await _connect(
+                            graph, _make_input(thread_id="t-lost-new")
+                        )
+
+                        assert events[-1].outcome == RunFinishedInterruptOutcome(
+                            interrupts=[AguiInterrupt(id=interrupt_id, reason="dict")]
+                        )
+
+                    def when_on_unmapped_is_raise():
+                        @pytest.mark.skipif(
+                            not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                            reason="langgraph-checkpoint older than 4.3.0 returns None",
+                        )
+                        async def it_raises_unmapped_event_error_for_the_dict():
+                            graph = await _paused_on_a_lost_class("t-lost-raise")
+                            adapter = _adapter(graph, on_unmapped="raise")
+
+                            with pytest.raises(
+                                UnmappedEventError, match="dict has no AG-UI mapping"
+                            ):
+                                async for _ in adapter.connect(
+                                    _make_input(thread_id="t-lost-raise")
+                                ):
+                                    pass
 
         def when_new_thread():
 
