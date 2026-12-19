@@ -1,31 +1,43 @@
-"""The wire contracts of the MCP adapter: JSON Schema, strict parse and dump."""
+"""The wire contracts for an MCP server: JSON Schema, strict parse and dump."""
 
+import annotationlib
+import copy
 import dataclasses
 import enum
 import json
 import typing
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
-from pydantic import PydanticSchemaGenerationError, TypeAdapter, ValidationError
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
+from pydantic_core import SchemaValidator
 
 from langgraph_events import Event, Interrupted
+from langgraph_events._event import is_abstract_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from jsonschema.exceptions import (  # type: ignore[import-untyped]
+        ValidationError as SchemaError,
+    )
 
 type JsonValue = (
     None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 )
 type JsonObject = dict[str, JsonValue]
+type _Location = tuple[int | str, ...]
+type _Mode = Literal["validation", "serialization"]
 
 _ANNOTATION_KEYWORDS = frozenset(
     {"title", "description", "default", "examples", "deprecated", "$comment"}
 )
+_UNKNOWN_KEY = "the schema names no such key"
 
 
 class ContractError(TypeError):
-    """A contract cannot go on the wire. Raised when the contract is built.
+    """A contract cannot be built. Raised when the contract is built.
 
     Example: "StartReview.blob has no JSON type: its schema is empty, as for `Any`
     or `object`. Give the field a type, or pass Entry(<model>, <build>) with a model
@@ -37,7 +49,7 @@ class InvalidArgumentsError(ValueError):
     """The arguments of a host do not fit a contract. Raised by `parse`.
 
     `errors` holds one line for each problem: the path of the value and the reason.
-    The reason is the message of pydantic or of the key check, without the input
+    The reason is the message of pydantic or of the schema check, without the input
     value. A message that a validator of the model writes can hold a value.
     """
 
@@ -49,10 +61,9 @@ class InvalidArgumentsError(ValueError):
 
 
 class HostAdvice(enum.Enum):
-    """What the server tells the host to do with a question.
+    """The advice of an answer contract on who answers a question.
 
-    It selects the instruction text. It is an instruction, not a control: the library
-    cannot check who decided an answer.
+    It is advice, not a control: the library cannot check who decided an answer.
     """
 
     ASK_PERSON = "ask_person"
@@ -115,30 +126,60 @@ def _is_empty(node: JsonObject) -> bool:
     return not set(node) - _ANNOTATION_KEYWORDS
 
 
-def _unreadable_field(model: type[object]) -> str | None:
-    """The first top-level field of a dataclass *model* that pydantic cannot read."""
-    if not dataclasses.is_dataclass(model):
-        return None
-    hints = typing.get_type_hints(model)
-    for item in dataclasses.fields(model):
+def _name(model: object) -> str:
+    return getattr(model, "__name__", repr(model))
+
+
+def _field_types(model: type[object]) -> dict[str, object]:
+    """The type of each top-level field of *model*. An undefined name stays a ref."""
+    if isinstance(model, type) and issubclass(model, BaseModel):
+        return {key: info.annotation for key, info in model.model_fields.items()}
+    if dataclasses.is_dataclass(model):
+        hints = typing.get_type_hints(model, format=annotationlib.Format.FORWARDREF)
+        return {item.name: hints[item.name] for item in dataclasses.fields(model)}
+    return {}
+
+
+def _unreadable_field(model: type[object], mode: _Mode) -> str | None:
+    """The first top-level field of *model* that has no JSON Schema in pydantic."""
+    for key, hint in _field_types(model).items():
         try:
-            TypeAdapter(hints[item.name])
-        except PydanticSchemaGenerationError:
-            return item.name
+            TypeAdapter(hint).json_schema(mode=mode)
+        except PydanticUserError:
+            return key
     return None
 
 
 def _wire_schema[M](
-    adapter: TypeAdapter[M], model: type[M], call_form: str
-) -> JsonObject:
-    """The JSON Schema of *model*, with a statement on unknown keys for each object."""
-    name = getattr(model, "__name__", repr(model))
-    schema: JsonObject = adapter.json_schema()
+    model: type[M], call_form: str, mode: _Mode
+) -> tuple[TypeAdapter[M], JsonObject]:
+    """The adapter and the JSON Schema of *model*. Each object refuses unknown keys.
+
+    Raises `ContractError` when the schema cannot go on the wire.
+    """
+    name = _name(model)
+    try:
+        adapter = TypeAdapter(model)
+        schema: JsonObject = adapter.json_schema(mode=mode)
+    except PydanticUserError as exc:
+        unreadable = _unreadable_field(model, mode)
+        where = name if unreadable is None else f"{name}.{unreadable}"
+        if exc.code == "class-not-fully-defined":
+            reason = "holds a name that is not defined. Define the name"
+        else:
+            reason = (
+                "has a type that has no JSON Schema in pydantic. Give the field a "
+                "JSON type"
+            )
+        raise ContractError(
+            f"{where} {reason}, or pass {call_form} with a model that holds only "
+            f"wire fields."
+        ) from exc
     _, top = _resolve(schema, schema)
     if top.get("type") != "object":
         raise ContractError(
-            f"{name} has no JSON object schema. A tool argument must be an object. "
-            f"Pass {call_form} with a dataclass or a pydantic model."
+            f"{name} has no JSON object schema. A tool argument and a view must be "
+            f"objects. Pass {call_form} with a dataclass or a pydantic model."
         )
     for path, node in _walk(schema, schema):
         if path and _is_empty(node):
@@ -149,137 +190,174 @@ def _wire_schema[M](
             )
         if "properties" in node and "additionalProperties" not in node:
             node["additionalProperties"] = False
-    return schema
+    return adapter, schema
 
 
-def _build_adapter[M](model: type[M], call_form: str) -> TypeAdapter[M]:
-    try:
-        return TypeAdapter(model)
-    except PydanticSchemaGenerationError as exc:
-        name = getattr(model, "__name__", repr(model))
-        unreadable = _unreadable_field(model)
-        where = name if unreadable is None else f"{name}.{unreadable}"
-        reason = str(exc).split("\n", 1)[0]
-        raise ContractError(
-            f"{where} has a type that pydantic cannot read: {reason} Give the field "
-            f"a JSON type, or pass {call_form} with a model that holds only wire "
-            f"fields."
-        ) from exc
+def _untyped_serializers(core: object, path: str = "") -> Iterator[str]:
+    """The path of each custom serializer function in *core* with no return type.
 
-
-def _key_paths(schema: JsonObject) -> dict[str, set[str]]:
-    """The property keys of each object schema of *schema*, by path."""
-    found: dict[str, set[str]] = {}
-    for path, node in _walk(schema, schema):
-        properties = node.get("properties")
-        if isinstance(properties, dict):
-            found.setdefault(path, set()).update(properties)
-    return found
-
-
-def _custom_serializers(core: object, path: str = "") -> Iterator[tuple[str, str]]:
-    """The field path and the kind of each custom serializer function in *core*."""
+    pydantic gives such a serializer the validation schema of its value, so the
+    serialization schema does not state the dump.
+    """
     if isinstance(core, dict):
         serialization = core.get("serialization")
-        if isinstance(serialization, dict) and serialization.get("type") in (
-            "function-plain",
-            "function-wrap",
+        if (
+            isinstance(serialization, dict)
+            and serialization.get("type") in ("function-plain", "function-wrap")
+            and "return_schema" not in serialization
         ):
-            yield path, str(serialization["type"])
+            yield path
         for key, value in core.items():
             if key == "fields" and isinstance(value, dict):
                 for name, sub in value.items():
-                    yield from _custom_serializers(sub, f"{path}.{name}")
+                    yield from _untyped_serializers(sub, f"{path}.{name}")
             else:
-                yield from _custom_serializers(value, path)
-    elif isinstance(core, list | tuple):
+                yield from _untyped_serializers(value, path)
+    elif isinstance(core, list):
         for value in core:
-            yield from _custom_serializers(value, path)
+            yield from _untyped_serializers(value, path)
 
 
-def _require_echo_safe[M](
-    adapter: TypeAdapter[M], model: type[M], call_form: str
-) -> None:
-    """Refuse an input model whose dump can drop a key that its validation accepts.
-
-    The key check of `_parse` compares the input with the dump. So the dump must hold
-    each input key at the same path. A key that only the dump has, as for a
-    `computed_field`, is accepted. A custom serializer is refused, also one that
-    keeps each key, because the schema cannot show what it does.
-    """
-    name = getattr(model, "__name__", repr(model))
-    dumped = _key_paths(adapter.json_schema(mode="serialization"))
-    for path, keys in _key_paths(adapter.json_schema(mode="validation")).items():
-        for key in sorted(keys - dumped.get(path, set())):
-            raise ContractError(
-                f"{name}{path}.{key} is not a key of the dump of the model, so "
-                f"parse() would refuse a key that the schema names. A validation "
-                f"alias that differs from the serialization alias, exclude=True or "
-                f"a model serializer drops it. Remove the setting, or pass "
-                f"{call_form} with a model that dumps each input key."
-            )
-    for path, kind in _custom_serializers(adapter.core_schema):
+def _refuse_abstract(cls: type[object]) -> None:
+    if is_abstract_event(cls):
         raise ContractError(
-            f"{name}{path} has a custom serializer ({kind}), so its dump can "
-            f"differ from its input and parse() would refuse a key that the schema "
-            f"names. Remove the serializer, or pass {call_form} with a model that "
-            f"dumps each input key."
+            f"{_name(cls)} is abstract, so no event of this exact class can exist. "
+            f"Pass one of its concrete subclasses."
         )
 
 
-def _path(location: tuple[int | str, ...]) -> str:
+def _require_event(cls: type[object], call_form: str) -> None:
+    if not (isinstance(cls, type) and issubclass(cls, Event)):
+        raise ContractError(
+            f"{_name(cls)} is not an Event. Pass {call_form} with an event class."
+        )
+
+
+_HOLDERS = ("model", "dataclass", "typed-dict")
+_FIELD_LISTS = ("model-fields", "dataclass-args", "typed-dict")
+
+
+def _forbid_unknown_keys(core: object) -> None:
+    """Make each object of *core* that ignores an unknown key refuse it.
+
+    An object whose model allows extra keys keeps them. Reason: pydantic picks the
+    member of a union that holds the most fields. A member that ignores a key then
+    wins over a member that keeps it, and the key is lost with no error.
+    """
+    if isinstance(core, dict):
+        kind = core.get("type")
+        if kind in _FIELD_LISTS and core.get("extra_behavior") == "ignore":
+            core["extra_behavior"] = "forbid"
+        if kind in _HOLDERS and core.get("extra_behavior") is None:
+            config = core.setdefault("config", {})
+            if config.get("extra_fields_behavior") != "allow":
+                config["extra_fields_behavior"] = "forbid"
+        for value in core.values():
+            _forbid_unknown_keys(value)
+    elif isinstance(core, list):
+        for value in core:
+            _forbid_unknown_keys(value)
+
+
+def _path(location: _Location) -> str:
     return "$" + "".join(
         f"[{step}]" if isinstance(step, int) else f".{step}" for step in location
     )
 
 
-def _lost_keys(
-    sent: JsonValue, dumped: object, location: tuple[int | str, ...] = ()
-) -> Iterator[str]:
-    """The path of each key of *sent* that *dumped* does not hold at the same path."""
-    if isinstance(sent, dict) and isinstance(dumped, dict):
-        for key, value in sent.items():
-            if key in dumped:
-                yield from _lost_keys(value, dumped[key], (*location, key))
-            else:
-                yield _path((*location, key))
-    elif isinstance(sent, list) and isinstance(dumped, list):
-        for index, (item, kept) in enumerate(zip(sent, dumped, strict=False)):
-            yield from _lost_keys(item, kept, (*location, index))
+def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
+    """The location and the reason of each problem in one error of the schema.
 
-
-def _parse[M](adapter: TypeAdapter[M], arguments: JsonValue) -> M:
-    """Validate *arguments* as strict JSON, then refuse each key that was not kept.
-
-    pydantic drops an unknown key with no error in some models, for example a model
-    with a "before" validator. The dump of the value must hold each key of
-    *arguments* at the same path, or the key is refused. Below
-    `additionalProperties: true`, the model keeps each key, so none is refused.
+    The reason names no input value. For `anyOf` and `oneOf`, the problems come
+    from the one member whose type fits, if there is exactly one.
     """
-    try:
-        value = adapter.validate_json(json.dumps(arguments), strict=True)
-    except ValidationError as exc:
-        raise InvalidArgumentsError(
-            tuple(f"{_path(error['loc'])}: {error['msg']}" for error in exc.errors())
-        ) from None
-    dumped = adapter.dump_python(value, mode="json", by_alias=True)
-    lost = tuple(
-        f"{path}: the schema names no such key"
-        for path in _lost_keys(arguments, dumped)
-    )
-    if lost:
-        raise InvalidArgumentsError(lost)
-    return value
+    where = tuple(error.absolute_path)
+    if error.validator == "additionalProperties" and error.validator_value is False:
+        named = cast("dict[str, object]", error.schema).get("properties", {})
+        for key in cast("dict[str, object]", error.instance):
+            if key not in cast("dict[str, object]", named):
+                yield (*where, key), _UNKNOWN_KEY
+        return
+    if error.validator == "required":
+        for key in cast("list[str]", error.validator_value):
+            if key not in cast("dict[str, object]", error.instance):
+                yield (*where, key), "the schema requires this key"
+        return
+    if error.validator in ("anyOf", "oneOf") and error.context:
+        members: dict[object, list[SchemaError]] = {}
+        for sub in error.context:
+            members.setdefault(sub.schema_path[0], []).append(sub)
+        fitting = [
+            subs
+            for subs in members.values()
+            if not any(s.validator == "type" and not s.relative_path for s in subs)
+        ]
+        if len(fitting) == 1:
+            for sub in fitting[0]:
+                yield from _schema_problems(sub)
+            return
+    yield where, f"the value does not fit `{error.validator}` of the schema"
 
 
-def _input_contract[M](
-    model: type[M], call_form: str
-) -> tuple[TypeAdapter[M], JsonObject]:
-    """The adapter and the wire schema of an input model. Raises `ContractError`."""
-    adapter = _build_adapter(model, call_form)
-    schema = _wire_schema(adapter, model, call_form)
-    _require_echo_safe(adapter, model, call_form)
-    return adapter, schema
+@dataclass(frozen=True)
+class _Parser[M]:
+    """The strict parse of one input model: the schema first, then pydantic.
+
+    The schema judges the keys. pydantic judges the values. A problem that both
+    find gives one line: the line of the schema for an unknown key, else the line
+    of pydantic.
+    """
+
+    schema: JsonObject
+    schema_validator: Draft202012Validator
+    validator: SchemaValidator
+
+    @classmethod
+    def of(cls, model: type[M], call_form: str) -> _Parser[M]:
+        adapter, schema = _wire_schema(model, call_form, "validation")
+        core = copy.deepcopy(adapter.core_schema)
+        _forbid_unknown_keys(core)
+        return cls(schema, Draft202012Validator(schema), SchemaValidator(core))
+
+    def parse(self, arguments: JsonValue) -> M:
+        """The value of *arguments*. Raises `InvalidArgumentsError`."""
+        found = [
+            problem
+            for error in self.schema_validator.iter_errors(arguments)
+            for problem in _schema_problems(error)
+        ]
+        try:
+            value = cast(
+                "M", self.validator.validate_json(json.dumps(arguments), strict=True)
+            )
+            checked: list[tuple[_Location, str]] = []
+        except ValidationError as exc:
+            checked = [(tuple(e["loc"]), e["msg"]) for e in exc.errors()]
+        unknown = list(
+            dict.fromkeys(w for w, reason in found if reason == _UNKNOWN_KEY)
+        )
+        lines = [(where, _UNKNOWN_KEY) for where in unknown]
+        lines += [(where, reason) for where, reason in checked if where not in unknown]
+        lines += [
+            (where, reason)
+            for where, reason in found
+            if reason != _UNKNOWN_KEY
+            and not any(seen[: len(where)] == where for seen, _ in checked)
+        ]
+        if lines:
+            raise InvalidArgumentsError(
+                tuple(f"{_path(where)}: {reason}" for where, reason in lines)
+            )
+        return value
+
+
+def _built(event: object, contract: str) -> Event:
+    if not isinstance(event, Event):
+        raise TypeError(
+            f"The build of {contract} returned {type(event).__name__}, not an Event. "
+            f"Return an Event from build."
+        )
+    return event
 
 
 class EntryContract(Protocol):
@@ -323,38 +401,39 @@ class EventView(Protocol):
 
 @dataclass(frozen=True)
 class Entry[M]:
-    """How a tool argument becomes the seed event of a turn.
+    """How a tool argument becomes an event.
 
     `model` is the wire type. `build` gets the validated model, never a dict.
-    `__post_init__` builds the schema and calls `_require_echo_safe`, so a bad model
-    fails here.
+    `__post_init__` builds the schema, so a bad model fails here.
     """
 
     model: type[M]
     build: Callable[[M], Event]
-    _adapter: TypeAdapter[M] = field(init=False, repr=False, compare=False)
-    _schema: JsonObject = field(init=False, repr=False, compare=False)
+    _parser: _Parser[M] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        adapter, schema = _input_contract(self.model, "Entry(<model>, <build>)")
-        object.__setattr__(self, "_adapter", adapter)
-        object.__setattr__(self, "_schema", schema)
+        _refuse_abstract(self.model)
+        parser = _Parser.of(self.model, "Entry(<model>, <build>)")
+        object.__setattr__(self, "_parser", parser)
 
     @classmethod
     def of[E: Event](cls, event_type: type[E]) -> Entry[E]:
         """The event class is its own wire model. `build` returns its argument."""
+        _require_event(event_type, "Entry.of(<event class>)")
         return Entry(event_type, _same)
 
     def schema(self) -> JsonObject:
-        """The JSON Schema of the tool argument."""
-        return self._schema
+        """A copy of the JSON Schema of the tool argument."""
+        return copy.deepcopy(self._parser.schema)
 
     def parse(self, arguments: JsonValue) -> Event:
         """`build` of the strict parse of *arguments*.
 
         Raises `InvalidArgumentsError` when *arguments* do not fit the model.
+        Raises `TypeError` when `build` returns a value that is not an `Event`.
         """
-        return self.build(_parse(self._adapter, arguments))
+        built = self.build(self._parser.parse(arguments))
+        return _built(built, f"Entry({_name(self.model)})")
 
 
 def _same[E: Event](event: E) -> E:
@@ -365,11 +444,10 @@ def _same[E: Event](event: E) -> E:
 class View[E: Event, M]:
     """How an event of one exact class becomes wire data.
 
-    An event type with no view never leaves the server. A view of a class does not
-    cover a subclass: the dump of a subclass through the model of its base drops the
-    fields of the subclass.
-    `__post_init__` builds the schema, so a model with no JSON object schema fails
-    here. A view never parses, so a custom serializer is accepted.
+    A view of a class does not cover a subclass: the dump of a subclass through the
+    model of its base drops the fields of the subclass.
+    `__post_init__` checks the serialization schema of `model`, so a model whose
+    dump is not a JSON object fails here.
     """
 
     event_type: type[E]
@@ -379,8 +457,15 @@ class View[E: Event, M]:
 
     def __post_init__(self) -> None:
         call_form = "View(<event_type>, <model>, <render>)"
-        adapter = _build_adapter(self.model, call_form)
-        _wire_schema(adapter, self.model, call_form)
+        _require_event(self.event_type, call_form)
+        _refuse_abstract(self.event_type)
+        adapter, _ = _wire_schema(self.model, call_form, "serialization")
+        for path in _untyped_serializers(adapter.core_schema):
+            raise ContractError(
+                f"{_name(self.model)}{path} has a custom serializer with no return "
+                f"type, so the schema does not state its dump. Give the serializer "
+                f"a return type."
+            )
         object.__setattr__(self, "_adapter", adapter)
 
     @classmethod
@@ -390,7 +475,7 @@ class View[E: Event, M]:
 
     @property
     def exact_class(self) -> type[Event]:
-        """`event_type`, as the type that `EventView` names."""
+        """`event_type`, with no type parameter."""
         return self.event_type
 
     def dump(self, event: Event) -> JsonObject:
@@ -401,7 +486,7 @@ class View[E: Event, M]:
         if type(event) is not self.event_type:
             raise TypeError(
                 f"This view is for {self.event_type.__name__}, not for "
-                f"{type(event).__name__}. A view does not cover a subclass. "
+                f"{type(event).__name__}. A view is for one exact class only. "
                 f"Pass a View for {type(event).__name__}."
             )
         dumped: JsonObject = self._adapter.dump_python(self.render(event), mode="json")
@@ -412,27 +497,35 @@ class View[E: Event, M]:
 class Answer[Q: Interrupted, M]:
     """How a host answers an interrupt of one exact class.
 
-    `question_type` is that class. An answer for a class does not cover a subclass.
-    `build` gets the open question and the validated model. So an answer can hold
-    a field of its question, and an interrupt class that already has a per-instance
-    answer method is reused in one lambda.
-    `__post_init__` builds the schema and calls `_require_echo_safe`, so a bad model
-    fails here.
+    `question_type` is that class. It must be a subclass of `Interrupted`. An
+    answer for a class does not cover a subclass. `build` gets the open question
+    and the validated model. So an answer can hold a field of its question, and an
+    interrupt class that already has a per-instance answer method is reused in one
+    lambda.
+    `__post_init__` builds the schema, so a bad model fails here.
     """
 
     question_type: type[Q]
     model: type[M]
     build: Callable[[Q, M], Event]
     host_advice: HostAdvice = HostAdvice.ASK_PERSON
-    _adapter: TypeAdapter[M] = field(init=False, repr=False, compare=False)
-    _schema: JsonObject = field(init=False, repr=False, compare=False)
+    _parser: _Parser[M] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        adapter, schema = _input_contract(
-            self.model, "Answer(<question_type>, <model>, <build>)"
-        )
-        object.__setattr__(self, "_adapter", adapter)
-        object.__setattr__(self, "_schema", schema)
+        call_form = "Answer(<question_type>, <model>, <build>)"
+        question = self.question_type
+        if not (
+            isinstance(question, type)
+            and issubclass(question, Interrupted)
+            and question is not Interrupted
+        ):
+            raise ContractError(
+                f"The question type {_name(question)} must be a subclass of "
+                f"Interrupted. Pass {call_form} with the interrupt class first."
+            )
+        _refuse_abstract(question)
+        _refuse_abstract(self.model)
+        object.__setattr__(self, "_parser", _Parser.of(self.model, call_form))
 
     @classmethod
     def of[I: Interrupted, E: Event](
@@ -446,30 +539,33 @@ class Answer[Q: Interrupted, M]:
 
         `build` returns the answer and ignores the question.
         """
+        _require_event(answer_type, "Answer.of(<question_type>, <answer class>)")
         return Answer(question_type, answer_type, _answer_itself, host_advice)
 
     @property
     def exact_class(self) -> type[Interrupted]:
-        """`question_type`, as the type that `AnswerContract` names."""
+        """`question_type`, with no type parameter."""
         return self.question_type
 
     def schema(self) -> JsonObject:
-        """The JSON Schema of the answer argument."""
-        return self._schema
+        """A copy of the JSON Schema of the answer argument."""
+        return copy.deepcopy(self._parser.schema)
 
     def parse(self, question: Interrupted, arguments: JsonValue) -> Event:
         """`build` of *question* and the strict parse of *arguments*.
 
-        Raises `TypeError` when *question* is not of the exact class `question_type`.
+        Raises `TypeError` when *question* is not of the exact class `question_type`,
+        or when `build` returns a value that is not an `Event`.
         Raises `InvalidArgumentsError` when *arguments* do not fit the model.
         """
         if type(question) is not self.question_type:
             raise TypeError(
                 f"This answer is for {self.question_type.__name__}, not for "
-                f"{type(question).__name__}. An answer does not cover a subclass. "
+                f"{type(question).__name__}. An answer is for one exact class only. "
                 f"Pass an Answer for {type(question).__name__}."
             )
-        return self.build(question, _parse(self._adapter, arguments))
+        built = self.build(question, self._parser.parse(arguments))
+        return _built(built, f"Answer({self.question_type.__name__})")
 
 
 def _answer_itself[E: Event](question: Interrupted, answer: E) -> E:

@@ -1,6 +1,6 @@
-# MCP Adapter
+# MCP Wire Contracts
 
-`langgraph_events.mcp` is for a [Model Context Protocol](https://modelcontextprotocol.io) server that runs an `EventGraph`. A host model sends JSON tool arguments. The package turns them into events, and turns events into JSON.
+`langgraph_events.mcp` holds the wire contracts for a [Model Context Protocol](https://modelcontextprotocol.io) server. A contract turns JSON tool arguments into an event, or an event into JSON. The adapter that serves these contracts as MCP tools is not part of this release yet.
 
 ## Install
 
@@ -8,17 +8,21 @@
 pip install "langgraph-events[mcp]"
 ```
 
-The extra needs `langgraph>=1.2.20`. An import of `langgraph_events.mcp` without the extra raises `ModuleNotFoundError` that names this command.
+The extra installs `pydantic` and `jsonschema`. An import of `langgraph_events.mcp` without the extra raises `ModuleNotFoundError` that names this command.
 
 ## Contracts
 
-A contract states how one exact class goes on the wire. `pydantic` derives the JSON Schema of each contract, validates each argument and dumps each event. Each contract is for one exact class. It does not cover a subclass.
+A contract states how one exact class goes on the wire. `pydantic` derives the JSON Schema of each contract, validates each argument and dumps each event.
 
 | Contract | Direction | What it holds |
 |---|---|---|
-| `Entry(model, build)` | JSON to the seed event of a turn | The wire model, and `build(model) -> Event` |
+| `Entry(model, build)` | JSON to an event | The wire model, and `build(model) -> Event` |
 | `Answer(question_type, model, build)` | JSON to the answer of one `Interrupted` class | The interrupt class, the wire model, and `build(question, model) -> Event` |
 | `View(event_type, model, render)` | One event class to JSON | The event class, the wire model, and `render(event) -> model` |
+
+`Entry` and `Answer` have `schema()`. It returns a copy of the JSON Schema of the argument. `View` has no `schema()`.
+
+`Answer` and `View` are each for one exact class. They do not cover a subclass. `exact_class` gives that class with no type parameter: `question_type` of an `Answer`, `event_type` of a `View`.
 
 ### Entry
 
@@ -62,6 +66,8 @@ class ReviewRequest(BaseModel):
 entry = Entry(ReviewRequest, lambda m: NoteAdded(note=HumanMessage(m.text)))
 ```
 
+`parse()` raises `TypeError` when `build` returns a value that is not an `Event`. The message names the contract.
+
 ### Answer
 
 `Answer.of(InterruptClass, EventClass)` uses the answer event as the wire model. `build` returns the answer and ignores the question. With an explicit model, `build` gets the open question and the validated model:
@@ -98,7 +104,7 @@ verdict = Answer(
 
 `Answer.parse(question, arguments)` raises `TypeError` when the question is not of the exact class `question_type`.
 
-`host_advice` selects the instruction that a host gets for a question. `HostAdvice.ASK_PERSON` is the default: the host must show the question to the person. `HostAdvice.HOST_CAN_DECIDE` lets the host answer with no person. It is advice. The library cannot check who decided an answer.
+`host_advice` holds the advice of the contract on who answers the question. `HostAdvice.ASK_PERSON` is the default: a person answers. `HostAdvice.HOST_CAN_DECIDE` means that the host can answer with no person. The library cannot check who decided an answer.
 
 ### View
 
@@ -128,28 +134,40 @@ View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.title))
 
 `View.dump(event)` raises `TypeError` when the event is not of the exact class `event_type`. The dump of a subclass through the model of its base drops the fields of the subclass.
 
+A view only dumps, so it checks the serialization schema of its model. A custom serializer is accepted when it has a return type.
+
+### Classes that a contract refuses
+
+A contract raises `ContractError` when it is built in these cases:
+
+- `Entry.of`, `Answer.of` or `View` gets a class that is not an `Event`.
+- An event class is abstract, for example `RunPaused`. No event of that exact class can exist.
+- The question type of an `Answer` is not a subclass of `Interrupted`, or is `Interrupted` itself.
+
+A contract accepts each concrete event class that `invoke()` and `resume()` accept. For example, the event of an `Entry` can be an `Interrupted` subclass.
+
 ### Field types
 
 A field type that pydantic can read is accepted, a message class too. A contract raises `ContractError` when it is built in these cases:
 
-- pydantic cannot make the schema, for example for a field of an arbitrary class.
-- The schema of the model is not an object, for example for `int`.
+- pydantic has no JSON Schema for a field type, for example for a callable or for a field of an arbitrary class. The message names the field.
+- A field type holds a name that is not defined.
+- The schema of the model is not an object, for example for `int`. For a view, this is the schema of the dump.
 - A field has an empty schema, as for `Any` or `object`.
+- A custom serializer of a view model has no return type.
 
 ### Strict validation
 
-`parse()` validates strict JSON. The string `"yes"` is not a `bool`, and `"3"` is not an `int`. A list is accepted for a `tuple`, and a string for an enum, a `Literal` or a `datetime`. `parse()` raises `InvalidArgumentsError`. Its `errors` hold one line per problem: the path, for example `$.sections[0].heading`, and the reason.
+`parse()` first validates the arguments against the JSON Schema that `schema()` returns. Then pydantic validates them as strict JSON. The string `"yes"` is not a `bool`, and `"3"` is not an `int`. A list is accepted for a `tuple`. A string is accepted for a `Literal`, a `datetime`, and an enum whose values are strings.
+
+`parse()` raises `InvalidArgumentsError`. Its `errors` hold one line per problem: the path, for example `$.sections[0].heading`, and the reason. One call reports each problem that it finds, unknown keys and wrong types together. A rule of the schema that pydantic does not check also gives a line, for example the unique items of a `frozenset`.
+
+A `ValueError` from a validator or from `__post_init__` becomes a line of `InvalidArgumentsError`. A `TypeError` from the constructor is raised as is, because `parse()` cannot tell it apart from a bug in the constructor. To refuse a value in a constructor, raise `ValueError`.
 
 ### Unknown keys
 
 `parse()` refuses a key that the schema does not name. The schema states this rule: each object schema with properties gets `additionalProperties: false`. A class that allows extra keys, for example a message class, keeps `additionalProperties: true` in its schema and accepts them.
 
-`parse()` finds an unknown key when it compares the arguments with the dump of the validated value. So `Entry` and `Answer` raise `ContractError` when the dump of the model can drop an input key:
+The schema is the only rule for keys. So a field with a validation alias takes the alias as its key, and a `computed_field` key that a host sends is refused. In a union, pydantic does not pick a member that ignores a key of the object.
 
-- A field whose validation alias differs from its serialization alias.
-- A field with `Field(exclude=True)`.
-- A custom serializer, for example `field_serializer` or `model_serializer`. A serializer that keeps each key is refused too.
-
-A `computed_field` is accepted, because it only adds a key to the dump. A `View` never parses, so it accepts a custom serializer.
-
-The schema does not state the other rules of a model. A field validator, a `"before"` validator or a custom `__init__` can refuse or drop a value that the schema allows.
+The schema does not state the other rules of a model. A field validator, a `"before"` validator or a custom `__init__` can refuse a value that the schema allows.

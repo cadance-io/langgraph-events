@@ -1,32 +1,28 @@
-"""MCP adapter layer for langgraph-events."""
+"""Wire contracts for a Model Context Protocol server of langgraph-events."""
+
+_EXTRA_MODULES = frozenset({"jsonschema", "pydantic"})
 
 try:
-    import fastmcp  # noqa: F401
+    from langgraph_events.mcp._contract import (
+        Answer,
+        ContractError,
+        Entry,
+        HostAdvice,
+        InvalidArgumentsError,
+        View,
+    )
 except ModuleNotFoundError as exc:
+    if exc.name not in _EXTRA_MODULES:
+        raise
     raise ModuleNotFoundError(
-        "langgraph_events.mcp needs the 'mcp' extra. "
+        f"langgraph_events.mcp needs the 'mcp' extra: {exc.name} is missing. "
         "Run: pip install 'langgraph-events[mcp]'"
     ) from exc
 
-from langgraph_events.mcp._contract import (
-    Answer,
-    AnswerContract,
-    ContractError,
-    Entry,
-    EntryContract,
-    EventView,
-    HostAdvice,
-    InvalidArgumentsError,
-    View,
-)
-
 __all__ = [
     "Answer",
-    "AnswerContract",
     "ContractError",
     "Entry",
-    "EntryContract",
-    "EventView",
     "HostAdvice",
     "InvalidArgumentsError",
     "View",

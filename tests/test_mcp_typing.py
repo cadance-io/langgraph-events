@@ -8,16 +8,17 @@ below proves that mypy rejects that call.
 """
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from langgraph_events import Event, IntegrationEvent, Interrupted
-from langgraph_events.mcp import (
-    Answer,
-    AnswerContract,
-    Entry,
-    EntryContract,
-    EventView,
-    View,
-)
+from langgraph_events.mcp import Answer, Entry, View
+
+if TYPE_CHECKING:
+    from langgraph_events.mcp._contract import (
+        AnswerContract,
+        EntryContract,
+        EventView,
+    )
 
 
 class StartReview(IntegrationEvent):

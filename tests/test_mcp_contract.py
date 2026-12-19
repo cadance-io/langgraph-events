@@ -2,14 +2,24 @@
 
 import subprocess
 import sys
-from dataclasses import dataclass
+import uuid
+from collections.abc import Callable  # noqa: TC003 - pydantic reads it at runtime
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import pytest
 from langchain_core.messages import HumanMessage
-from pydantic import BaseModel, Field, computed_field, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_serializer,
+    model_serializer,
+    model_validator,
+)
 
-from langgraph_events import IntegrationEvent, Interrupted
+from langgraph_events import IntegrationEvent, Interrupted, RunPaused
 from langgraph_events.mcp import (
     Answer,
     ContractError,
@@ -80,13 +90,8 @@ class ReviewRequest(BaseModel):
     text: str
 
 
-class SplitAlias(BaseModel):
+class InputAlias(BaseModel):
     x: int = Field(validation_alias="in_name", serialization_alias="out_name")
-
-
-class Excluded(BaseModel):
-    note: str = Field(default="", exclude=True)
-    v: int = 0
 
 
 class Ser(BaseModel):
@@ -95,10 +100,6 @@ class Ser(BaseModel):
     @field_serializer("when")
     def wrap(self, when: dict[str, int]) -> dict[str, dict[str, int]]:
         return {"wrapped": when}
-
-
-class NestedSer(BaseModel):
-    inner: Ser
 
 
 class Computed(BaseModel):
@@ -131,6 +132,10 @@ def _draft(model: object) -> DraftWritten:
     return DraftWritten(title=type(model).__name__)
 
 
+def _same_event(event: RunPaused) -> RunPaused:
+    return event
+
+
 class Clock:
     pass
 
@@ -141,6 +146,69 @@ class ScheduledReview(IntegrationEvent):
 
 class LooseReview(IntegrationEvent):
     blob: Any = None
+
+
+class HookedReview(IntegrationEvent):
+    hook: Callable[[int], int] | None = None
+
+
+class ClockHolder(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    clock: Clock
+
+
+class ClockCard(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    clock: Clock
+
+    @field_serializer("clock")
+    def show(self, clock: Clock) -> str:
+        return type(clock).__name__
+
+
+class Summary(BaseModel):
+    text: str
+
+    @model_serializer
+    def flat(self) -> str:
+        return self.text
+
+
+class LooseCard(BaseModel):
+    count: int
+
+    @field_serializer("count")
+    def spell(self, count: int):  # type: ignore[no-untyped-def]
+        return str(count)
+
+
+@dataclass(frozen=True)
+class Pending:
+    later: Undefined  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclass(frozen=True)
+class Box:
+    a: int
+
+
+class Tally(IntegrationEvent):
+    by_id: dict[uuid.UUID, int] = field(default_factory=dict)
+    by_weight: dict[float, int] = field(default_factory=dict)
+    by_rank: dict[int, int] = field(default_factory=dict)
+    shape: Box | dict[str, int] = field(default_factory=dict)
+    labels: dict[str, Section] = field(default_factory=dict)
+    seats: frozenset[int] = frozenset()
+
+
+class Bounded(IntegrationEvent):
+    n: int = 0
+
+    def __post_init__(self) -> None:
+        if self.n < 0:
+            raise ValueError("n must not be negative")
+        if self.n > 9:
+            raise TypeError("n is too large")
 
 
 def _schema_of_def(schema: dict[str, Any], name: str) -> dict[str, Any]:
@@ -189,6 +257,30 @@ def describe_entry():
             def it_raises_contract_error():
                 with pytest.raises(ContractError, match=r"LooseReview\.blob"):
                     Entry.of(LooseReview)
+
+        def when_a_field_is_a_callable():
+            def it_raises_contract_error_that_names_the_field():
+                with pytest.raises(ContractError, match=r"HookedReview\.hook"):
+                    Entry.of(HookedReview)
+
+        def when_the_class_is_abstract():
+            def it_raises_contract_error():
+                with pytest.raises(ContractError, match=r"RunPaused is abstract"):
+                    Entry.of(RunPaused)
+
+        def when_the_class_is_not_an_event():
+            def it_raises_contract_error():
+                with pytest.raises(ContractError, match=r"Section is not an Event"):
+                    Entry.of(Section)  # type: ignore[type-var]
+
+    def describe_schema():
+        def when_the_caller_changes_the_returned_schema():
+            def it_keeps_the_schema_of_the_contract():
+                entry = Entry.of(StartReview)
+
+                entry.schema()["properties"].clear()
+
+                assert set(entry.schema()["properties"]) == {"title", "priority"}
 
     def describe_parse():
         def when_the_arguments_fit():
@@ -252,6 +344,53 @@ def describe_entry():
                         "$.note.mood: the schema names no such key",
                     )
 
+            def when_it_is_in_a_list_item():
+                def it_raises_invalid_arguments_error_that_names_the_path():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry.of(OutlineSubmitted).parse(
+                            {
+                                "sections": [
+                                    {"heading": "Intro"},
+                                    {"heading": "B", "x": 1},
+                                ]
+                            }
+                        )
+
+                    assert caught.value.errors == (
+                        "$.sections[1].x: the schema names no such key",
+                    )
+
+            def when_it_is_in_a_dict_value():
+                def it_raises_invalid_arguments_error_that_names_the_path():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry.of(Tally).parse(
+                            {"labels": {"intro": {"heading": "I", "level": 2}}}
+                        )
+
+                    assert caught.value.errors == (
+                        "$.labels.intro.level: the schema names no such key",
+                    )
+
+            def when_it_is_a_computed_field():
+                def it_raises_invalid_arguments_error():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(Computed, _draft).parse({"a": 2, "double": 4})
+
+                    assert caught.value.errors == (
+                        "$.double: the schema names no such key",
+                    )
+
+            def when_a_value_also_has_the_wrong_type():
+                def it_gives_one_line_per_problem():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry.of(StartReview).parse({"title": 1, "a": 1, "b": 2})
+
+                    assert sorted(caught.value.errors) == [
+                        "$.a: the schema names no such key",
+                        "$.b: the schema names no such key",
+                        "$.title: Input should be a valid string",
+                    ]
+
             def when_it_is_in_a_model_that_allows_extra_keys():
                 def it_builds_the_event():
                     event = Entry.of(NoteAdded).parse(
@@ -260,6 +399,65 @@ def describe_entry():
 
                     assert isinstance(event, NoteAdded)
                     assert event.note.content == "hi"
+
+        def when_a_dict_key_is_a_uuid_in_upper_case():
+            def it_builds_the_event():
+                key = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
+
+                event = Entry.of(Tally).parse({"by_id": {key: 1}})
+
+                assert event == Tally(by_id={uuid.UUID(key): 1})
+
+        def when_a_dict_key_is_a_number_in_another_form():
+            def it_builds_the_event():
+                event = Entry.of(Tally).parse(
+                    {"by_weight": {"1": 1}, "by_rank": {"01": 2}}
+                )
+
+                assert event == Tally(by_weight={1.0: 1}, by_rank={1: 2})
+
+        def when_a_union_holds_a_dataclass_and_a_dict():
+            def when_the_object_has_a_key_that_the_dataclass_does_not_name():
+                def it_builds_the_dict():
+                    event = Entry.of(Tally).parse({"shape": {"a": 1, "b": 2}})
+
+                    assert event == Tally(shape={"a": 1, "b": 2})
+
+            def when_the_object_fits_the_dataclass():
+                def it_builds_the_dataclass():
+                    event = Entry.of(Tally).parse({"shape": {"a": 1}})
+
+                    assert event == Tally(shape=Box(a=1))
+
+        def when_a_value_breaks_a_schema_rule_that_pydantic_does_not_check():
+            def it_raises_invalid_arguments_error_that_names_the_rule():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry.of(Tally).parse({"seats": [1, 1]})
+
+                assert caught.value.errors == (
+                    "$.seats: the value does not fit `uniqueItems` of the schema",
+                )
+
+        def when_the_constructor_raises_value_error():
+            def it_raises_invalid_arguments_error():
+                with pytest.raises(
+                    InvalidArgumentsError, match=r"must not be negative"
+                ):
+                    Entry.of(Bounded).parse({"n": -1})
+
+        def when_the_constructor_raises_type_error():
+            def it_raises_the_type_error_as_is():
+                with pytest.raises(TypeError, match=r"n is too large"):
+                    Entry.of(Bounded).parse({"n": 10})
+
+        def when_build_returns_no_event():
+            def it_raises_type_error_that_names_the_contract():
+                entry = Entry(ReviewRequest, lambda m: m.text)  # type: ignore[arg-type,return-value]
+
+                with pytest.raises(
+                    TypeError, match=r"build of Entry\(ReviewRequest\) returned str"
+                ):
+                    entry.parse({"text": "Q3"})
 
         def when_a_key_is_missing():
             def it_raises_invalid_arguments_error():
@@ -298,20 +496,39 @@ def describe_entry():
                 with pytest.raises(ContractError, match=r"int has no JSON object"):
                     Entry(int, lambda n: DraftWritten(title=str(n)))
 
-        def when_a_field_has_a_validation_alias_that_differs_from_its_serialization_alias():  # noqa: E501
-            def it_raises_contract_error_that_names_the_field():
-                with pytest.raises(ContractError, match=r"SplitAlias\.in_name"):
-                    Entry(SplitAlias, _draft)
+        def when_a_field_has_a_validation_alias():
+            def it_parses_the_key_that_the_schema_names():
+                entry = Entry(InputAlias, _draft)
 
-        def when_a_field_is_excluded_from_the_dump():
-            def it_raises_contract_error_that_names_the_field():
-                with pytest.raises(ContractError, match=r"Excluded\.note"):
-                    Entry(Excluded, _draft)
+                assert set(entry.schema()["properties"]) == {"in_name"}
+                assert entry.parse({"in_name": 1}) == DraftWritten(title="InputAlias")
 
         def when_a_field_has_a_custom_serializer():
+            def it_builds_the_contract():
+                entry = Entry(Ser, _draft)
+
+                assert entry.parse({"when": {"a": 1}}) == DraftWritten(title="Ser")
+
+        def when_a_field_has_an_arbitrary_class_that_the_model_allows():
             def it_raises_contract_error_that_names_the_field():
-                with pytest.raises(ContractError, match=r"NestedSer\.inner\.when"):
-                    Entry(NestedSer, _draft)
+                with pytest.raises(
+                    ContractError, match=r"ClockHolder\.clock"
+                ) as caught:
+                    Entry(ClockHolder, _draft)
+
+                assert "arbitrary_types_allowed" not in str(caught.value)
+
+        def when_a_field_names_an_undefined_type():
+            def it_raises_contract_error_that_names_the_field():
+                with pytest.raises(
+                    ContractError, match=r"Pending\.later .*not defined"
+                ):
+                    Entry(Pending, _draft)
+
+        def when_the_model_is_an_abstract_event():
+            def it_raises_contract_error():
+                with pytest.raises(ContractError, match=r"RunPaused is abstract"):
+                    Entry(RunPaused, _same_event)
 
         def when_the_model_has_a_computed_field():
             def it_builds_the_contract():
@@ -331,6 +548,26 @@ def describe_answer():
             answer = Answer.of(ApprovalRequested, ApprovalSubmitted)
 
             assert answer.exact_class is ApprovalRequested
+
+        @pytest.mark.parametrize(
+            ("question_type", "answer_type"),
+            [
+                pytest.param(StartReview, ApprovalSubmitted, id="not-an-interrupt"),
+                pytest.param(Interrupted, ApprovalSubmitted, id="the-base-class"),
+                pytest.param(ApprovalSubmitted, ApprovalRequested, id="swapped"),
+            ],
+        )
+        def it_refuses_a_question_type_that_is_no_interrupt_subclass(
+            question_type: type[Any], answer_type: type[Any]
+        ):
+            with pytest.raises(
+                ContractError, match=r"must be a subclass of Interrupted"
+            ):
+                Answer.of(question_type, answer_type)
+
+        def it_refuses_an_abstract_answer_class():
+            with pytest.raises(ContractError, match=r"RunPaused is abstract"):
+                Answer.of(ApprovalRequested, RunPaused)
 
     def describe_schema():
         def when_one_event_class_answers_two_interrupt_classes():
@@ -377,6 +614,13 @@ def describe_answer():
                 ):
                     answer.parse(UrgentApprovalRequested(), {"approved": True})
 
+        def when_the_question_is_of_another_class():
+            def it_raises_type_error_that_names_the_exact_class_rule():
+                answer = Answer.of(ApprovalRequested, ApprovalSubmitted)
+
+                with pytest.raises(TypeError, match=r"one exact class only"):
+                    answer.parse(EditRequested(), {"approved": True})
+
 
 def describe_view():
     def describe_of():
@@ -402,6 +646,39 @@ def describe_view():
             ):
                 view.dump(FinalDraftWritten(title="Q3 plan"))
 
+    def when_the_event_is_of_another_class():
+        def it_raises_type_error_that_names_the_exact_class_rule():
+            view = View.of(DraftWritten)
+
+            with pytest.raises(TypeError, match=r"one exact class only"):
+                view.dump(StartReview(title="Q3 plan"))
+
+    def when_the_event_type_is_abstract():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"RunPaused is abstract"):
+                View.of(RunPaused)
+
+    def when_the_event_type_is_not_an_event():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"Section is not an Event"):
+                View.of(Section)  # type: ignore[type-var]
+
+    def when_the_dump_of_the_model_is_not_an_object():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"Summary has no JSON object"):
+                View(DraftWritten, Summary, lambda e: Summary(text=e.title))
+
+    def when_a_serializer_has_no_return_type():
+        def it_raises_contract_error_that_names_the_field():
+            with pytest.raises(ContractError, match=r"LooseCard\.count has a custom"):
+                View(DraftWritten, LooseCard, lambda e: LooseCard(count=1))
+
+    def when_only_the_serializer_gives_a_field_a_json_type():
+        def it_dumps_the_serialized_field():
+            view = View(DraftWritten, ClockCard, lambda e: ClockCard(clock=Clock()))
+
+            assert view.dump(DraftWritten(title="Q3 plan")) == {"clock": "Clock"}
+
     def when_the_model_has_a_custom_serializer():
         def it_builds_the_view():
             view = View(
@@ -412,10 +689,11 @@ def describe_view():
 
 
 def describe_import_guard():
-    def when_fastmcp_is_missing():
+    def when_jsonschema_is_missing():
         def it_names_the_install_command(monkeypatch: pytest.MonkeyPatch):
-            monkeypatch.setitem(sys.modules, "fastmcp", None)
+            monkeypatch.setitem(sys.modules, "jsonschema", None)
             monkeypatch.delitem(sys.modules, "langgraph_events.mcp")
+            monkeypatch.delitem(sys.modules, "langgraph_events.mcp._contract")
 
             with pytest.raises(
                 ModuleNotFoundError,
@@ -425,7 +703,7 @@ def describe_import_guard():
 
         def it_still_imports_langgraph_events():
             code = (
-                "import sys; sys.modules['fastmcp'] = None; "
+                "import sys; sys.modules['jsonschema'] = None; "
                 "import langgraph_events; "
                 "print('langgraph_events.mcp' in sys.modules)"
             )
@@ -437,3 +715,20 @@ def describe_import_guard():
             )
 
             assert result.stdout.strip() == "False"
+
+    def when_a_dependency_of_jsonschema_is_missing():
+        def it_raises_the_error_of_that_dependency():
+            code = (
+                "import sys; sys.modules['referencing'] = None; "
+                "import langgraph_events.mcp"
+            )
+            result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            assert "ModuleNotFoundError" in result.stderr
+            assert "'referencing'" in result.stderr
+            assert "pip install" not in result.stderr
