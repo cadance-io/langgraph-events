@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import logging
 import sys
 import threading
 import time
@@ -25,6 +26,8 @@ from conftest import (
     ReviewApproved,
     Started,
     count_to_twenty,
+    forget_logged_langgraph_classes,
+    mark_langgraph_classes_as_logged,
     to_processed,
 )
 from langchain_core.messages import (
@@ -1319,9 +1322,9 @@ def describe_EventGraph():
                 assert state.interrupted == SecondQuestion(draft="second")
 
         def when_a_stored_event_class_no_longer_imports():
-            # LangGraph's default serde wrote the event. The test deletes its
-            # class from this module, then restores it under its stored module
-            # and name.
+            # LangGraph's default serde wrote the event, unless a test gives the
+            # saver another serde. The test deletes its class from this module,
+            # then restores it under its stored module and name.
             restored = _Vanishing
 
             def _deleted(monkeypatch, thread_id, saver):
@@ -1383,30 +1386,134 @@ def describe_EventGraph():
 
                     assert _events(saver, config)[1] == restored(note="kept")
 
+            def when_the_thread_is_read():
+                def _log(monkeypatch, caplog, thread_id):
+                    saver = MemorySaver()
+                    config = _deleted(monkeypatch, thread_id, saver)
+                    forget_logged_langgraph_classes(monkeypatch)
+                    caplog.set_level(logging.WARNING)
+                    _events(saver, config)
+                    return caplog.text
+
+                def it_logs_that_it_deserializes_an_unregistered_type(
+                    monkeypatch, caplog
+                ):
+                    log = _log(monkeypatch, caplog, "gone-logged")
+
+                    assert (
+                        f"Deserializing unregistered type {__name__}._Vanishing"
+                        " from checkpoint." in log
+                    )
+
+                def when_langgraph_logged_1000_other_classes_in_the_process():
+                    def it_logs_neither_line(monkeypatch, caplog):
+                        saver = MemorySaver()
+                        config = _deleted(monkeypatch, "gone-cap", saver)
+                        mark_langgraph_classes_as_logged(monkeypatch, 1000)
+                        caplog.set_level(logging.WARNING)
+
+                        _events(saver, config)
+
+                        assert "_Vanishing" not in caplog.text
+
+                def when_langgraph_checkpoint_is_older_than_4_3_0():
+                    @pytest.mark.skipif(
+                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint 4.3.0 or newer logs it",
+                    )
+                    def it_logs_no_line_that_it_could_not_reconstruct_the_class(
+                        monkeypatch, caplog
+                    ):
+                        log = _log(monkeypatch, caplog, "gone-logged-old")
+
+                        assert "Could not reconstruct" not in log
+
+                def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                    @pytest.mark.skipif(
+                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                        reason="langgraph-checkpoint older than 4.3.0 logs no line",
+                    )
+                    def it_logs_that_it_could_not_reconstruct_the_class(
+                        monkeypatch, caplog
+                    ):
+                        log = _log(monkeypatch, caplog, "gone-logged-new")
+
+                        assert (
+                            f"Could not reconstruct {__name__}._Vanishing from"
+                            " checkpoint (AttributeError); returning its serialized"
+                            " data instead." in log
+                        )
+
             def when_the_graph_has_a_NamespaceAwareSerde():
-                def it_raises_cannot_revive_on_the_next_run(monkeypatch):
-                    saver = MemorySaver(serde=NamespaceAwareSerde())
-                    config = _deleted(monkeypatch, "gone-strict", saver)
+                def when_the_NamespaceAwareSerde_wrote_the_entry():
+                    def it_raises_cannot_revive_on_the_next_run(monkeypatch):
+                        saver = MemorySaver(serde=NamespaceAwareSerde())
+                        config = _deleted(monkeypatch, "gone-strict", saver)
 
-                    with pytest.raises(ValueError, match="Cannot revive"):
+                        with pytest.raises(ValueError, match="Cannot revive"):
+                            EventGraph([_echo], checkpointer=saver).invoke(
+                                Started(data="again"), config=config
+                            )
+
+                    def it_keeps_the_stored_event_for_a_restore(monkeypatch):
+                        saver = MemorySaver(serde=NamespaceAwareSerde())
+                        config = _deleted(monkeypatch, "gone-strict-kept", saver)
+                        with pytest.raises(ValueError, match="Cannot revive"):
+                            EventGraph([_echo], checkpointer=saver).invoke(
+                                Started(data="again"), config=config
+                            )
+
+                        _restore(monkeypatch)
+
+                        assert _events(saver, config) == [
+                            Started(data="kept"),
+                            restored(note="kept"),
+                        ]
+
+                def when_the_default_serde_wrote_the_entry():
+                    def _events_after_a_run_and_the_restore(monkeypatch, thread_id):
+                        saver = MemorySaver()
+                        config = _deleted(monkeypatch, thread_id, saver)
+                        saver.serde = NamespaceAwareSerde()
                         EventGraph([_echo], checkpointer=saver).invoke(
                             Started(data="again"), config=config
                         )
+                        _restore(monkeypatch)
+                        return _events(saver, config)
 
-                def it_keeps_the_stored_event_for_a_restore(monkeypatch):
-                    saver = MemorySaver(serde=NamespaceAwareSerde())
-                    config = _deleted(monkeypatch, "gone-strict-kept", saver)
-                    with pytest.raises(ValueError, match="Cannot revive"):
-                        EventGraph([_echo], checkpointer=saver).invoke(
-                            Started(data="again"), config=config
+                    def when_langgraph_checkpoint_is_older_than_4_3_0():
+                        @pytest.mark.skipif(
+                            A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                            reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
                         )
+                        def it_runs_and_stores_the_entry_as_None(monkeypatch):
+                            events = _events_after_a_run_and_the_restore(
+                                monkeypatch, "gone-default-old"
+                            )
 
-                    _restore(monkeypatch)
+                            assert events == [
+                                Started(data="kept"),
+                                None,
+                                Started(data="again"),
+                                Ended(result="again"),
+                            ]
 
-                    assert _events(saver, config) == [
-                        Started(data="kept"),
-                        restored(note="kept"),
-                    ]
+                    def when_langgraph_checkpoint_is_4_3_0_or_newer():
+                        @pytest.mark.skipif(
+                            not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
+                            reason="langgraph-checkpoint older than 4.3.0 returns None",
+                        )
+                        def it_runs_and_stores_the_entry_as_a_dict(monkeypatch):
+                            events = _events_after_a_run_and_the_restore(
+                                monkeypatch, "gone-default-new"
+                            )
+
+                            assert events == [
+                                Started(data="kept"),
+                                {"note": "kept"},
+                                Started(data="again"),
+                                Ended(result="again"),
+                            ]
 
     def describe_field_matchers():
 
