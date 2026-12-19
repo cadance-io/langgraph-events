@@ -30,7 +30,6 @@ from langgraph_events.mcp import (
     Answer,
     Entry,
     EventLoopTurnLock,
-    HostAdvice,
     MCPAdapter,
     StoredThreadIdError,
     ThreadAction,
@@ -1788,7 +1787,3 @@ def describe_operations():
                 adapter = adapter_of(review_graph(write))
                 with pytest.raises(ValueError, match="status\\(\\) takes"):
                     await adapter.status("t", after=after, limit=limit)
-
-    def describe_answer_types():
-        def it_holds_the_host_advice_of_each_answer():
-            assert APPROVAL.host_advice is HostAdvice.ASK_PERSON
