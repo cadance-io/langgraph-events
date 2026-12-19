@@ -11,9 +11,16 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 
 from langgraph_events import Event, Interrupted
 from langgraph_events._event import is_abstract_event
+from langgraph_events.mcp._schema_rules import (
+    InputSchemaGenerator,
+    JsonObject,
+    JsonValue,
+    first_problem,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -22,24 +29,17 @@ if TYPE_CHECKING:
         ValidationError as SchemaError,
     )
 
-type JsonValue = (
-    None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
-)
-type JsonObject = dict[str, JsonValue]
 type _Location = tuple[int | str, ...]
 type _Mode = Literal["validation", "serialization"]
-
-_ANNOTATION_KEYWORDS = frozenset(
-    {"title", "description", "default", "examples", "deprecated", "$comment"}
-)
 
 
 class ContractError(TypeError):
     """A contract cannot be built. Raised when the contract is built.
 
-    Example: "StartReview.blob has no JSON type: its schema is empty, as for `Any`
-    or `object`. Give the field a type, or pass Entry(<model>, <build>) with a model
-    that holds only wire fields."
+    Example: "StartReview.by_id has a dict key of the type `uuid`. pydantic can
+    parse two input keys to one key, so a value is lost. Use `str`, a `Literal` of
+    strings or an enum of strings as the key type, and convert the key in build, or
+    pass Entry(<model>, <build>) with a model that holds only wire fields."
     """
 
 
@@ -86,48 +86,6 @@ def _resolve(node: JsonObject, root: JsonObject) -> tuple[str | None, JsonObject
     return name, cast("JsonObject", definitions[name])
 
 
-def _children(node: JsonObject) -> Iterator[tuple[str, JsonObject]]:
-    """Each direct subschema of *node*, with the path step that leads to it."""
-    properties = node.get("properties")
-    if isinstance(properties, dict):
-        for key, sub in properties.items():
-            if isinstance(sub, dict):
-                yield f".{key}", sub
-    for word in ("anyOf", "oneOf", "allOf", "prefixItems"):
-        members = node.get(word)
-        if isinstance(members, list):
-            for member in members:
-                if isinstance(member, dict):
-                    yield "", member
-    items = node.get("items")
-    if isinstance(items, dict):
-        yield "[]", items
-    values = node.get("additionalProperties")
-    if isinstance(values, dict):
-        yield ".*", values
-
-
-def _walk(
-    node: JsonObject,
-    root: JsonObject,
-    path: str = "",
-    seen: frozenset[str] = frozenset(),
-) -> Iterator[tuple[str, JsonObject]]:
-    """Each schema reachable from *node*, with its path, through each `$ref`."""
-    name, node = _resolve(node, root)
-    if name is not None:
-        if name in seen:
-            return
-        seen = seen | {name}
-    yield path, node
-    for step, child in _children(node):
-        yield from _walk(child, root, path + step, seen)
-
-
-def _is_empty(node: JsonObject) -> bool:
-    return not set(node) - _ANNOTATION_KEYWORDS
-
-
 def _name(model: object) -> str:
     return getattr(model, "__name__", repr(model))
 
@@ -155,14 +113,21 @@ def _unreadable_field(model: type[object], mode: _Mode) -> str | None:
 def _wire_schema[M](
     model: type[M], call_form: str, mode: _Mode
 ) -> tuple[TypeAdapter[M], JsonObject]:
-    """The adapter and the JSON Schema of *model*. Each object refuses unknown keys.
+    """The adapter and the JSON Schema of *model* in *mode*.
 
-    Raises `ContractError` when the schema cannot go on the wire.
+    Raises `ContractError` when pydantic has no schema for *model*, or when the
+    schema is not an object. In validation mode, it also raises `ContractError`
+    when the schema breaks a rule of `_schema_rules`.
     """
     name = _name(model)
     try:
         adapter = TypeAdapter(model)
-        schema: JsonObject = adapter.json_schema(mode=mode)
+        schema: JsonObject = adapter.json_schema(
+            mode=mode,
+            schema_generator=(
+                InputSchemaGenerator if mode == "validation" else GenerateJsonSchema
+            ),
+        )
     except PydanticUserError as exc:
         unreadable = _unreadable_field(model, mode)
         where = name if unreadable is None else f"{name}.{unreadable}"
@@ -183,47 +148,12 @@ def _wire_schema[M](
             f"{name} has no JSON object schema. A tool argument and a view must be "
             f"objects. Pass {call_form} with a dataclass or a pydantic model."
         )
-    for path, node in _walk(schema, schema):
-        if path and _is_empty(node):
-            raise ContractError(
-                f"{name}{path} has no JSON type: its schema is empty, as for `Any` "
-                f"or `object`. Give the field a type, or pass {call_form} with a "
-                f"model that holds only wire fields."
-            )
-        if "properties" in node and "additionalProperties" not in node:
-            node["additionalProperties"] = False
+    if mode == "validation" and (problem := first_problem(name, schema)):
+        raise ContractError(
+            f"{problem.reason}. {problem.fix}, or pass {call_form} with a model "
+            f"that holds only wire fields."
+        )
     return adapter, schema
-
-
-def _takes_object(node: JsonObject, root: JsonObject) -> bool:
-    """Whether a value of *node* can be a JSON object."""
-    _, node = _resolve(node, root)
-    kind = node.get("type")
-    if kind == "object" or (isinstance(kind, list) and "object" in kind):
-        return True
-    members = node.get("anyOf", node.get("oneOf"))
-    return isinstance(members, list) and any(
-        _takes_object(cast("JsonObject", member), root) for member in members
-    )
-
-
-def _refuse_object_unions(name: str, schema: JsonObject) -> None:
-    """Raise `ContractError` for a union with two object members and no discriminator.
-
-    `jsonschema` accepts an object that one member names in full. pydantic can
-    build another member that ignores a key of the object, so the key is lost.
-    """
-    for path, node in _walk(schema, schema):
-        members = node.get("anyOf", node.get("oneOf"))
-        if not isinstance(members, list) or "discriminator" in node:
-            continue
-        objects = [m for m in members if _takes_object(cast("JsonObject", m), schema)]
-        if len(objects) > 1:
-            raise ContractError(
-                f"{name}{path} is a union of {len(objects)} object shapes with no "
-                f"discriminator, so a key of the input can be lost. Give the union "
-                f"a discriminator, or use one shape."
-            )
 
 
 def _untyped_serializers(core: object, path: str = "") -> Iterator[str]:
@@ -340,7 +270,6 @@ class _Parser[M]:
     @classmethod
     def of(cls, model: type[M], call_form: str) -> _Parser[M]:
         adapter, schema = _wire_schema(model, call_form, "validation")
-        _refuse_object_unions(_name(model), schema)
         return cls(schema, Draft202012Validator(schema), adapter)
 
     def parse(self, arguments: JsonValue) -> M:
@@ -468,12 +397,14 @@ class View[E: Event, M]:
         call_form = "View(<event_type>, <model>, <render>)"
         _require_event(self.event_type, call_form)
         _refuse_abstract(self.event_type)
-        if not isinstance(self.model, type) or typing.is_typeddict(self.model):
+        try:
+            isinstance(None, self.model)
+        except TypeError as exc:
             raise ContractError(
-                f"{_name(self.model)} is not a class, so dump cannot check that "
-                f"render returns it. Pass {call_form} with a dataclass or a "
+                f"{_name(self.model)} has no isinstance check, so dump cannot check "
+                f"that render returns it. Pass {call_form} with a dataclass or a "
                 f"pydantic model."
-            )
+            ) from exc
         adapter, _ = _wire_schema(self.model, call_form, "serialization")
         for path in _untyped_serializers(adapter.core_schema):
             raise ContractError(
@@ -498,6 +429,8 @@ class View[E: Event, M]:
 
         Raises `TypeError` when *event* is not of the exact class `event_type`,
         or when `render` returns a value that is not an instance of `model`.
+        Raises pydantic's `PydanticSerializationError` when the value of an `Any`
+        field has no JSON form.
         """
         if type(event) is not self.event_type:
             raise TypeError(
