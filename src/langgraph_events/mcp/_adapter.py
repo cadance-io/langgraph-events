@@ -200,7 +200,8 @@ class MCPAdapter:
     """One `EventGraph` as four operations for a host model.
 
     `start`, `send` and `answer` run a turn. `status` reads a thread.
-    `tools` gives the four operations as fastmcp tools.
+    `tools` gives the four operations as fastmcp tools. `wait_for_turns` waits
+    for each turn that runs now.
     A write operation does these steps in this order: it checks what needs no
     thread, calls `thread=`, takes `turn_lock=`, reads the phase and the log,
     checks them, runs the turn, reads the report, and releases the lock.
@@ -461,6 +462,18 @@ class MCPAdapter:
             )
         start = len(log) if after is None else after
         return ThreadRead(report, self._reporter.page(log, start, limit))
+
+    async def wait_for_turns(self) -> None:
+        """Wait until each turn that runs now has ended.
+
+        A turn goes on after a cancel of its call. A stop of the server process
+        does not wait for it. Call this method in the shutdown of the server, so
+        that each turn ends before the process stops. It waits also for a turn
+        that starts while it waits. It raises no error of a turn. To limit the
+        wait, call it in `asyncio.timeout`.
+        """
+        while self._running:
+            await asyncio.wait(set(self._running))
 
     async def _shielded[R](self, turn: Coroutine[object, object, R]) -> R:
         """Run *turn* in a task that a cancel of the call does not cancel.
