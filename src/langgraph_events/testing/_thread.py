@@ -4,6 +4,7 @@ import copy
 import inspect
 import uuid
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self, overload
 
 from langgraph_events._causes import pad_causes
@@ -14,14 +15,19 @@ from langgraph_events._graph import (
     named_interrupts,
     require_checkpointer,
 )
-from langgraph_events._internal import make_seed_node
+from langgraph_events._open_questions import (
+    InterruptFrame,
+    UnreadableInterruptError,
+    read_questions,
+)
 from langgraph_events._reducer import StateRead
+from langgraph_events._routing import make_seed_node
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.types import Interrupt, StateSnapshot
+    from langgraph.types import StateSnapshot
 
     from langgraph_events._event_log import EventLog
     from langgraph_events._graph import EventGraph
@@ -53,8 +59,8 @@ class TestThread:
     _stale: bool
     _values: dict[str, Any]
     _log: EventLog
-    _questions: tuple[Interrupt, ...]
-    _refusal: str | None
+    _questions: tuple[InterruptFrame, ...]
+    _refusal: Callable[[], Exception] | None
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         raise TypeError(
@@ -272,7 +278,9 @@ class TestThread:
                 f"Send the event with thread.send()."
             )
         typed = [
-            pending for pending in self._questions if isinstance(pending.value, to)
+            (frame.interrupt_id, frame.value)
+            for frame in self._questions
+            if isinstance(frame.value, to)
         ]
         if not typed:
             raise ValueError(
@@ -284,19 +292,21 @@ class TestThread:
             matches = typed
         else:
             matches = [
-                pending for pending in typed if _matches_where(where, pending.value)
+                (interrupt_id, value)
+                for interrupt_id, value in typed
+                if _matches_where(where, value)
             ]
             if not matches:
-                open_typed = tuple(pending.value for pending in typed)
+                open_typed = tuple(value for _, value in typed)
                 raise ValueError(
                     f"answer() got to={to.__qualname__} with where=, and no open "
                     f"question matched where=. The open {to.__qualname__} questions "
                     f"are: {open_typed!r}. Adjust where= to match one of them."
                 )
         if len(matches) > 1:
-            matched_values = tuple(pending.value for pending in matches)
+            matched_values = tuple(value for _, value in matches)
             if where is None:
-                if len({type(pending.value) for pending in matches}) > 1:
+                if len({type(value) for _, value in matches}) > 1:
                     raise ValueError(
                         f"answer() got to={to.__qualname__}, and {len(matches)} open "
                         f"questions match it: {matched_values!r}. Pass a more specific "
@@ -313,7 +323,8 @@ class TestThread:
                 f"{len(matches)} open questions match it: {matched_values!r}. "
                 f"Narrow where= so that it matches one question."
             )
-        return {matches[0].id: event}
+        [(interrupt_id, _)] = matches
+        return {interrupt_id: event}
 
     @asynccontextmanager
     async def _run(
@@ -330,7 +341,7 @@ class TestThread:
         A refusal or an error of the read is added to it as a note too.
         """
         if self._refusal is not None:
-            raise NotImplementedError(self._refusal)
+            raise self._refusal()
         if self._active:
             raise RuntimeError(
                 f"{call} got {event!r}, but an earlier send() or answer() of this "
@@ -343,7 +354,7 @@ class TestThread:
         except BaseException as error:
             try:
                 await self._read()
-            except NotImplementedError as refusal:
+            except (UnreadableInterruptError, NotImplementedError) as refusal:
                 error.add_note(str(refusal))
             except Exception as read_error:
                 error.add_note(
@@ -373,8 +384,11 @@ class TestThread:
         snapshot = await self._graph.compiled.aget_state(self._config)
         try:
             questions = _questions(snapshot)
+        except UnreadableInterruptError as refusal:
+            self._refusal = partial(UnreadableInterruptError, refusal.interrupts)
+            raise
         except NotImplementedError as refusal:
-            self._refusal = str(refusal)
+            self._refusal = partial(NotImplementedError, str(refusal))
             raise
         self._values = copy.deepcopy(snapshot.values)
         self._log = StateRead(self._values).log
@@ -420,33 +434,27 @@ class TestThread:
         return selection.values({**self._values, **stored})
 
 
-def _questions(snapshot: StateSnapshot) -> tuple[Interrupt, ...]:
-    """Each open interrupt of *snapshot*, in checkpoint task order.
+def _questions(snapshot: StateSnapshot) -> tuple[InterruptFrame, ...]:
+    """Each open question of *snapshot*, in checkpoint task order.
 
-    Raises ``NotImplementedError`` for a question that is not an
-    ``Interrupted``, and for two open questions that are equal.
+    Raises :class:`UnreadableInterruptError` for a question that is not an
+    ``Interrupted``. Raises ``NotImplementedError`` for two open questions
+    that are equal.
     """
-    questions: list[Interrupt] = []
-    for _, pending in named_interrupts(snapshot):
-        if not isinstance(pending.value, Interrupted):
-            raise NotImplementedError(
-                f"A handler called langgraph.types.interrupt() with "
-                f"{pending.value!r}. A TestThread supports only an Interrupted "
-                f"event as a question. Return an Interrupted from the handler, "
-                f"or run EventGraph.resume()."
-            )
+    questions: list[InterruptFrame] = []
+    for frame in read_questions(pending for _, pending in named_interrupts(snapshot)):
         if any(
-            type(seen.value) is type(pending.value) and seen.value == pending.value
+            type(seen.value) is type(frame.value) and seen.value == frame.value
             for seen in questions
         ):
             raise NotImplementedError(
-                f"Two or more open questions are equal: {pending.value!r}. A "
+                f"Two or more open questions are equal: {frame.value!r}. A "
                 f"TestThread selects a question by its event, so it cannot tell "
                 f"equal open questions apart. Give each question its own "
                 f"Interrupted subclass or a field that sets them apart, or run "
                 f"EventGraph.resume() with the answers by interrupt id."
             )
-        questions.append(pending)
+        questions.append(frame)
     return tuple(questions)
 
 

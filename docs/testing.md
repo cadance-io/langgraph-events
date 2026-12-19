@@ -220,7 +220,7 @@ async def test_where_selects_between_questions_of_one_class():
     assert thread.open_questions == ()
 ```
 
-A `Scatter` opens one question at a time for each handler. A nested LangGraph graph can open two distinct questions at once under one handler node. Both cases work with `to=` and `where=`.
+A handler node has one open question at a time, because its first question stops it. So a `Scatter` that gives two events to one handler opens their questions one after the other.
 
 Two equal open questions are refused, because a `TestThread` selects a question by its event. Give each question its own `Interrupted` subclass or a field that sets them apart, or run `EventGraph.resume()` by interrupt id. See [What a TestThread refuses](#what-a-testthread-refuses).
 
@@ -231,8 +231,6 @@ When a handler returns the question as an `Interrupted`, the log holds the quest
 A handler can ask again in the same run, for example when a `Scatter` gives it two events. The log then holds none of these events until its last answer.
 
 The events of the handlers that ran after the answer come next. The events of a sibling handler also come after the `Resumed`. A sibling handler is a handler that finished in the round of the question.
-
-When a handler calls `langgraph.types.interrupt()` directly, the call returns the answer to the handler. The log then holds none of these three events.
 
 While a question stays open, the log is provisional. The events of an earlier answer can move when a later answer finishes. The final order is the sorted order of the node names of the handlers that asked, not the order of the answers. The events of the handlers that take the answers also come in the sorted order of their node names. Assert the position of an event in the log only after the last answer.
 
@@ -388,11 +386,11 @@ A `TestThread` refuses these cases with an error that names the next step:
 - `answer(where=...)` without `to=`. It raises `ValueError`.
 - `answer(to=...)` when `to=` is not an `Interrupted` subclass, or when `where=` is not a synchronous callable or returns an awaitable. It raises `TypeError`.
 - `answer(to=...)` when zero or two or more open questions match. It raises `ValueError`, and the message names the open questions and the next step. When no question is open, `answer(to=...)` raises `ValueError`, whatever the `on_unresumable` policy is.
-- A question that is not an `Interrupted`, from a call of `langgraph.types.interrupt()`. The run that opens it raises `NotImplementedError`.
+- A question that is not an `Interrupted`, for example of a class that the serde cannot rebuild. The run that opens it raises `UnreadableInterruptError`. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 - Two or more equal open questions. The run that opens them raises `NotImplementedError`, and tells the test to give each question its own `Interrupted` subclass or a field that sets them apart, or to run `EventGraph.resume()` by interrupt id.
 - A value that is not an `Event`.
 
-After a `NotImplementedError`, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
+After an `UnreadableInterruptError`, or a `NotImplementedError` for two equal open questions, `log` and `open_questions` keep the values before that run. Each later `send()` and `answer()` of the thread raises the same error before it runs.
 
 When a handler raises in the run that opens such a question, the error of the handler reaches the test. The refusal is a note of that error.
 

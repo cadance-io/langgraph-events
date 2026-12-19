@@ -2,7 +2,6 @@
 
 import dataclasses
 import functools
-import inspect
 import types
 import typing
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
@@ -42,19 +41,21 @@ from langgraph_events._hints import _resolve_hints_and_errors
 from langgraph_events._identity import command_identity
 from langgraph_events._internal import (
     _InputState,
-    _leaf_node,
     _OutputState,
     build_state_schema,
-    make_dispatch,
     make_handler_node,
-    make_router_node,
-    make_seed_node,
-    router_dispatches,
 )
 from langgraph_events._labels import distinct_labels, escalating_labels
 from langgraph_events._namespace import NamespaceModel
 from langgraph_events._namespace._command_privacy import enforce_command_privacy
 from langgraph_events._reducer_registry import ReducerRegistry, ReducerSelection
+from langgraph_events._routing import (
+    leaf_node,
+    make_dispatch,
+    make_router_node,
+    make_seed_leaf,
+    router_dispatches,
+)
 from langgraph_events._types import (
     StateDict,  # noqa: TC001 - LangChain reads the node signatures at run time
 )
@@ -108,30 +109,6 @@ class _EventCompiledGraph(CompiledStateGraph[Any, Any, Any, Any]):
         if durability is None and isinstance(self.checkpointer, BaseCheckpointSaver):
             durability = "sync"
         return super()._defaults(config, durability=durability, **kwargs)
-
-
-def _names_raw_interrupt(fn: Callable[..., object]) -> bool:
-    """Whether the code of *fn* names ``langgraph.types.interrupt``.
-
-    It reads the names of the code and of each nested code object, for a
-    lambda or a comprehension. An attribute named ``interrupt`` counts too,
-    for a call such as ``types.interrupt(...)``.
-    """
-    from langgraph.types import interrupt  # noqa: PLC0415
-
-    target = inspect.unwrap(fn)
-    code = getattr(target, "__code__", None)
-    if code is None:
-        return False
-    module_names = getattr(target, "__globals__", {})
-    pending = [code]
-    while pending:
-        current = pending.pop()
-        for name in current.co_names:
-            if name == "interrupt" or module_names.get(name) is interrupt:
-                return True
-        pending.extend(c for c in current.co_consts if inspect.iscode(c))
-    return False
 
 
 class OrphanedEventWarning(UserWarning):
@@ -537,7 +514,7 @@ def _refusing_node(meta: HandlerMeta) -> RunnableLambda:
     async def arefuse(state: StateDict) -> StateDict:
         return refuse(state)
 
-    return _leaf_node(refuse, arefuse, meta.name)
+    return leaf_node(refuse, arefuse, meta.name)
 
 
 def namespace_handlers(
@@ -812,24 +789,6 @@ class EventTopology:
             meta.node_name for meta in self._handler_metas if meta.matches(event)
         )
 
-    def returns_interrupt(self, node_name: str, value: object) -> bool:
-        """Whether the handler of *node_name* paused by returning *value*.
-
-        It did when *value* is an ``Interrupted`` that the return contract of
-        the handler allows, or when the handler has no contract, and the body
-        of the handler does not name ``langgraph.types.interrupt``. Otherwise
-        the pause can come from an ``interrupt()`` call in its body. A call in
-        a helper function that the handler calls is not seen.
-        """
-        if not isinstance(value, Interrupted):
-            return False
-        for meta in self._handler_metas:
-            if node_name == meta.node_name or node_name in meta.previous_names:
-                contract = self._return_contracts.get(meta.name)
-                declared = contract is None or isinstance(value, contract.types)
-                return declared and not _names_raw_interrupt(meta.fn)
-        return False
-
     @property
     def resumable_node_names(self) -> frozenset[str]:
         """Every node name a paused checkpoint can resume at: each name in
@@ -983,21 +942,15 @@ class EventTopology:
         )
 
         # --- nodes ---
-        seed_node = make_seed_node(reducers=reducers)
         router_node = make_router_node(max_rounds)
         dispatch_fn = make_dispatch(handler_metas)
-
-        async def aseed(state: StateDict) -> StateDict:
-            return seed_node(state)
 
         async def arouter(state: StateDict, config: RunnableConfig) -> StateDict:
             return router_node(state, config)
 
+        graph.add_node("__seed__", cast("Any", make_seed_leaf(reducers)))
         graph.add_node(
-            "__seed__", cast("Any", _leaf_node(seed_node, aseed, "__seed__"))
-        )
-        graph.add_node(
-            "__router__", cast("Any", _leaf_node(router_node, arouter, "__router__"))
+            "__router__", cast("Any", leaf_node(router_node, arouter, "__router__"))
         )
 
         nodes = (

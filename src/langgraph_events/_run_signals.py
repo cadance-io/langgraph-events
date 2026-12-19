@@ -4,6 +4,7 @@ import dataclasses
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from langgraph_events._handler_call import RawInterruptGuard
 from langgraph_events._pause import (
     _FRAMEWORK_KEY_PREFIX,
     _PAUSE_BUDGET_KEY,
@@ -45,7 +46,8 @@ class SignalLatch:
     The retry loop and the router both read the ``pause_on=`` signal. When a
     caller clears it between their reads, the retry loop has already given
     up for the pause, so the router must still pause. The first ``True`` from
-    ``is_set()`` therefore commits the run to a pause, or to a stop.
+    ``is_set()`` therefore commits the run to a pause, or to a stop. Each
+    read of the signal refuses a raw ``interrupt()`` in its ``is_set()``.
     """
 
     __slots__ = ("_latched", "_signal")
@@ -56,7 +58,11 @@ class SignalLatch:
 
     def is_set(self) -> bool:
         if not self._latched:
-            self._latched = self._signal.is_set()
+            guard = RawInterruptGuard.of_library(
+                "The is_set() of a pause_on= or stop_on= signal"
+            )
+            with guard.refusing():
+                self._latched = self._signal.is_set()
         return self._latched
 
 

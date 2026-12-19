@@ -289,7 +289,7 @@ def extract_resume_input(input_data: RunAgentInput) -> Any:  # noqa: ANN401 - de
 
 
 def answers_by_interrupt_id(
-    entries: list[ResumeEntry], open_interrupts: Mapping[str, object]
+    entries: list[ResumeEntry], open_interrupts: Mapping[str, Interrupted]
 ) -> dict[str, Event]:
     """The answer to each open interrupt that a resume entry names, by id.
 
@@ -300,8 +300,8 @@ def answers_by_interrupt_id(
 
     Raises:
         RunRefusedError: Two entries name one interrupt
-            (``duplicate_resume_entry``). Or an entry names an interrupt that
-            cannot take it (``unanswerable_interrupt``).
+            (``duplicate_resume_entry``). Or a ``resolved`` entry names an
+            interrupt without ``agui_answer()`` (``unanswerable_interrupt``).
     """
     known = [e for e in entries if e.interrupt_id in open_interrupts]
     if len(known) < len(entries):
@@ -318,10 +318,10 @@ def answers_by_interrupt_id(
     return {e.interrupt_id: _answer(e, open_interrupts[e.interrupt_id]) for e in known}
 
 
-def _answer(entry: ResumeEntry, question: object) -> Event:
-    if entry.status == "cancelled" and isinstance(question, Interrupted):
+def _answer(entry: ResumeEntry, question: Interrupted) -> Event:
+    if entry.status == "cancelled":
         return Dismissed(interrupted=question)
-    if entry.status == "resolved" and isinstance(question, AGUIAnswerable):
+    if isinstance(question, AGUIAnswerable):
         return question.agui_answer(entry.payload)
     raise RunRefusedError(
         "unanswerable_interrupt",

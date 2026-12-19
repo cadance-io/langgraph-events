@@ -4,7 +4,7 @@ share. Their events are in ``conftest.py``.
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any
 
 from conftest import (
     ApprovalRequested,
@@ -30,10 +30,6 @@ if TYPE_CHECKING:
 
 class CardDeclinedError(Exception):
     pass
-
-
-class NestedState(TypedDict):
-    by: str
 
 
 class Plain:

@@ -15,7 +15,6 @@ from conftest import (
     to_processed,
 )
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import interrupt as lg_interrupt
 
 from langgraph_events import (
     Cancelled,
@@ -28,6 +27,8 @@ from langgraph_events import (
     Scatter,
     on,
 )
+from langgraph_events._run_signals import _STOP_SIGNAL_KEY, SignalLatch
+from langgraph_events._stop import run_step
 
 
 @on(Processed)
@@ -411,6 +412,89 @@ def describe_stop_on():
                 state = await graph.aget_state(config)
 
                 assert state.interrupted == ApprovalRequested(draft="go")
+
+    def when_the_signal_raises_while_a_handler_awaits():
+
+        async def it_cancels_the_handler_before_the_run_raises():
+            started = asyncio.Event()
+            release = asyncio.Event()
+            effects: list[str] = []
+
+            class _Failing:
+                def is_set(self) -> bool:
+                    if started.is_set():
+                        raise LookupError("signal store lost")
+                    return False
+
+            @on(Started)
+            async def slow(event: Started) -> Ended:
+                started.set()
+                await release.wait()
+                effects.append("late effect")
+                return Ended(result="done")
+
+            with pytest.raises(LookupError):
+                await EventGraph([slow]).ainvoke(Started(data="go"), stop_on=_Failing())
+            release.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            assert effects == []
+
+        async def it_cancels_the_handler_again_after_the_grace(short_stop_grace):
+            started = asyncio.Event()
+            cancels: list[str] = []
+
+            class _Failing:
+                def is_set(self) -> bool:
+                    if started.is_set():
+                        raise LookupError("signal store lost")
+                    return False
+
+            @on(Started)
+            async def stubborn(event: Started) -> Ended:
+                started.set()
+                try:
+                    await asyncio.sleep(100)
+                except asyncio.CancelledError:
+                    cancels.append("lost")
+                await asyncio.sleep(100)
+                return Ended(result="done")
+
+            async with asyncio.timeout(5):
+                with pytest.raises(LookupError):
+                    await EventGraph([stubborn]).ainvoke(
+                        Started(data="go"), stop_on=_Failing()
+                    )
+
+            assert cancels == ["lost"]
+
+    def when_the_step_coroutine_is_closed_while_a_handler_awaits():
+        # A pending node task that is destroyed with no cancel closes its
+        # coroutine. A closed coroutine cannot await.
+        async def it_cancels_the_handler_and_closes_cleanly():
+            release = asyncio.Event()
+            effects: list[str] = []
+
+            async def work() -> None:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    effects.append("cancelled")
+                    raise
+                effects.append("late effect")
+
+            latch = SignalLatch(asyncio.Event())
+            step = run_step(work(), {"configurable": {_STOP_SIGNAL_KEY: latch}})
+            step.send(None)
+            await asyncio.sleep(0)
+
+            step.close()
+            release.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            assert effects == ["cancelled"]
 
     def when_the_handler_await_loses_the_first_cancel():
 
@@ -1117,24 +1201,15 @@ def describe_resume_seeds():
 
             assert await _notes(graph, config) == ["one", "two"]
 
-    def when_the_handler_paused_on_a_raw_interrupt():
-        async def it_raises_and_keeps_the_question():
-            @on(Started)
-            async def ask(event: Started) -> Ended:
-                answer = lg_interrupt(ApprovalRequested(draft="raw"))
-                return Ended(result=type(answer).__name__)
+    def when_the_call_has_no_config():
+        async def it_raises_before_the_run():
+            graph = EventGraph([_ask_draft], checkpointer=MemorySaver())
 
-            graph = EventGraph([ask], checkpointer=MemorySaver())
-            config = {"configurable": {"thread_id": "seeds-raw"}}
-            await graph.ainvoke(Started(data="go"), config=config)
-
-            with pytest.raises(ValueError, match="raw"):
+            with pytest.raises(ValueError, match="no config"):
                 async for _item in graph.astream_resume(
-                    Answered(), seeds=[Noted(text="x")], config=config
+                    Answered(), seeds=[Noted(text="x")]
                 ):
                     pass
-
-            assert (await graph.aget_state(config)).is_interrupted
 
     def when_the_answers_name_no_open_interrupt():
         async def it_raises_and_keeps_the_question():
@@ -1154,32 +1229,3 @@ def describe_resume_seeds():
 
             assert (await graph.aget_state(config)).is_interrupted
             assert await _notes(graph, config) == []
-
-
-@on(Started)
-async def _ask_raw_declared(event: Started) -> ApprovalRequested | Ended:
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return Ended(result=type(answer).__name__)
-
-
-@on(Started)
-async def _ask_raw_unannotated(event: Started):
-    answer = lg_interrupt(ApprovalRequested(draft="raw"))
-    return Ended(result=type(answer).__name__)
-
-
-def describe_resume_seeds_for_a_raw_interrupt():
-    @pytest.mark.parametrize("handler", [_ask_raw_declared, _ask_raw_unannotated])
-    async def it_raises_before_the_run(handler):
-        graph = EventGraph([handler], checkpointer=MemorySaver())
-        config = {"configurable": {"thread_id": f"raw-{handler.__name__}"}}
-        await graph.ainvoke(Started(data="go"), config=config)
-
-        with pytest.raises(ValueError, match="raw"):
-            async for _item in graph.astream_resume(
-                Answered(), seeds=[Noted(text="x")], config=config
-            ):
-                pass
-
-        assert (await graph.aget_state(config)).is_interrupted
-        assert await _notes(graph, config) == []
