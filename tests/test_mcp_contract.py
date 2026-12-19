@@ -1,6 +1,5 @@
 """Tests for the wire contracts of `langgraph_events.mcp`."""
 
-import enum
 import json
 import subprocess
 import sys
@@ -8,24 +7,19 @@ import typing
 import uuid  # noqa: TC003 - pydantic reads it at runtime
 from collections.abc import Callable  # noqa: TC003 - pydantic reads it at runtime
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal
 
 import pytest
 import typing_extensions
 from langchain_core.messages import HumanMessage
 from pydantic import (
-    AliasChoices,
-    AliasPath,
     BaseModel,
     ConfigDict,
-    Discriminator,
     Field,
-    GetJsonSchemaHandler,
     Json,
-    StringConstraints,
-    Tag,
     WithJsonSchema,
     computed_field,
+    create_model,
     field_serializer,
     model_serializer,
     model_validator,
@@ -41,10 +35,6 @@ from langgraph_events.mcp import (
     InvalidArgumentsError,
     View,
 )
-
-if TYPE_CHECKING:
-    from pydantic.json_schema import JsonSchemaValue
-    from pydantic_core import CoreSchema
 
 
 class StartReview(IntegrationEvent):
@@ -191,14 +181,6 @@ class Summary(BaseModel):
         return self.text
 
 
-class LooseCard(BaseModel):
-    count: int
-
-    @field_serializer("count")
-    def spell(self, count: int):  # type: ignore[no-untyped-def]
-        return str(count)
-
-
 @dataclass(frozen=True)
 class Pending:
     later: Undefined  # type: ignore[name-defined]  # noqa: F821
@@ -228,49 +210,16 @@ class Brief(BaseModel):
     a: int
 
 
-class LongBrief(BaseModel):
-    a: int
-    b: int = 0
+class BriefHolder(BaseModel):
+    v: Brief
 
 
-class Labels(TypedDict):
-    a: int
-
-
-class TwoModels(BaseModel):
-    v: Brief | LongBrief
+class NullableCount(BaseModel):
+    v: int | None = None
 
 
 class ModelOrDict(BaseModel):
     v: Brief | dict[str, int]
-
-
-class DictOrModel(BaseModel):
-    v: dict[str, int] | Brief
-
-
-class TwoDicts(BaseModel):
-    v: dict[str, int] | dict[str, str]
-
-
-class TypedDictOrModel(BaseModel):
-    v: Labels | Brief
-
-
-class BoxOrDict(IntegrationEvent):
-    v: Box | dict[str, int] = field(default_factory=dict)
-
-
-class TwoModelsInList(BaseModel):
-    v: list[Brief | LongBrief]
-
-
-class TwoModelsInDictValue(BaseModel):
-    v: dict[str, Brief | LongBrief]
-
-
-class TwoModelsInNestedModel(BaseModel):
-    h: TwoModels
 
 
 class Ask(BaseModel):
@@ -281,10 +230,6 @@ class Ask(BaseModel):
 class Tell(BaseModel):
     kind: Literal["tell"]
     text: str
-
-
-class AskOrTell(BaseModel):
-    v: Ask | Tell
 
 
 class TaggedAskOrTell(BaseModel):
@@ -313,23 +258,16 @@ class IntOrStr(BaseModel):
     v: int | str
 
 
-class ListOrBrief(BaseModel):
-    v: list[int] | Brief
+class BriefOrStr(BaseModel):
+    v: Brief | str
 
 
-class BriefOrAny(BaseModel):
-    v: Brief | Any
+class BriefsOrNone(BaseModel):
+    v: list[Brief] | None = None
 
 
-def _shape_of(value: object) -> str:
-    return "long" if isinstance(value, dict) and "b" in value else "brief"
-
-
-class PickedByFunction(BaseModel):
-    v: Annotated[
-        Annotated[Brief, Tag("brief")] | Annotated[LongBrief, Tag("long")],
-        Discriminator(_shape_of),
-    ]
+class AnyOrInt(BaseModel):
+    v: Any | int
 
 
 class Counted(BaseModel):
@@ -344,130 +282,30 @@ class JsonBrief(BaseModel):
     v: Json[Brief]
 
 
-class PatternKeys(BaseModel):
-    v: dict[Annotated[str, StringConstraints(pattern="^k")], int]
-
-
-class NegatedCount(BaseModel):
-    v: Annotated[int, WithJsonSchema({"type": "integer", "not": {"const": 0}})]
-
-
 class BareObject(BaseModel):
     v: Annotated[Brief, WithJsonSchema({"type": "object"})]
-
-
-class HandWrittenObject(BaseModel):
-    v: Annotated[
-        Brief,
-        WithJsonSchema(
-            {
-                "type": "object",
-                "properties": {"a": {"type": "integer"}, "z": {"type": "integer"}},
-                "additionalProperties": False,
-            }
-        ),
-    ]
-
-
-class OnlyDescribed(BaseModel):
-    v: Annotated[Brief, WithJsonSchema({"description": "a brief"})]
-
-
-class ExtraKeyInSchema(BaseModel):
-    model_config = ConfigDict(
-        json_schema_extra={"properties": {"a": {"type": "integer"}}}
-    )
-
-
-class AliasOnlyByName(BaseModel):
-    model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
-    a: int = Field(0, alias="A")
-
-
-@dataclass
-class Stamped:
-    a: int
-    stamp: int = field(default=0, init=False)
-
-
-class OpenDict(BaseModel):
-    v: dict[str, int] = Field(json_schema_extra={"additionalProperties": True})
-
-
-class Inner(BaseModel):
-    a: int
-
-    @classmethod
-    def __get_pydantic_json_schema__(
-        cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
-    ) -> JsonSchemaValue:
-        found = handler.resolve_ref_schema(handler(core_schema))
-        found["properties"]["z"] = {"type": "integer"}
-        return found
-
-
-class HoldsInner(BaseModel):
-    v: Inner
-
-
-class OpenSchema(BaseModel):
-    model_config = ConfigDict(json_schema_extra={"additionalProperties": True})
-    a: int
-
-
-class PathAlias(BaseModel):
-    a: str = Field(validation_alias=AliasPath("x", "y"))
-
-
-class ChoiceAlias(BaseModel):
-    a: int = Field(validation_alias=AliasChoices("p", "q"))
-
-
-class Shade(enum.Enum):
-    LIGHT = "light"
-    DARK = "dark"
 
 
 class ById(BaseModel):
     v: dict[uuid.UUID, int]
 
 
-class ByRank(BaseModel):
-    v: dict[int, int]
-
-
-class ByWeight(BaseModel):
-    v: dict[float, int]
-
-
-class ByLowerName(BaseModel):
-    v: dict[Annotated[str, StringConstraints(to_lower=True)], int]
-
-
-class LowerConfig(BaseModel):
-    model_config = ConfigDict(str_to_lower=True)
-    v: dict[str, int]
-
-
-type Counts = dict[str, int]
-
-
-class LowerConfigThroughAlias(BaseModel):
-    model_config = ConfigDict(str_to_lower=True)
-    v: Counts
-    w: Counts
-
-
-class ByName(BaseModel):
-    v: dict[str, int]
-
-
 class ByTag(BaseModel):
     v: dict[Literal["a", "b"], int]
 
 
-class ByShade(BaseModel):
-    v: dict[Shade, int]
+class KeywordNames(BaseModel):
+    type: dict[str, int]
+    description: Any = None
+    default: Ask | Tell = Field(discriminator="kind")
+
+
+class OneTag(BaseModel):
+    v: Literal["ask"]
+
+
+class TenTags(BaseModel):
+    v: Literal["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
 
 
 class ExtensionsLabels(typing_extensions.TypedDict):
@@ -672,7 +510,7 @@ def describe_entry():
                     assert sorted(caught.value.errors) == [
                         "$.a: the schema names no such key",
                         "$.b: the schema names no such key",
-                        "$.title: the value does not fit `type` of the schema",
+                        "$.title: the schema expects a string",
                     ]
 
             def when_it_is_at_the_top_level_of_a_pydantic_model():
@@ -682,12 +520,21 @@ def describe_entry():
 
                     assert caught.value.errors == ("$.z: the schema names no such key",)
 
-        def when_the_schema_and_a_validator_both_refuse():
-            def it_gives_only_the_lines_of_the_schema():
-                with pytest.raises(InvalidArgumentsError) as caught:
-                    Entry.of(Bounded).parse({"n": -1, "zz": 1})
+            def when_it_is_in_a_nested_pydantic_model():
+                def it_raises_invalid_arguments_error_that_names_the_path():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(BriefHolder, _draft).parse({"v": {"a": 1, "z": 2}})
 
-                assert caught.value.errors == ("$.zz: the schema names no such key",)
+                    assert caught.value.errors == (
+                        "$.v.z: the schema names no such key",
+                    )
+
+            def when_it_holds_a_control_character():
+                def it_escapes_the_character_in_the_path():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(Brief, _draft).parse({"a": 1, "x\ny": 2})
+
+                    assert str(caught.value) == "$.x\\ny: the schema names no such key"
 
             def when_it_is_in_a_model_that_allows_extra_keys():
                 def it_builds_the_event():
@@ -697,6 +544,13 @@ def describe_entry():
 
                     assert isinstance(event, NoteAdded)
                     assert event.note.content == "hi"
+
+        def when_the_schema_and_a_validator_both_refuse():
+            def it_gives_only_the_lines_of_the_schema():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry.of(Bounded).parse({"n": -1, "zz": 1})
+
+                assert caught.value.errors == ("$.zz: the schema names no such key",)
 
         def when_a_value_breaks_a_schema_rule_that_pydantic_does_not_check():
             def it_raises_invalid_arguments_error_that_names_the_rule():
@@ -719,6 +573,14 @@ def describe_entry():
                 with pytest.raises(TypeError, match=r"n is too large"):
                     Entry.of(Bounded).parse({"n": 10})
 
+        def when_build_raises_value_error():
+            def it_raises_the_value_error_as_is():
+                def build(m: ReviewRequest) -> DraftWritten:
+                    raise ValueError("no such review")
+
+                with pytest.raises(ValueError, match=r"^no such review$"):
+                    Entry(ReviewRequest, build).parse({"text": "Q3"})
+
         def when_build_returns_no_event():
             def it_raises_type_error_that_names_the_contract():
                 entry = Entry(ReviewRequest, lambda m: m.text)  # type: ignore[arg-type,return-value]
@@ -730,8 +592,54 @@ def describe_entry():
 
         def when_a_key_is_missing():
             def it_raises_invalid_arguments_error():
-                with pytest.raises(InvalidArgumentsError, match=r"\$\.title"):
+                with pytest.raises(InvalidArgumentsError) as caught:
                     Entry.of(StartReview).parse({"priority": "high"})
+
+                assert caught.value.errors == ("$.title: the schema requires this key",)
+
+        def when_a_nullable_field_gets_another_type():
+            def it_names_the_types_that_the_schema_expects():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(NullableCount, _draft).parse({"v": "3"})
+
+                assert caught.value.errors == (
+                    "$.v: the schema expects an integer or null",
+                )
+
+        def when_a_value_is_not_in_the_enum_of_the_schema():
+            def it_names_the_values_that_the_schema_expects():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry.of(StartReview).parse({"title": "Q3", "priority": "top"})
+
+                assert caught.value.errors == (
+                    "$.priority: the schema expects one of 'low', 'high'",
+                )
+
+            def when_the_enum_has_more_than_eight_values():
+                def it_names_the_first_eight_and_counts_the_rest():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(TenTags, _draft).parse({"v": "z"})
+
+                    assert caught.value.errors == (
+                        "$.v: the schema expects one of 'a', 'b', 'c', 'd', 'e', "
+                        "'f', 'g', 'h', and 2 more",
+                    )
+
+        def when_a_value_is_not_the_const_of_the_schema():
+            def it_names_the_value_that_the_schema_expects():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(OneTag, _draft).parse({"v": "tell"})
+
+                assert caught.value.errors == ("$.v: the schema expects 'ask'",)
+
+        def when_a_dict_key_does_not_fit_the_schema():
+            def it_puts_the_key_into_the_path():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(ByTag, _draft).parse({"v": {"a": 1, "c": 2}})
+
+                assert caught.value.errors == (
+                    "$.v.c: the schema expects a key name that is one of 'a', 'b'",
+                )
 
         def when_the_arguments_do_not_fit():
             def it_gives_one_line_per_error_that_holds_no_input_value():
@@ -807,99 +715,48 @@ def describe_entry():
 
 
 def describe_unions():
-    def when_a_union_has_two_object_members():
-        def without_a_discriminator():
-            @pytest.mark.parametrize(
-                ("model", "where"),
-                [
-                    pytest.param(TwoModels, "TwoModels.v ", id="two-pydantic-models"),
-                    pytest.param(ModelOrDict, "ModelOrDict.v ", id="model-or-dict"),
-                    pytest.param(DictOrModel, "DictOrModel.v ", id="dict-or-model"),
-                    pytest.param(TwoDicts, "TwoDicts.v ", id="two-dicts"),
-                    pytest.param(
-                        TypedDictOrModel, "TypedDictOrModel.v ", id="typed-dict"
-                    ),
-                    pytest.param(BoxOrDict, "BoxOrDict.v ", id="dataclass-or-dict"),
-                    pytest.param(AskOrTell, "AskOrTell.v ", id="tags-only"),
-                    pytest.param(
-                        TwoModelsInList, "TwoModelsInList.v[] ", id="list-item"
-                    ),
-                    pytest.param(
-                        TwoModelsInDictValue,
-                        "TwoModelsInDictValue.v.* ",
-                        id="dict-value",
-                    ),
-                    pytest.param(
-                        TwoModelsInNestedModel,
-                        "TwoModelsInNestedModel.h.v ",
-                        id="field-of-a-nested-model",
-                    ),
-                    pytest.param(BriefOrAny, "BriefOrAny.v ", id="model-or-any"),
-                    pytest.param(
-                        PickedByFunction,
-                        "PickedByFunction.v ",
-                        id="discriminator-function",
-                    ),
-                ],
-            )
-            def it_refuses_the_entry(model: type[Any], where: str):
-                with pytest.raises(ContractError) as caught:
-                    Entry(model, _draft)
+    def when_a_union_has_a_discriminator():
+        def it_builds_the_member_that_the_tag_names():
+            entry = Entry(TaggedAskOrTell, lambda m: DraftWritten(title=m.v.kind))
 
-                message = str(caught.value)
-                assert message.startswith(where)
-                assert "Give the union a discriminator, or use one shape" in message
+            event = entry.parse({"v": {"kind": "tell", "text": "t"}})
 
-            def it_refuses_the_answer():
-                with pytest.raises(ContractError, match=r"TwoModels\.v "):
-                    Answer(ApprovalRequested, TwoModels, lambda q, m: _draft(m))
+            assert event == DraftWritten(title="tell")
 
-        def with_a_discriminator():
+        def when_the_tag_field_has_an_alias():
             def it_builds_the_member_that_the_tag_names():
-                entry = Entry(TaggedAskOrTell, lambda m: DraftWritten(title=m.v.kind))
+                entry = Entry(
+                    TaggedByAlias, lambda m: DraftWritten(title=type(m.v).__name__)
+                )
 
                 event = entry.parse({"v": {"kind": "tell", "text": "t"}})
 
-                assert event == DraftWritten(title="tell")
+                assert event == DraftWritten(title="AliasedTell")
 
-            def when_the_tag_field_has_an_alias():
-                def it_builds_the_member_that_the_tag_names():
-                    entry = Entry(
-                        TaggedByAlias, lambda m: DraftWritten(title=type(m.v).__name__)
+        def when_the_member_gets_an_unknown_key():
+            def it_names_the_path_in_the_member():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(TaggedAskOrTell, _draft).parse(
+                        {"v": {"kind": "ask", "text": "t", "z": 1}}
                     )
 
-                    event = entry.parse({"v": {"kind": "tell", "text": "t"}})
+                assert caught.value.errors == ("$.v.z: the schema names no such key",)
 
-                    assert event == DraftWritten(title="AliasedTell")
-
-            def when_the_member_gets_an_unknown_key():
-                def it_names_the_path_in_the_member():
-                    with pytest.raises(InvalidArgumentsError) as caught:
-                        Entry(TaggedAskOrTell, _draft).parse(
-                            {"v": {"kind": "ask", "text": "t", "z": 1}}
-                        )
-
-                    assert caught.value.errors == (
-                        "$.v.z: the schema names no such key",
+        def when_a_value_of_the_member_has_the_wrong_type():
+            def it_names_the_path_in_the_member():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(TaggedAskOrTell, _draft).parse(
+                        {"v": {"kind": "ask", "text": 1}}
                     )
 
-            def when_a_value_of_the_member_has_the_wrong_type():
-                def it_names_the_path_in_the_member():
-                    with pytest.raises(InvalidArgumentsError) as caught:
-                        Entry(TaggedAskOrTell, _draft).parse(
-                            {"v": {"kind": "ask", "text": 1}}
-                        )
+                assert caught.value.errors == ("$.v.text: the schema expects a string",)
 
-                    assert caught.value.errors == (
-                        "$.v.text: the value does not fit `type` of the schema",
-                    )
-
-    def when_a_union_has_one_object_member():
+    def when_a_union_has_one_member_that_is_not_a_scalar():
         @pytest.mark.parametrize(
             "model",
             [
                 pytest.param(OptionalBrief, id="model-or-none"),
-                pytest.param(ListOrBrief, id="list-or-model"),
+                pytest.param(BriefOrStr, id="model-or-str"),
             ],
         )
         def it_refuses_an_unknown_key_of_that_member(model: type[Any]):
@@ -908,180 +765,118 @@ def describe_unions():
 
             assert caught.value.errors == ("$.v.z: the schema names no such key",)
 
-        def when_a_list_item_has_the_wrong_type():
-            def it_gives_one_line():
+        def when_the_member_is_a_list_of_models():
+            def it_refuses_an_unknown_key_of_an_item():
                 with pytest.raises(InvalidArgumentsError) as caught:
-                    Entry(ListOrBrief, _draft).parse({"v": [1, "x"]})
+                    Entry(BriefsOrNone, _draft).parse({"v": [{"a": 1, "z": 1}]})
 
                 assert caught.value.errors == (
-                    "$.v[1]: the value does not fit `type` of the schema",
+                    "$.v[0].z: the schema names no such key",
                 )
 
-    def when_a_union_has_no_object_member():
+            def when_an_item_has_the_wrong_type():
+                def it_gives_one_line_that_names_the_expected_type():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(BriefsOrNone, _draft).parse({"v": [{"a": 1}, "x"]})
+
+                    assert caught.value.errors == (
+                        "$.v[1]: the schema expects an object",
+                    )
+
+        def when_the_member_is_any():
+            def it_keeps_each_key_of_the_value():
+                entry = Entry(AnyOrInt, lambda m: DraftWritten(title=str(m.v)))
+
+                event = entry.parse({"v": {"k": {"deep": 1}}})
+
+                assert event == DraftWritten(title="{'k': {'deep': 1}}")
+
+    def when_a_union_has_only_scalar_members():
         def it_builds_the_event():
             event = Entry(IntOrStr, _draft).parse({"v": "s"})
 
             assert event == DraftWritten(title="IntOrStr")
 
 
-def _refusal(model: type[Any]) -> str:
-    with pytest.raises(ContractError) as caught:
-        Entry(model, _draft)
-    return str(caught.value)
+def describe_limits():
+    def when_a_union_holds_a_class_and_a_dict():
+        def it_builds_the_contract_and_accepts_an_unknown_key():
+            entry = Entry(ModelOrDict, lambda m: DraftWritten(title=repr(m.v)))
+
+            event = entry.parse({"v": {"a": 1, "z": 2}})
+
+            assert event == DraftWritten(title="Brief(a=1)")
+
+    def when_a_field_is_json_of_a_model():
+        def it_builds_the_contract_and_accepts_an_unknown_key_in_the_string():
+            entry = Entry(JsonBrief, lambda m: DraftWritten(title=repr(m.v)))
+
+            event = entry.parse({"v": json.dumps({"a": 1, "z": 2})})
+
+            assert event == DraftWritten(title="Brief(a=1)")
+
+    def when_the_author_writes_the_schema_of_a_field():
+        def it_builds_the_contract_and_accepts_an_unknown_key():
+            entry = Entry(BareObject, lambda m: DraftWritten(title=repr(m.v)))
+
+            event = entry.parse({"v": {"a": 1, "z": 2}})
+
+            assert event == DraftWritten(title="Brief(a=1)")
+
+    def when_a_dict_key_type_parses_two_keys_to_one():
+        def it_builds_the_contract_and_keeps_one_of_the_two_keys():
+            key = "6f1c2b3a-0000-4000-8000-00000000000a"
+            entry = Entry(ById, lambda m: DraftWritten(title=str(len(m.v))))
+
+            event = entry.parse({"v": {key: 1, key.upper(): 2}})
+
+            assert event == DraftWritten(title="1")
 
 
-def describe_schema_rules():
-    def when_a_schema_has_a_keyword_that_the_contract_cannot_judge():
-        @pytest.mark.parametrize(
-            ("model", "start"),
-            [
-                pytest.param(
-                    JsonBrief,
-                    "JsonBrief.v has the JSON Schema keyword `contentMediaType`",
-                    id="json-string",
-                ),
-                pytest.param(
-                    PatternKeys,
-                    "PatternKeys.v has the JSON Schema keyword `patternProperties`",
-                    id="pattern-key",
-                ),
-                pytest.param(
-                    NegatedCount,
-                    "NegatedCount.v has the JSON Schema keyword `not`",
-                    id="unknown-keyword",
-                ),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any], start: str):
-            assert _refusal(model).startswith(start)
-
-    def when_an_object_schema_is_written_by_hand():
-        @pytest.mark.parametrize(
-            "model",
-            [
-                pytest.param(BareObject, id="object-with-no-keys"),
-                pytest.param(HandWrittenObject, id="object-with-own-keys"),
-                pytest.param(OnlyDescribed, id="schema-with-no-type"),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any]):
-            message = _refusal(model)
-
-            assert message.startswith(f"{model.__name__}.v can hold an object")
-            assert "that no class, dict type or `Any` made" in message
-
-    def when_a_class_schema_names_a_key_that_the_class_does_not_read():
-        @pytest.mark.parametrize(
-            ("model", "key"),
-            [
-                pytest.param(ExtraKeyInSchema, "a", id="json-schema-extra"),
-                pytest.param(Stamped, "stamp", id="dataclass-field-not-in-init"),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any], key: str):
-            assert _refusal(model).startswith(
-                f"{model.__name__} names the key `{key}` in its schema, "
-                f"but the class does not read it"
-            )
-
-        def when_validate_by_alias_is_off():
-            def it_refuses_the_contract_or_parses_the_key_of_the_schema():
-                # pydantic 2.12 names the alias in the schema and reads the name.
-                # pydantic 2.14 names the name.
-                try:
-                    entry = Entry(
-                        AliasOnlyByName, lambda m: DraftWritten(title=str(m.a))
-                    )
-                except ContractError as caught:
-                    assert str(caught).startswith(
-                        "AliasOnlyByName names the key `A` in its schema"
-                    )
-                    return
-                (key,) = entry.schema()["properties"]
-
-                assert entry.parse({key: 5}) == DraftWritten(title="5")
-
-    def when_a_schema_is_changed_after_pydantic_made_it():
-        @pytest.mark.parametrize(
-            "model",
-            [
-                pytest.param(OpenDict, id="json-schema-extra-of-a-dict-field"),
-                pytest.param(HoldsInner, id="custom-json-schema-method"),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any]):
-            assert _refusal(model).startswith(
-                f"{model.__name__}.v has a schema that was changed after pydantic "
-                f"made it"
-            )
-
-    def when_a_class_schema_allows_extra_keys():
-        def when_the_class_ignores_extra_keys():
-            def it_refuses_the_contract():
-                assert _refusal(OpenSchema).startswith(
-                    "OpenSchema allows extra keys in its schema, but the class "
-                    "ignores extra keys"
-                )
-
-    def when_a_field_has_a_validation_alias_that_is_not_a_string():
-        @pytest.mark.parametrize(
-            "model",
-            [
-                pytest.param(PathAlias, id="alias-path"),
-                pytest.param(ChoiceAlias, id="alias-choices"),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any]):
-            assert _refusal(model).startswith(
-                f"{model.__name__}.a has a validation alias that is an `AliasPath` "
-                f"or `AliasChoices`"
-            )
-
-    def when_a_dict_key_type_can_parse_two_keys_to_one():
-        @pytest.mark.parametrize(
-            ("model", "kind"),
-            [
-                pytest.param(ById, "uuid", id="uuid"),
-                pytest.param(ByRank, "int", id="int"),
-                pytest.param(ByWeight, "float", id="float"),
-                pytest.param(ByLowerName, "str", id="str-to-lower"),
-                pytest.param(LowerConfig, "str", id="str-to-lower-in-config"),
-                pytest.param(
-                    LowerConfigThroughAlias, "str", id="str-to-lower-in-config-alias"
-                ),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any], kind: str):
-            assert _refusal(model).startswith(
-                f"{model.__name__}.v has a dict key of the type `{kind}`"
-            )
-
-    def when_a_dict_key_type_keeps_each_key():
-        @pytest.mark.parametrize(
-            ("model", "key"),
-            [
-                pytest.param(ByName, "any name", id="str"),
-                pytest.param(ByTag, "a", id="literal"),
-                pytest.param(ByShade, "dark", id="string-enum"),
-            ],
-        )
-        def it_builds_the_event(model: type[Any], key: str):
-            entry = Entry(model, lambda m: DraftWritten(title=str(len(m.v))))
-
-            assert entry.parse({"v": {key: 1}}) == DraftWritten(title="1")
-
-    def describe_published_schema():
-        def it_holds_only_the_keywords_of_json_schema():
+def describe_published_schema():
+    def when_pydantic_makes_a_class_node():
+        def it_adds_only_additional_properties_false():
             schema = Entry.of(OutlineSubmitted).schema()
 
-            assert set(_schema_of_def(schema, "Section")) == {
-                "additionalProperties",
-                "properties",
-                "required",
-                "title",
-                "type",
+            assert _schema_of_def(schema, "Section") == {
+                "additionalProperties": False,
+                "properties": {"heading": {"title": "Heading", "type": "string"}},
+                "required": ["heading"],
+                "title": "Section",
+                "type": "object",
             }
-            assert "x-" not in json.dumps(schema)
+
+    def when_a_field_is_named_after_a_schema_keyword():
+        def it_builds_the_member_that_the_tag_names():
+            entry = Entry(KeywordNames, lambda m: DraftWritten(title=m.default.kind))
+
+            event = entry.parse(
+                {
+                    "type": {"a": 1},
+                    "description": [1],
+                    "default": {"kind": "tell", "text": "t"},
+                }
+            )
+
+            assert event == DraftWritten(title="tell")
+
+        def it_refuses_an_unknown_key_in_the_value_of_that_field():
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(KeywordNames, _draft).parse(
+                    {"type": {"a": 1}, "default": {"kind": "ask", "text": "t", "z": 1}}
+                )
+
+            assert caught.value.errors == ("$.default.z: the schema names no such key",)
+
+    def when_a_class_is_named_after_a_schema_keyword():
+        def it_closes_the_class():
+            named = create_model("title", v=(int, ...))
+            holder = create_model("Holder", h=(named, ...))
+
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(holder, _draft).parse({"h": {"v": 1, "z": 2}})
+
+            assert caught.value.errors == ("$.h.z: the schema names no such key",)
 
 
 def describe_answer():
@@ -1244,11 +1039,6 @@ def describe_view():
         def it_raises_contract_error():
             with pytest.raises(ContractError, match=r"Summary has no JSON object"):
                 View(DraftWritten, Summary, lambda e: Summary(text=e.title))
-
-    def when_a_serializer_has_no_return_type():
-        def it_raises_contract_error_that_names_the_field():
-            with pytest.raises(ContractError, match=r"LooseCard\.count has a custom"):
-                View(DraftWritten, LooseCard, lambda e: LooseCard(count=1))
 
     def when_only_the_serializer_gives_a_field_a_json_type():
         def it_dumps_the_serialized_field():

@@ -27,10 +27,7 @@ from langgraph_events._thread_phase import (
     Unfinished,
     Waiting,
 )
-from langgraph_events.mcp._contract import HostAdvice, View
-from langgraph_events.mcp._schema_rules import (
-    JsonObject,  # noqa: TC001 - pydantic reads it at runtime
-)
+from langgraph_events.mcp._contract import HostAdvice, JsonObject, View
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
