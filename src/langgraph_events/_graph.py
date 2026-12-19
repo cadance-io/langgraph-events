@@ -95,10 +95,9 @@ class GraphState(NamedTuple):
     :meth:`EventGraph.get_state` raises :class:`UnreadableInterruptError` for
     an open interrupt whose value is not an :class:`Interrupted`.
 
-    It can be an answered question in three cases. LangGraph older than 1.2.13
-    reports each question of a step until the step completes. With a
-    ``checkpoint_id`` in the config, LangGraph reports each question of that
-    checkpoint, also after its answer. A resume can fail after LangGraph stored
+    It can be an answered question in two cases. With a ``checkpoint_id`` in
+    the config, LangGraph reports each question of that checkpoint, also
+    after its answer. A resume can fail after LangGraph stored
     the answer. A later ``resume()`` then applies the stored answer and ignores
     its own value, a :class:`Dismissed` too.
     """
