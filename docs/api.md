@@ -241,6 +241,22 @@ Requires `[mcp]`. See [MCP Wire Contracts](mcp.md). The adapter that serves thes
 | `HostAdvice` | Enum | `ASK_PERSON` or `HOST_CAN_DECIDE`. The advice of an answer contract on who answers a question. The library cannot check who decided an answer |
 | `ContractError` | Exception | A `TypeError`. Raised when a contract is built: a class that is not an `Event`, an abstract event class, a question type that is not an `Interrupted` subclass, a model that cannot go on the wire, or an input schema that breaks a rule of [Input schema rules](mcp.md#input-schema-rules). See [Classes that a contract refuses](mcp.md#classes-that-a-contract-refuses) and [Field types](mcp.md#field-types) |
 | `InvalidArgumentsError` | Exception | A `ValueError`. Raised by `parse()` when the arguments do not fit the contract. `errors` holds one line per problem: the path and the reason. The lines come from the schema, or from pydantic when the schema finds no problem. See [Strict validation](mcp.md#strict-validation) |
+| `ThreadReport` | Dataclass | What a host reads of one thread: `thread_id`, `cursor` (the count of events), `phase`, `state` and `instruction`. It holds no event. See [The thread report](mcp.md#the-thread-report) |
+| `ReportedPhase` | Type alias | `ReportedNotStarted \| ReportedSettled \| ReportedStopped \| ReportedWaiting \| ReportedFailed \| ReportedUnfinished \| ReportedStranded`, tagged by `status`. See [Phases](mcp.md#phases) |
+| `ReportedNotStarted`, `ReportedSettled` | Dataclass | The thread holds no event, or it holds events and no step is left to run |
+| `ReportedStopped` | Dataclass | The last run ended on a stop event. `reason` is a `StopReason` |
+| `StopReason` | Type alias | A `Literal` that names the class of the stop event: `deadline`, `pause_signal`, `paused`, `stop_signal`, `cancelled`, `max_rounds`, `abandoned`, `unresumable` or `halted` |
+| `ReportedWaiting` | Dataclass | `questions` holds each `Question`. `unanswerable` holds each `Unanswerable` |
+| `Question` | Dataclass | An open interrupt that the host can answer: `interrupt_id`, `type`, `data`, `answer_schema` and `host_advice` |
+| `Unanswerable` | Dataclass | An open interrupt with no `Answer` contract: `type` and `node`. It holds no id |
+| `ReportedFailed`, `ReportedUnfinished` | Dataclass | `nodes` names each step with a stored error, or each step that is left to run |
+| `ReportedStranded` | Dataclass | `types` holds the type name of each interrupt of a step that this graph cannot schedule |
+| `EventsPage`, `ShownEvent` | Dataclass | The shown events from one index, with `next` and `omitted`. See [The events page](mcp.md#the-events-page) |
+| `TurnRan`, `TurnFailed`, `ThreadRead` | Dataclass | A result that ran or read a thread: `thread` and `events` |
+| `StaleCursor`, `SendRefused`, `StaleInterruptId`, `AnswerRefused` | Dataclass | A refusal: `thread` and `message`. Nothing ran |
+| `InvalidInput`, `ThreadRefused` | Dataclass | A refusal with no thread data. `InvalidInput.errors` holds one line per problem |
+| `StartResult`, `SendResult`, `AnswerResult`, `StatusResult` | Type alias | The results of one tool, tagged by `outcome`. See [Outcomes](mcp.md#outcomes) |
+| `to_wire(result) -> dict` | Function | The JSON object of one result |
 
 ## Serde Subpackage
 

@@ -54,6 +54,9 @@ Each row is one breaking change.
   - `parse()` raises `TypeError` when `build` returns a value that is not an `Event`. A `TypeError` from the constructor of the model is raised as is. `View.dump()` raises `TypeError` when `render` returns no instance of the model.
   - `Answer.host_advice` holds the advice of the contract on who answers a question: `HostAdvice.ASK_PERSON`, the default, or `HostAdvice.HOST_CAN_DECIDE`. The library cannot check who decided an answer.
   - An import of `langgraph_events.mcp` without the extra raises `ModuleNotFoundError` that names the install command.
+  - A host reads a thread as one `ThreadReport`: the thread id, the `cursor` (the count of events), the phase, an optional state object and one instruction. The phase is one of `not_started`, `settled`, `stopped`, `waiting`, `failed`, `unfinished` or `stranded`. A `waiting` phase lists each question with its `interrupt_id`, its data, its `answer_schema` and its `host_advice`. An interrupt with no answer contract is listed as `unanswerable`, with no id. A `failed` phase holds only node names, and a `stranded` phase holds only type names. See [What a host reads](docs/mcp.md#what-a-host-reads).
+  - Each tool call gives one result type: `TurnRan`, `TurnFailed`, `ThreadRead`, `StaleInterruptId`, `StaleCursor`, `SendRefused`, `AnswerRefused`, `InvalidInput` or `ThreadRefused`. `to_wire()` gives its JSON object, tagged by `outcome`.
+  - A result that ran or read holds an `EventsPage`: the shown events from one index up to a limit, the index `next` for the rest, and the count `omitted`. A refusal holds the report and no events. Only an event whose exact class has a `View` is shown.
 
 ### Fixed
 

@@ -1,6 +1,6 @@
 # MCP Wire Contracts
 
-`langgraph_events.mcp` holds the wire contracts for a [Model Context Protocol](https://modelcontextprotocol.io) server. A contract turns JSON tool arguments into an event, or an event into JSON. The adapter that serves these contracts as MCP tools is not part of this release yet.
+`langgraph_events.mcp` holds the wire contracts for a [Model Context Protocol](https://modelcontextprotocol.io) server, and the result types that a host reads. A contract turns JSON tool arguments into an event, or an event into JSON. The adapter that serves these contracts as MCP tools is not part of this release yet.
 
 ## Install
 
@@ -235,3 +235,120 @@ These unions are accepted: a union with a discriminator on a field, `Model | Non
 For a discriminated union, a problem in the member that the tag names gets its own line, for example `$.v.z: the schema names no such key`. This holds when the tag is a string and the union is not nested in another discriminated union. Else the line names the union, for example ``$.v: the value does not fit `oneOf` of the schema``.
 
 A view does not check this rule, because `dump()` reads no input.
+
+## What a host reads
+
+A host reads a thread as one `ThreadReport`. The report holds no event. A result that ran or read a thread also holds an `EventsPage`. The adapter that makes these results is not part of this release yet. This section states the types and the rules that it will use.
+
+### The thread report
+
+```json
+{
+  "thread": {
+    "thread_id": "thread-7",
+    "cursor": 2,
+    "phase": {
+      "questions": [
+        {
+          "interrupt_id": "8f1c",
+          "type": "ApprovalRequested",
+          "data": {"draft": "Q3 plan"},
+          "answer_schema": {
+            "additionalProperties": false,
+            "properties": {"approved": {"title": "Approved", "type": "boolean"}},
+            "required": ["approved"],
+            "title": "ApprovalSubmitted",
+            "type": "object"
+          },
+          "host_advice": "ask_person"
+        }
+      ],
+      "unanswerable": [],
+      "status": "waiting"
+    },
+    "state": null,
+    "instruction": "Stop. Show each question to the person. Call review_answer only with the answer of the person."
+  },
+  "events": {
+    "events": [{"index": 1, "type": "DraftWritten", "data": {"title": "Q3 plan"}}],
+    "next": 2,
+    "omitted": 0
+  },
+  "outcome": "read"
+}
+```
+
+| Field | What it holds |
+|---|---|
+| `thread_id` | The id of the thread |
+| `cursor` | The count of events in the log |
+| `phase` | The phase of the thread, tagged by `status`. See the table below |
+| `state` | The object that the state function of the server returns, or `null` with no state function. The function must return a `dict`. Else the report raises `TypeError` |
+| `instruction` | The next step for the host. It follows from `phase` only |
+
+### Phases
+
+Each phase of [The phase of a thread](control-flow.md#the-phase-of-a-thread) has one reported form. `<p>` is the tool prefix of the server.
+
+| `status` | Fields | `instruction` |
+|---|---|---|
+| `waiting`, a question with `ask_person` | `questions`, `unanswerable` | Stop. Show each question to the person. Call `<p>_answer` only with the answer of the person. |
+| `waiting`, each question `host_can_decide` | `questions`, `unanswerable` | Answer each question with `<p>_answer`. Each answer must fit its answer_schema. |
+| `waiting`, no question | `questions`, `unanswerable` | This thread waits on a question that this server cannot take. Tell the person. |
+| `failed` | `nodes` | Do not send or answer. A step of the thread failed. Tell the person that the server owner must recover the thread. |
+| `unfinished` | `nodes` | Do not send or answer. A turn can be live. Read `<p>_status` later. If the status stays, tell the person. |
+| `stranded` | `types` | Do not send or answer. The thread waits on a question of a step that this server no longer runs. Tell the person. |
+| `stopped`, reason `max_rounds` | `reason` | The last turn passed the round limit of the server. Tell the person. `<p>_send` starts a new turn. |
+| `stopped`, reason `deadline`, `pause_signal`, `paused`, `stop_signal` or `cancelled` | `reason` | The last turn stopped before it ended. The server does not continue it. Tell the person. `<p>_send` starts a new turn. |
+| `stopped`, reason `abandoned`, `unresumable` or `halted` | `reason` | The last turn ended on a stop of the graph. `<p>_send` starts a new turn. |
+| `settled`, `not_started` | none | Send the next input with `<p>_send`. |
+
+The text of an instruction has no backticks. The table uses them to mark a tool name.
+
+A `waiting` phase lists each open interrupt one time. An interrupt whose exact class has an `Answer` contract is a question: its `interrupt_id`, its type name, its data, the `answer_schema` of the contract and its `host_advice`. The data comes from the `View` of that exact class, or from `View.of(<class>)` when the server has no view for it. An interrupt with no contract is in `unanswerable`, with its type name and its node name, and with no id.
+
+A `failed` phase holds only node names. A `stranded` phase holds only type names. The stored error text, each stored answer, the data of a stranded question and each open question of another step stay on the server.
+
+`reason` of a `stopped` phase names the class of the last event, the most specific class first:
+
+| `reason` | Event class |
+|---|---|
+| `deadline` | `RunPausedOnDeadline` |
+| `pause_signal` | `RunPausedOnSignal` |
+| `paused` | Another subclass of `RunPaused` |
+| `stop_signal` | `CancelledOnSignal` |
+| `cancelled` | `Cancelled` |
+| `max_rounds` | `MaxRoundsExceeded` |
+| `abandoned` | `Abandoned` |
+| `unresumable` | `Unresumable` |
+| `halted` | Another subclass of `Halted`, or `Halted` |
+
+### Outcomes
+
+Each tool call gives one result. `outcome` tags it.
+
+| `outcome` | Type | Fields | Tools |
+|---|---|---|---|
+| `ran` | `TurnRan` | `thread`, `events` | start, send, answer |
+| `run_failed` | `TurnFailed` | `thread`, `events` | start, send, answer |
+| `read` | `ThreadRead` | `thread`, `events` | status |
+| `stale_cursor` | `StaleCursor` | `thread`, `message` | send, status |
+| `send_refused` | `SendRefused` | `thread`, `message` | send |
+| `stale_interrupt_id` | `StaleInterruptId` | `thread`, `message` | answer |
+| `answer_refused` | `AnswerRefused` | `thread`, `message` | answer |
+| `invalid_input` | `InvalidInput` | `message`, `errors` | each tool |
+| `thread_refused` | `ThreadRefused` | `message` | each tool |
+
+A refusal holds the report and no events. `InvalidInput` and `ThreadRefused` hold no thread data. `to_wire(result)` gives the JSON object of a result. The aliases `StartResult`, `SendResult`, `AnswerResult` and `StatusResult` hold the results of each tool, tagged by `outcome`.
+
+### The events page
+
+An `EventsPage` holds the shown events of the log from one index, in log order, up to a limit. An event is shown only when the server has a `View` for its exact class. A subclass of a viewed class is not shown.
+
+| Field | What it holds |
+|---|---|
+| `events` | Each shown event: its `index` in the log, its type name and its `data` from the view |
+| `next` | The index from which the next read starts. When `omitted` is 0, it is the count of events in the log |
+| `omitted` | The count of shown events from `next` that the page does not hold |
+
+To read the rest, read again from `next`. Each shown event is then in one page only.
