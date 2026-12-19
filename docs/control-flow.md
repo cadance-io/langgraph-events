@@ -501,7 +501,7 @@ if log.latest(RunPaused):
     ...
 ```
 
-The router advances the cursor past `RunPaused`, so the next call excludes the old `RunPaused` from `new_events`. The cursor also ends past each `Halted` event, `MaxRoundsExceeded` included, so the next call dispatches its own seeds. Unlike a `Halted` event, a `RunPaused` can reach a handler. Unlike `Interrupted`, which writes a pending interrupt task that `resume()` answers with `Command(resume=value)`, `RunPaused` writes **no** checkpoint task. The caller makes the next call with the same `thread_id` and a fresh deadline, and LangGraph replays from the last completed node.
+The router advances the cursor past `RunPaused`, so the next call excludes the old `RunPaused` from `new_events`. After a `Halted` event, `MaxRoundsExceeded` included, the next call dispatches its own seeds. It does not give the stored halt to a reducer. Unlike a `Halted` event, a `RunPaused` can reach a handler. Unlike `Interrupted`, which writes a pending interrupt task that `resume()` answers with `Command(resume=value)`, `RunPaused` writes **no** checkpoint task. The caller makes the next call with the same `thread_id` and a fresh deadline, and LangGraph replays from the last completed node.
 
 Rules, shared with the signal pause:
 

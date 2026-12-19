@@ -51,6 +51,7 @@ from langgraph_events import (
     Event,
     EventGraph,
     EventLog,
+    FoldReducer,
     Halted,
     HandlerRaised,
     IntegrationEvent,
@@ -214,31 +215,37 @@ def _pong(event: _Pinged) -> _Ponged:
     return _Ponged()
 
 
-def _halted_graph(thread_id: str) -> tuple[EventGraph, dict[str, typing.Any]]:
+def _halted_graph(
+    thread_id: str, reducers: list[typing.Any] | None = None
+) -> tuple[EventGraph, dict[str, typing.Any]]:
     """Checkpointed graph with ``max_rounds=3`` whose thread halted on
     ``MaxRoundsExceeded``, plus its config."""
-    graph = EventGraph([_loop_again, _pong], checkpointer=MemorySaver(), max_rounds=3)
+    graph = EventGraph(
+        [_loop_again, _pong],
+        checkpointer=MemorySaver(),
+        max_rounds=3,
+        reducers=reducers,
+    )
     config = {"configurable": {"thread_id": thread_id}}
     graph.invoke(_Looped(), config=config)
     return graph, config
 
 
-def _halted_before_the_fix(
-    thread_id: str,
-) -> tuple[EventGraph, dict[str, typing.Any]]:
-    """Like :func:`_halted_graph`, with the cursor on the ``MaxRoundsExceeded``.
-
-    A library version before the fix of #295 stored this shape. The direct
-    write of ``_cursor`` stands in for that older version, the system
-    boundary. All the other channels match its stored values.
-    """
-    graph, config = _halted_graph(thread_id)
-    cursor = graph.compiled.get_state(config).values["_cursor"]
-    graph.compiled.bulk_update_state(
-        config,
-        [[StateUpdate({"_cursor": cursor - 1}, "__seed__")], [StateUpdate(None, END)]],
+def _halts() -> Reducer[Halted, str]:
+    """A reducer that collects the class name of each ``Halted`` event."""
+    return Reducer[Halted, str](
+        "halts", event_type=Halted, fn=lambda e: [type(e).__name__]
     )
-    return graph, config
+
+
+def _halt_count() -> FoldReducer[int, Halted]:
+    """A ``fold=`` reducer that counts the ``Halted`` events."""
+    return FoldReducer[int, Halted](
+        "halt_count",
+        event_type=Halted,
+        default_factory=int,
+        fold=lambda state, event: state + 1,
+    )
 
 
 class _ConfirmationRequested(Interrupted):
@@ -3706,14 +3713,41 @@ def describe_EventGraph():
                     assert log.has(Abandoned)
                     assert log.has(_Ponged)
 
-            def describe_a_new_event_after_a_halt_stored_before_the_fix():
+                def it_does_not_collect_the_stored_halt_in_a_reducer():
+                    graph, config = _halted_graph("halt-reducer", [_halts()])
 
-                def it_dispatches_the_event_in_the_next_run():
-                    graph, config = _halted_before_the_fix("old-halt-ping")
+                    graph.invoke(_Pinged(), config=config)
 
-                    log = graph.invoke(_Pinged(), config=config)
+                    assert graph.compiled.get_state(config).values["halts"] == []
 
-                    assert log.has(_Ponged)
+                def it_does_not_collect_the_stored_halt_in_a_fold():
+                    graph, config = _halted_graph("halt-fold", [_halt_count()])
+
+                    graph.invoke(_Pinged(), config=config)
+
+                    assert graph.compiled.get_state(config).values["halt_count"] == 0
+
+            def describe_a_seed_equal_to_the_stored_halt():
+
+                def it_collects_the_seeded_halt():
+                    graph, config = _halted_graph("halt-seeded", [_halts()])
+
+                    graph.invoke(
+                        [MaxRoundsExceeded(rounds=3), _Pinged()], config=config
+                    )
+
+                    assert graph.compiled.get_state(config).values["halts"] == [
+                        "MaxRoundsExceeded"
+                    ]
+
+                def it_halts_the_run_before_the_other_seeds():
+                    graph, config = _halted_graph("halt-seeded-ping")
+
+                    log = graph.invoke(
+                        [MaxRoundsExceeded(rounds=3), _Pinged()], config=config
+                    )
+
+                    assert not log.has(_Ponged)
 
         def describe_streamed_recursion_limit():
 
