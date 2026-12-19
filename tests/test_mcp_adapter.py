@@ -7,6 +7,7 @@ through an in-memory fastmcp client, as a host does.
 import asyncio
 import contextlib
 import itertools
+import json
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -16,18 +17,22 @@ from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from jsonschema import Draft202012Validator
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from pydantic import BaseModel
 
 from langgraph_events import (
+    DomainEvent,
     Event,
     EventGraph,
     IntegrationEvent,
     Interrupted,
+    Namespace,
     Reducer,
     on,
 )
 from langgraph_events.mcp import (
     Answer,
+    ContractError,
     Entry,
     EventLoopTurnLock,
     MCPAdapter,
@@ -35,8 +40,10 @@ from langgraph_events.mcp import (
     ThreadAction,
     ThreadRefusedError,
     View,
+    to_wire,
 )
 from langgraph_events.mcp._report import output_schema
+from langgraph_events.serde import NamespaceAwareSerde
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -79,6 +86,14 @@ class ReviewCompleted(IntegrationEvent):
 class Decided(IntegrationEvent):
     choice: str
     draft: str
+
+
+class Billing(Namespace):
+    class Approval(Interrupted):
+        draft: str = ""
+
+    class Noted(DomainEvent):
+        title: str
 
 
 class Address(BaseModel):
@@ -171,6 +186,26 @@ def recording(ran: list[bool]) -> Any:
 @on(StartReview)
 def fails(event: StartReview) -> DraftWritten:
     raise RuntimeError("secret detail of the server")
+
+
+@on(StartReview)
+def ask_billing(event: StartReview) -> Billing.Approval:
+    return Billing.Approval(draft=event.title)
+
+
+@on(StartReview)
+def note_billing(event: StartReview) -> Billing.Noted:
+    return Billing.Noted(title=event.title)
+
+
+class XorCipher:
+    """A test cipher for `EncryptedSerializer`. It keeps no secret."""
+
+    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
+        return "xor", bytes(b ^ 1 for b in plaintext)
+
+    def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
+        return bytes(b ^ 1 for b in ciphertext)
 
 
 # --- Helpers ---------------------------------------------------------------------
@@ -337,6 +372,117 @@ def describe_init():
                     turn_lock=EventLoopTurnLock(),
                 )
 
+    def when_a_class_nested_in_a_class_reaches_the_host():
+        def when_the_serde_is_not_namespace_aware():
+            @pytest.mark.parametrize(
+                ("handlers", "overrides"),
+                [
+                    pytest.param(
+                        (ask_billing,),
+                        {"answers": [Answer.of(Billing.Approval, ApprovalSubmitted)]},
+                        id="interrupt class",
+                    ),
+                    pytest.param(
+                        (note_billing,),
+                        {"answers": [], "events": [View.of(Billing.Noted)]},
+                        id="viewed event class",
+                    ),
+                ],
+            )
+            def it_raises_contract_error_that_names_the_class_and_the_serde(
+                handlers, overrides
+            ):
+                with pytest.raises(
+                    ContractError,
+                    match=r"^Billing\.\w+ is a class nested in a class, and the serde "
+                    r"of the checkpointer is not a NamespaceAwareSerde\. LangGraph's "
+                    r"default serde stores only the short name of a class, so the "
+                    r"adapter cannot read this class back\. Build the checkpointer "
+                    r"with serde=NamespaceAwareSerde\(\), or wrap "
+                    r"NamespaceAwareSerde\(\) in your serde\.$",
+                ):
+                    adapter_of(review_graph(*handlers), **overrides)
+
+        def when_the_serde_is_namespace_aware():
+            async def it_answers_the_question():
+                graph = review_graph(
+                    ask_billing,
+                    complete,
+                    checkpointer=InMemorySaver(serde=NamespaceAwareSerde()),
+                )
+                adapter = adapter_of(
+                    graph, answers=[Answer.of(Billing.Approval, ApprovalSubmitted)]
+                )
+                first = await started(adapter)
+                result = await call(
+                    adapter,
+                    "answer",
+                    {
+                        "thread_id": "thread-1",
+                        "interrupt_id": question_of(first)["interrupt_id"],
+                        "answer": {"approved": True},
+                    },
+                )
+                assert question_of(first)["type"] == "Billing.Approval"
+                assert result["thread"]["phase"] == {"status": "settled"}
+
+        def when_an_encrypted_serde_wraps_the_namespace_aware_serde():
+            def it_accepts_the_graph():
+                serde = EncryptedSerializer(XorCipher(), NamespaceAwareSerde())
+                graph = review_graph(
+                    note_billing, checkpointer=InMemorySaver(serde=serde)
+                )
+                adapter = adapter_of(graph, answers=[], events=[View.of(Billing.Noted)])
+                assert len(adapter.tools) == 4
+
+    def when_a_class_in_a_function_body_reaches_the_host():
+        def it_raises_contract_error_that_names_the_class():
+            class Noted(IntegrationEvent):
+                title: str
+
+            graph = review_graph(
+                write, checkpointer=InMemorySaver(serde=NamespaceAwareSerde())
+            )
+            with pytest.raises(
+                ContractError,
+                match=r"\.<locals>\.Noted is defined in a function body\. No serde "
+                r"can read it back from a checkpoint\. Define it at module level, "
+                r"or in a class body\.$",
+            ):
+                adapter_of(graph, events=[View.of(Noted)])
+
+    def when_the_entry_is_not_an_entry_contract():
+        @pytest.mark.parametrize(
+            ("entry", "kind"),
+            [
+                pytest.param(APPROVAL, "Answer", id="an answer"),
+                pytest.param(View.of(StartReview), "View", id="a view"),
+            ],
+        )
+        def it_raises_contract_error(entry, kind):
+            with pytest.raises(
+                ContractError,
+                match=rf"^entry= takes an Entry, not {kind}\. Pass "
+                r"Entry\.of\(<event class>\) or Entry\(<model>, <build>\)\.$",
+            ):
+                adapter_of(review_graph(), entry=entry)
+
+    def when_the_turn_lock_is_not_a_lock_function():
+        @pytest.mark.parametrize(
+            "turn_lock",
+            [
+                pytest.param(EventLoopTurnLock, id="a class"),
+                pytest.param(asyncio.Lock(), id="a lock object"),
+            ],
+        )
+        def it_raises_type_error(turn_lock):
+            with pytest.raises(
+                TypeError,
+                match=r"^turn_lock= must be a function of a config that returns an "
+                r"async context manager, for example EventLoopTurnLock\(\)\. It got ",
+            ):
+                adapter_of(review_graph(), turn_lock=turn_lock)
+
 
 def describe_tools():
     def when_a_minter_is_given():
@@ -373,6 +519,17 @@ def describe_tools():
             bad = {"title": "t", "address": {"city": 5}}
             arguments = {"thread_id": "t", "cursor": 0, "input": bad}
             assert len(list(validator.iter_errors(arguments))) == 1
+
+
+def describe_content():
+    async def it_holds_the_structured_result_as_json_text():
+        async with Client(server_of(adapter_of(review_graph()))) as client:
+            result = await client.call_tool(
+                "review_start", {"input": {"title": "Q3 plan"}}
+            )
+        (text,) = result.content
+        assert json.loads(text.text) == result.structured_content
+        assert question_of(result.structured_content)["answer_schema"]
 
 
 def describe_schemas():
@@ -462,6 +619,18 @@ def describe_start():
             graph.invoke(StartReview(title="old"), config=config_of("thread-1"))
             with pytest.raises(ToolError, match="new_thread_id must return an id"):
                 await started(adapter_of(graph))
+
+    def when_the_turn_shows_more_events_than_the_page_limit():
+        async def it_gives_fifty_events_and_the_count_of_the_rest():
+            @on(DraftWritten)
+            def again(event: DraftWritten) -> DraftWritten | None:
+                count = int(event.title)
+                return DraftWritten(title=str(count + 1)) if count < 60 else None
+
+            graph = review_graph(write, again)
+            result = await call(adapter_of(graph), "start", {"input": {"title": "1"}})
+            assert len(result["events"]["events"]) == 50
+            assert result["events"]["omitted"] == 10
 
     def when_the_turn_ends_on_a_question():
         async def it_reports_the_question_as_waiting():
@@ -782,8 +951,8 @@ def describe_answer():
             assert first["outcome"] == "ran"
             assert second["outcome"] == "stale_interrupt_id"
             assert second["message"] == (
-                "No open question has this interrupt_id. Nothing ran. Read thread "
-                "for the current questions."
+                "No open question has this interrupt_id. Nothing ran. Follow "
+                "thread.instruction."
             )
 
         def it_runs_the_handler_one_time(repeated):
@@ -1394,6 +1563,100 @@ def describe_thread_hook():
             with pytest.raises(ValueError, match="returned a config for None"):
                 await adapter.status("t")
 
+    def when_the_hook_is_not_an_async_function():
+        async def it_raises_type_error_that_names_the_argument():
+            def sync(thread_id: str, action: ThreadAction) -> Any:
+                return config_of(thread_id)
+
+            adapter = adapter_of(review_graph(write), thread=sync)
+            with pytest.raises(
+                TypeError,
+                match=r"^thread= returned dict, not an awaitable\. thread= must be "
+                r"an async function\.$",
+            ):
+                await adapter.status("t")
+
+    def when_the_hook_returns_no_mapping():
+        async def it_raises_type_error_that_names_the_argument():
+            async def text(thread_id: str, action: ThreadAction) -> Any:
+                return thread_id
+
+            adapter = adapter_of(review_graph(write), thread=text)
+            with pytest.raises(
+                TypeError,
+                match=r"^thread= returned str, not a mapping\. Return a config such "
+                r"as \{'configurable': \{'thread_id': thread_id\}\}\.$",
+            ):
+                await adapter.status("t")
+
+
+def describe_new_thread_id():
+    def when_it_is_not_an_async_function():
+        async def it_raises_type_error_that_names_the_argument():
+            adapter = adapter_of(review_graph(write), new_thread_id=lambda: "t")
+            with pytest.raises(
+                TypeError,
+                match=r"^new_thread_id= returned str, not an awaitable\. "
+                r"new_thread_id= must be an async function\.$",
+            ):
+                await adapter.start({"title": "Q3"})
+
+
+def describe_turn_lock():
+    def when_it_returns_no_async_context_manager():
+        async def it_raises_type_error_that_names_the_argument():
+            @contextlib.contextmanager
+            def sync_lock(config: Any) -> Any:
+                yield
+
+            adapter = adapter_of(review_graph(write), turn_lock=sync_lock)
+            with pytest.raises(
+                TypeError,
+                match=r"^turn_lock= returned _GeneratorContextManager, not an async "
+                r"context manager\. Return one, for example from a function with "
+                r"@contextlib\.asynccontextmanager\.$",
+            ):
+                await adapter.start({"title": "Q3"})
+
+    def when_the_caller_cancels_a_call_that_holds_the_lock():
+        @pytest.fixture
+        async def cancelled() -> tuple[list[bool], Any, MCPAdapter]:
+            gate = Gate()
+            ran: list[bool] = []
+            lock = EventLoopTurnLock()
+
+            @on(ApprovalSubmitted)
+            async def complete(event: ApprovalSubmitted) -> ReviewCompleted:
+                gate.entered.set()
+                await gate.release.wait()
+                ran.append(event.approved)
+                return ReviewCompleted(approved=event.approved)
+
+            adapter = adapter_of(review_graph(write, ask, complete), turn_lock=lock)
+            first = await adapter.start({"title": "Q3"})
+            question = first.thread.phase.questions[0]  # type: ignore[union-attr]
+            answering = asyncio.create_task(
+                adapter.answer("thread-1", question.interrupt_id, {"approved": True})
+            )
+            await gate.entered.wait()
+            answering.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await answering
+            gate.release.set()
+            async with asyncio.timeout(5), lock(config_of("thread-1")):
+                pass
+            return ran, answering, adapter
+
+        def it_raises_cancelled_error_to_the_caller(cancelled):
+            _, answering, _ = cancelled
+            assert answering.cancelled()
+
+        async def it_runs_the_turn_to_its_end_one_time(cancelled):
+            ran, _, adapter = cancelled
+            result = await adapter.status("thread-1")
+            assert ran == [True]
+            assert to_wire(result)["thread"]["phase"] == {"status": "settled"}
+
 
 def describe_progress():
     def when_a_progress_function_is_given():
@@ -1538,6 +1801,17 @@ def describe_arguments():
             (line,) = result["errors"]
             assert len(line) == 200
             assert line == "$." + "k" * 192 + " (cut)"
+
+    def when_an_error_line_is_a_little_longer_than_the_limit():
+        async def it_cuts_the_line():
+            result = await call(
+                adapter_of(review_graph(write)),
+                "send",
+                {"thread_id": "t", "cursor": 0, "input": {"title": "a", "k" * 170: 1}},
+            )
+            (line,) = result["errors"]
+            assert len(line) == 200
+            assert line.endswith(" (cut)")
 
     def when_a_string_holds_a_lone_surrogate():
         @pytest.mark.parametrize(

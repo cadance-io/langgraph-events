@@ -572,8 +572,9 @@ class ThreadReporter:
         match phase:
             case ReportedWaiting(questions=()):
                 return (
-                    "This thread waits on a question that this server cannot take. "
-                    "Tell the person."
+                    "Do not send or answer. This thread waits on a question that this "
+                    "server cannot take. Tell the person that the server owner must "
+                    "recover the thread."
                 )
             case ReportedWaiting(questions=questions, unanswerable=unanswerable):
                 return self._questions_step(questions) + (
@@ -643,7 +644,7 @@ def _by_exact_class[C: AnswerContract | EventView](
         cls = contract.exact_class
         if cls in found:
             raise ValueError(
-                f"{argument}= holds two contracts for {cls.__name__}. A class has "
+                f"{argument}= holds two contracts for {cls.__qualname__}. A class has "
                 f"one contract. Remove one of them."
             )
         found[cls] = contract

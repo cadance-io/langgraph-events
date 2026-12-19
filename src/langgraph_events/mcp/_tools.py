@@ -145,14 +145,8 @@ class _OperationTool(Tool):
     operation: Callable[[Mapping[str, object]], Awaitable[ToolResultCase]]
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        """The result as structured content, and one summary line as content."""
-        result = await self.operation(arguments)
-        wire = to_wire(result)
-        thread = wire.get("thread")
-        summary = thread["instruction"] if isinstance(thread, dict) else wire["message"]
-        return ToolResult(
-            content=f"{result.outcome}: {summary}", structured_content=wire
-        )
+        """The result as structured content. fastmcp writes its JSON as text."""
+        return ToolResult(structured_content=to_wire(await self.operation(arguments)))
 
 
 async def _report_progress(
@@ -238,7 +232,8 @@ def adapter_tools(
             name=f"{name}_status",
             description=(
                 "Read a thread. It changes nothing. Pass after to read events from "
-                "that index."
+                "that index. With no after, the events page is empty. Pass after=0 "
+                "to read the events from the start."
             ),
             parameters=_STATUS.schema(None),
             output_schema=output_schema("status"),

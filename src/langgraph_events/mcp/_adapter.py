@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
+import inspect
 import logging
 import re
 import weakref
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Protocol, cast
 
 from langgraph_events._thread_phase import (
     Failed,
@@ -27,7 +29,12 @@ from langgraph_events._thread_phase import (
     Stranded,
     Waiting,
 )
-from langgraph_events.mcp._contract import InvalidArgumentsError
+from langgraph_events.mcp._contract import (
+    Answer,
+    ContractError,
+    InvalidArgumentsError,
+    View,
+)
 from langgraph_events.mcp._report import (
     EVENT_LIMIT_DEFAULT,
     EVENT_LIMIT_MAX,
@@ -43,19 +50,22 @@ from langgraph_events.mcp._report import (
     TurnRan,
 )
 from langgraph_events.mcp._tools import adapter_tools
+from langgraph_events.serde import NamespaceAwareSerde
 
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
         Awaitable,
         Callable,
-        Mapping,
+        Coroutine,
+        Iterable,
         Sequence,
     )
     from contextlib import AbstractAsyncContextManager
 
     from fastmcp.tools import Tool
     from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.base import BaseCheckpointSaver
 
     from langgraph_events._event import Event
     from langgraph_events._event_log import EventLog
@@ -118,9 +128,10 @@ class EventLoopTurnLock:
     It keeps one `asyncio.Lock` for each thread id. A call holds a reference
     to the lock while it holds or waits for the lock. The entry of a thread id
     goes away after the last call.
-    A call from a second event loop is not woken when the first event loop
-    releases the lock. A server with two or more worker processes, or two event
-    loops, must pass a lock on a shared store.
+    A call from a second event loop waits for ever, or raises `RuntimeError`,
+    when a call of the first event loop holds the lock. A server with two or
+    more worker processes, or two event loops, must pass a lock on a shared
+    store.
     """
 
     def __init__(self) -> None:
@@ -174,8 +185,7 @@ _ANSWER_REFUSED = (
     "Follow thread.instruction."
 )
 _STALE_INTERRUPT_ID = (
-    "No open question has this interrupt_id. Nothing ran. Read thread for the "
-    "current questions."
+    "No open question has this interrupt_id. Nothing ran. Follow thread.instruction."
 )
 _INPUT_DOES_NOT_FIT = (
     "The input does not fit its schema. Fix each line of errors, then call again."
@@ -189,12 +199,14 @@ _ANSWER_DOES_NOT_FIT = (
 class MCPAdapter:
     """One `EventGraph` as four operations for a host model.
 
-    `start`, `send` and `answer` run a turn. `status` reads a thread. Each
-    operation is complete in one call: no run goes on after its call returns.
+    `start`, `send` and `answer` run a turn. `status` reads a thread.
     `tools` gives the four operations as fastmcp tools.
     A write operation does these steps in this order: it checks what needs no
     thread, calls `thread=`, takes `turn_lock=`, reads the phase and the log,
     checks them, runs the turn, reads the report, and releases the lock.
+    The steps from the lock to its release run in their own task. A cancel of
+    the call does not cancel that task: the call raises `CancelledError`, and
+    the turn runs to its end.
     """
 
     def __init__(
@@ -220,9 +232,28 @@ class MCPAdapter:
         passes no run context. With *turns* `None`, the graph runs each turn.
         With *new_thread_id* `None`, `tools` holds no start tool.
 
-        Raises `ValueError` for each refusal above, and `ContractError` from
-        the reporter.
+        Raises `ValueError` for each refusal above. Raises `ContractError` when
+        *entry* is an `Answer` or a `View`, when an interrupt class or a viewed
+        class is nested in a class and the serde of the checkpointer is not a
+        `NamespaceAwareSerde`, when such a class is defined in a function body,
+        and from the reporter. Raises `TypeError` when
+        *turn_lock* is not callable, or is a class that is not an async context
+        manager.
         """
+        if isinstance(entry, Answer | View):
+            raise ContractError(
+                f"entry= takes an Entry, not {type(entry).__name__}. Pass "
+                f"Entry.of(<event class>) or Entry(<model>, <build>)."
+            )
+        if not callable(turn_lock) or (
+            isinstance(turn_lock, type)
+            and not issubclass(turn_lock, contextlib.AbstractAsyncContextManager)
+        ):
+            raise TypeError(
+                f"turn_lock= must be a function of a config that returns an async "
+                f"context manager, for example EventLoopTurnLock(). It got "
+                f"{turn_lock!r}."
+            )
         if not _NAME.fullmatch(name):
             raise ValueError(
                 f"name={name!r} does not match [A-Za-z0-9_-]{{1,57}}. The name is "
@@ -244,6 +275,12 @@ class MCPAdapter:
                 f"Answer({question.__qualname__}, ...) to answers=. An answer for a "
                 f"base class does not cover a subclass."
             )
+        _refuse_unreadable_classes(
+            graph.checkpointer,
+            graph.topology.interrupt_types
+            | reporter.answers.keys()
+            | reporter.views.keys(),
+        )
         if turns is None and graph.topology.context_schema is not None:
             raise ValueError(
                 "The graph needs a run context. MCPAdapter passes none. Pass turns= "
@@ -254,9 +291,10 @@ class MCPAdapter:
         self._entry = entry
         self._reporter = reporter
         self._thread = thread
-        self._turn_lock = turn_lock
+        self._turn_lock: TurnLock = turn_lock
         self._new_thread_id = new_thread_id
         self._turns: TurnStreams = graph if turns is None else turns
+        self._running: set[asyncio.Task[object]] = set()
         self._tools = adapter_tools(
             self, name, entry.schema(), can_start=new_thread_id is not None
         )
@@ -288,20 +326,24 @@ class MCPAdapter:
             event = self._entry.parse(input)
         except InvalidArgumentsError as exc:
             return InvalidInput.of(_INPUT_DOES_NOT_FIT, exc.errors)
-        thread_id = await self._new_thread_id()
+        thread_id = cast("str", await _awaited(self._new_thread_id(), "new_thread_id"))
         try:
             config = await self._scope(thread_id, ThreadAction.START)
         except ThreadRefusedError as exc:
             return ThreadRefused(str(exc))
-        async with self._turn_lock(config):
-            phase, _ = await self._read(config)
-            if not isinstance(phase, NotStarted):
-                raise StoredThreadIdError(
-                    f"new_thread_id returned {thread_id!r}, and that thread holds "
-                    f"events. new_thread_id must return an id that no thread uses."
-                )
-            stream = self._turns.astream_events(event, config=config)
-            return await self._run(stream, config, thread_id, 0, progress)
+
+        async def turn() -> StartResult:
+            async with self._lock(config):
+                phase, _ = await self._read(config)
+                if not isinstance(phase, NotStarted):
+                    raise StoredThreadIdError(
+                        f"new_thread_id returned {thread_id!r}, and that thread holds "
+                        f"events. new_thread_id must return an id that no thread uses."
+                    )
+                stream = self._turns.astream_events(event, config=config)
+                return await self._run(stream, config, thread_id, 0, progress)
+
+        return await self._shielded(turn())
 
     async def send(
         self,
@@ -325,22 +367,26 @@ class MCPAdapter:
             config = await self._scope(thread_id, ThreadAction.SEND)
         except ThreadRefusedError as exc:
             return ThreadRefused(str(exc))
-        async with self._turn_lock(config):
-            phase, log = await self._read(config)
-            if not isinstance(phase, NotStarted | Settled | Stopped):
-                report = self._reporter.report(thread_id, phase, log)
-                return SendRefused(report, _SEND_REFUSED)
-            if cursor != len(log):
-                report = self._reporter.report(thread_id, phase, log)
-                return StaleCursor(
-                    report,
-                    f"The call has cursor {cursor}, and the thread has cursor "
-                    f"{len(log)}. Nothing ran. Read thread for the current state, "
-                    f"and follow thread.instruction. To send, call {self._name}_send "
-                    f"with cursor {len(log)}.",
-                )
-            stream = self._turns.astream_events(event, config=config)
-            return await self._run(stream, config, thread_id, cursor, progress)
+
+        async def turn() -> SendResult:
+            async with self._lock(config):
+                phase, log = await self._read(config)
+                if not isinstance(phase, NotStarted | Settled | Stopped):
+                    report = self._reporter.report(thread_id, phase, log)
+                    return SendRefused(report, _SEND_REFUSED)
+                if cursor != len(log):
+                    report = self._reporter.report(thread_id, phase, log)
+                    return StaleCursor(
+                        report,
+                        f"The call has cursor {cursor}, and the thread has cursor "
+                        f"{len(log)}. Nothing ran. Read thread for the current state, "
+                        f"and follow thread.instruction. To send, call "
+                        f"{self._name}_send with cursor {len(log)}.",
+                    )
+                stream = self._turns.astream_events(event, config=config)
+                return await self._run(stream, config, thread_id, cursor, progress)
+
+        return await self._shielded(turn())
 
     async def answer(
         self,
@@ -360,26 +406,30 @@ class MCPAdapter:
             config = await self._scope(thread_id, ThreadAction.ANSWER)
         except ThreadRefusedError as exc:
             return ThreadRefused(str(exc))
-        async with self._turn_lock(config):
-            phase, log = await self._read(config)
-            question = _open(phase, interrupt_id)
-            if question is None:
-                report = self._reporter.report(thread_id, phase, log)
-                if _closed(phase, interrupt_id):
+
+        async def turn() -> AnswerResult:
+            async with self._lock(config):
+                phase, log = await self._read(config)
+                question = _open(phase, interrupt_id)
+                if question is None:
+                    report = self._reporter.report(thread_id, phase, log)
+                    if _closed(phase, interrupt_id):
+                        return AnswerRefused(report, _ANSWER_REFUSED)
+                    return StaleInterruptId(report, _STALE_INTERRUPT_ID)
+                contract = self._reporter.answers.get(type(question.value))
+                if contract is None:
+                    report = self._reporter.report(thread_id, phase, log)
                     return AnswerRefused(report, _ANSWER_REFUSED)
-                return StaleInterruptId(report, _STALE_INTERRUPT_ID)
-            contract = self._reporter.answers.get(type(question.value))
-            if contract is None:
-                report = self._reporter.report(thread_id, phase, log)
-                return AnswerRefused(report, _ANSWER_REFUSED)
-            try:
-                event = contract.parse(question.value, answer)
-            except InvalidArgumentsError as exc:
-                return InvalidInput.of(_ANSWER_DOES_NOT_FIT, exc.errors)
-            stream = self._turns.astream_resume(
-                {question.interrupt_id: event}, config=config
-            )
-            return await self._run(stream, config, thread_id, len(log), progress)
+                try:
+                    event = contract.parse(question.value, answer)
+                except InvalidArgumentsError as exc:
+                    return InvalidInput.of(_ANSWER_DOES_NOT_FIT, exc.errors)
+                stream = self._turns.astream_resume(
+                    {question.interrupt_id: event}, config=config
+                )
+                return await self._run(stream, config, thread_id, len(log), progress)
+
+        return await self._shielded(turn())
 
     async def status(
         self,
@@ -412,8 +462,34 @@ class MCPAdapter:
         start = len(log) if after is None else after
         return ThreadRead(report, self._reporter.page(log, start, limit))
 
+    async def _shielded[R](self, turn: Coroutine[object, object, R]) -> R:
+        """Run *turn* in a task that a cancel of the call does not cancel.
+
+        `_running` holds each task until it ends, so the garbage collector does
+        not drop it. A cancel of the event loop still cancels the task.
+        """
+        task = asyncio.create_task(turn)
+        self._running.add(task)
+        task.add_done_callback(self._running.discard)
+        return await asyncio.shield(task)
+
+    def _lock(self, config: RunnableConfig) -> AbstractAsyncContextManager[None]:
+        lock: object = self._turn_lock(config)
+        if not isinstance(lock, contextlib.AbstractAsyncContextManager):
+            raise TypeError(
+                f"turn_lock= returned {type(lock).__name__}, not an async context "
+                f"manager. Return one, for example from a function with "
+                f"@contextlib.asynccontextmanager."
+            )
+        return cast("AbstractAsyncContextManager[None]", lock)
+
     async def _scope(self, thread_id: str, action: ThreadAction) -> RunnableConfig:
-        config = await self._thread(thread_id, action)
+        config = await _awaited(self._thread(thread_id, action), "thread")
+        if not isinstance(config, Mapping):
+            raise TypeError(
+                f"thread= returned {type(config).__name__}, not a mapping. Return a "
+                f"config such as {{'configurable': {{'thread_id': thread_id}}}}."
+            )
         got = config.get("configurable", {}).get("thread_id")
         if got != thread_id:
             raise ValueError(
@@ -421,7 +497,7 @@ class MCPAdapter:
                 f"{got!r}. Return a config whose thread_id is the id that the hook "
                 f"got."
             )
-        return config
+        return cast("RunnableConfig", config)
 
     async def _read(self, config: RunnableConfig) -> tuple[ThreadPhase, EventLog]:
         phase = await self._graph.aget_phase(config)
@@ -464,6 +540,47 @@ class MCPAdapter:
         report = self._reporter.report(thread_id, phase, log)
         events = self._reporter.page(log, after, EVENT_LIMIT_DEFAULT)
         return TurnFailed(report, events) if failed else TurnRan(report, events)
+
+
+async def _awaited(pending: object, argument: str) -> object:
+    """The value of *pending*, the result of a call of the hook *argument*."""
+    if not inspect.isawaitable(pending):
+        raise TypeError(
+            f"{argument}= returned {type(pending).__name__}, not an awaitable. "
+            f"{argument}= must be an async function."
+        )
+    return await pending
+
+
+def _refuse_unreadable_classes(
+    checkpointer: BaseCheckpointSaver[str], classes: Iterable[type[Event]]
+) -> None:
+    """Refuse each of *classes* that the serde cannot read back.
+
+    LangGraph's default serde stores the module and the short name of a class.
+    So it reads back no class nested in a class body. `NamespaceAwareSerde`
+    stores the qualified name. A serde that wraps it, in its `serde` attribute,
+    reads the class too. No serde reads back a class in a function body.
+    """
+    serde: object = getattr(checkpointer, "serde", None)
+    while serde is not None and not isinstance(serde, NamespaceAwareSerde):
+        serde = getattr(serde, "serde", None)
+    for cls in sorted(classes, key=lambda c: c.__qualname__):
+        if "<locals>" in cls.__qualname__:
+            raise ContractError(
+                f"{cls.__qualname__} is defined in a function body. No serde can "
+                f"read it back from a checkpoint. Define it at module level, or in "
+                f"a class body."
+            )
+        if "." in cls.__qualname__ and serde is None:
+            raise ContractError(
+                f"{cls.__qualname__} is a class nested in a class, and the serde of "
+                f"the checkpointer is not a NamespaceAwareSerde. LangGraph's "
+                f"default serde stores only the short name of a class, so the "
+                f"adapter cannot read this class back. Build the checkpointer with "
+                f"serde=NamespaceAwareSerde(), or wrap NamespaceAwareSerde() in "
+                f"your serde."
+            )
 
 
 def _open(phase: ThreadPhase, interrupt_id: str) -> OpenInterrupt | None:
