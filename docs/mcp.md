@@ -383,11 +383,7 @@ adapter = MCPAdapter(
     new_thread_id=new_thread_id,
 )
 
-server = FastMCP("reviews")
-for tool in adapter.tools:
-    server.add_tool(tool)
-
-
+server = FastMCP("reviews", tools=adapter.tools, on_duplicate="error")
 
 async def main() -> None:
     async with Client(server) as client:
@@ -412,6 +408,10 @@ asyncio.run(main())
 The example uses `NamespaceAwareSerde`, and this is recommended for each adapter. LangGraph's default serde stores the module and the short name of a class. So it cannot read back a class nested in a class, for example `Billing.Approval`. The adapter refuses such a class at build. See the refusals below.
 
 `adapter.tools` holds `<name>_send`, `<name>_answer` and `<name>_status`. It also holds `<name>_start`, first, when you pass `new_thread_id=`. `<name>` is the `name=` of the adapter. It must match `[A-Za-z0-9_-]{1,57}`.
+
+Pass `tools=adapter.tools` to `FastMCP`, or add each tool to a server with `server.add_tool(tool)`. The adapter has no `mount()` method. The tools are the only part of the adapter that a server holds.
+
+`on_duplicate="error"` is recommended. With it, fastmcp raises `ValueError` when a tool name is already on the server. With the default of fastmcp, the new tool replaces the old tool, and fastmcp logs only a warning.
 
 The adapter refuses its configuration with `ValueError` in these cases:
 
@@ -502,6 +502,77 @@ WARNING: With no shared lock, the window is the whole time of the step. Two answ
 
 `turns=` takes an object with `astream_events(seed, *, config)` and `astream_resume(value, *, config)`. `EventGraph` has both, and it runs each turn when `turns=` is not given. Pass another object to run each turn in another process. Each check, the lock and each report stay in use. The adapter holds `turn_lock=` only while a method of that object runs. So each method must not return, raise, or finish a cancel before the run has stopped writing to the thread. A runner that cannot give that must hold its own lock on the thread for the life of the run, inside `turn_lock=`. The library does not check this.
 
+## Serve over HTTP
+
+Serve the tools over streamable HTTP with `server.http_app()`. Mount the app under a parent app as this example shows. Build the adapter of the first example with `thread=scope_thread` of this example:
+
+```python
+import contextlib
+
+from fastmcp.server.auth import StaticTokenVerifier
+from fastmcp.server.dependencies import get_access_token
+from starlette.applications import Starlette
+from starlette.routing import Mount
+
+owners: dict[str, str] = {}  # Keep this map in your database.
+
+
+async def scope_thread(thread_id: str, action: ThreadAction) -> dict:
+    token = get_access_token()
+    if token is None:
+        raise ThreadRefusedError("The call has no access token.")
+    if action is ThreadAction.START:
+        owners[thread_id] = token.client_id
+    elif owners.get(thread_id) != token.client_id:
+        raise ThreadRefusedError("No thread with this id.")
+    return {"configurable": {"thread_id": thread_id}}
+
+
+adapter = MCPAdapter(
+    graph,
+    name="review",
+    entry=Entry.of(StartReview),
+    answers=[Answer.of(ApprovalRequested, ApprovalSubmitted)],
+    events=[View.of(DraftWritten)],
+    thread=scope_thread,
+    turn_lock=EventLoopTurnLock(),
+    new_thread_id=new_thread_id,
+)
+server = FastMCP(
+    "reviews",
+    auth=StaticTokenVerifier({"token-a": {"client_id": "a", "scopes": []}}),
+    tools=adapter.tools,
+    on_duplicate="error",
+)
+mcp_app = server.http_app(path="/", stateless_http=True)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app: Starlette):
+    async with mcp_app.lifespan(app):
+        yield
+    await adapter.wait_for_turns()
+
+
+app = Starlette(routes=[Mount("/mcp", app=mcp_app)], lifespan=lifespan)
+```
+
+Serve `app` with an ASGI server, for example `uvicorn`. The tools are then at `/mcp/`. `StaticTokenVerifier` is for a test. Use the auth provider of fastmcp that fits your identity service.
+
+- Pass `path="/"` to `http_app()`. Without it, the route of the tools is `/mcp/mcp`.
+- Enter the lifespan of `mcp_app` in the lifespan of the parent app. Without it, the session manager of fastmcp does not run, and each call fails.
+- `stateless_http=True` makes fastmcp keep no session between two requests. The adapter needs no session: each call names its thread. With `stateless_http=False`, the tools give the same results.
+
+`thread=` is the one gate for a thread id. The thread id is an argument of the host, so it is not trusted. Read the caller identity in the hook from the request, for example with `get_access_token()` of fastmcp. When the call has no identity, raise `ThreadRefusedError`. Do not use a default identity. `get_access_token()` gives `None` for a call that did not come over an HTTP request with a token, for example a call of the in-process client `Client(server)`.
+
+The hook of the example records the owner of a thread at `START`. It refuses each other action of another caller, and each action on a thread with no owner. So a host cannot make a thread with `<name>_send`.
+
+### Turns after a cancel
+
+A host can stop its wait for a result, for example after a timeout. The turn of that call runs to its end on the event loop of the server, in both modes of `http_app()`. A later `<name>_status` shows the phase after the turn. A second answer to the same question waits for the lock and gets `stale_interrupt_id`.
+
+`await adapter.wait_for_turns()` returns when each turn that runs now has ended. The example calls it in the shutdown of the parent app. WARNING: Without it, a stop of the server process does not wait for a turn of a cancelled call. In a measure with `uvicorn` and `SIGTERM`, the process ended during the turn, and the thread then read `unfinished`. Only the server owner can recover such a thread. To limit the wait, call `wait_for_turns()` in `asyncio.timeout(...)`.
+
 ## Tools
 
 | Tool | Arguments | Results |
@@ -587,7 +658,11 @@ Other limits:
 
 - `status` takes no lock. So it can show a question whose answer runs now.
 - `status` reads the phase and the log in two reads. A turn that ends between the two reads gives a report whose phase is from before the turn, and whose cursor and events are from after it. Read `<name>_status` again. The core gives no one read of both.
-- A cancel of a call does not stop its turn. A stop of the server, or of its event loop, cancels each turn that runs.
+- A cancel of a call does not stop its turn. A stop of the server process does not wait for the turn. Call `wait_for_turns()` in the shutdown of the server. See [Serve over HTTP](#serve-over-http).
+- The adapter registers no MCP resources. `<name>_status` gives the report and each page of the log.
+- The library ships no lock on a shared store. `EventLoopTurnLock` is for one event loop only.
+- The adapter has no tool that recovers a `failed`, an `unfinished` or a `stranded` thread. The server owner recovers it, as the table above states.
+- The adapter does not use MCP elicitation. A question reaches the person only through the host.
 - An exception of a turn task after its call was cancelled reaches no caller. asyncio logs it.
 - With `LANGGRAPH_STRICT_MSGPACK=true`, LangGraph's default serde refuses each class that you do not register, also a class at module level. The adapter does not check this case. In a measure on this release, `NamespaceAwareSerde` read the classes of a graph in this case.
 - A second `<name>_start` after a lost reply makes a second thread.
