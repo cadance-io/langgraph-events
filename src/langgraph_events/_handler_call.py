@@ -32,7 +32,9 @@ class RawInterruptError(TypeError):
     ``fn=`` of a reducer of the seed events, in the ``is_set()`` of a
     ``pause_on=`` or ``stop_on=`` signal, or in a field value that an
     ``@on()`` field matcher compares. The call raises this error where it is
-    made. It takes no answer, and the thread opens no question. A
+    made. It takes no answer, and the thread opens no question. When a
+    LangChain callback handler keeps the default ``raise_error = False``,
+    LangChain logs this error, and the run goes on with no pause. A
     ``GraphInterrupt`` that user code raises itself, such as the deprecated
     ``NodeInterrupt``, gets this error too.
 
@@ -41,7 +43,12 @@ class RawInterruptError(TypeError):
     handler step, and its call can store a raw pause. The ``fold=`` of a
     ``FoldReducer`` and the ``reducer=`` merge of a reducer run in the channel
     update of LangGraph, outside each node. Their call raises the
-    ``RuntimeError`` of LangGraph.
+    ``RuntimeError`` of LangGraph, and stores no pause. LangGraph stores the
+    pending writes of the failed step. Each later run, ``get_state()`` and
+    ``event_store.abandon(config)`` on the thread then raise the same error.
+    To recover, remove the call. Then read ``get_state(config)``, and call
+    ``event_store.abandon(config, require_interrupt=False)`` before the next
+    event.
     """
 
     def __init__(self, caller: str, call: str, next_step: str) -> None:
