@@ -193,14 +193,16 @@ def _require_event(cls: type[object], call_form: str) -> None:
         )
 
 
-def _path(location: _Location) -> str:
+def json_path(location: tuple[int | str, ...]) -> str:
+    """The path of *location* from `$`. A control character of a key is escaped."""
     return "$" + "".join(
-        f"[{step}]" if isinstance(step, int) else f".{_escaped(step)}"
+        f"[{step}]" if isinstance(step, int) else f".{escaped(step)}"
         for step in location
     )
 
 
-def _escaped(key: str) -> str:
+def escaped(key: str) -> str:
+    """*key* with each character that is not printable as its escape."""
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in key)
 
 
@@ -406,7 +408,7 @@ class _Parser[M]:
         definitions = cast("JsonObject", self.schema.get("$defs", {}))
         try:
             found = [
-                f"{_path(where)}: {reason}"
+                f"{json_path(where)}: {reason}"
                 for error in self.schema_validator.iter_errors(arguments)
                 for where, reason in _schema_problems(error, definitions)
             ]
@@ -418,7 +420,7 @@ class _Parser[M]:
             return self.adapter.validate_json(json.dumps(arguments), strict=True)
         except ValidationError as exc:
             raise InvalidArgumentsError(
-                tuple(f"{_path(tuple(e['loc']))}: {e['msg']}" for e in exc.errors())
+                tuple(f"{json_path(tuple(e['loc']))}: {e['msg']}" for e in exc.errors())
             ) from exc
 
 

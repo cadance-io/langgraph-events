@@ -225,7 +225,11 @@ class ThreadReport:
 
 @dataclass(frozen=True)
 class TurnRan:
-    """The call ran a turn, and the run ended. `thread` is the thread after the run."""
+    """The call ran a turn, and the run ended. `thread` is the thread after the run.
+
+    `events` starts at the cursor before the turn, and holds the shown events of
+    the turn, `EVENT_LIMIT_DEFAULT` events at most.
+    """
 
     thread: ThreadReport
     events: EventsPage
@@ -247,7 +251,11 @@ class TurnFailed:
 
 @dataclass(frozen=True)
 class ThreadRead:
-    """The call read the thread. Nothing ran."""
+    """The call read the thread. Nothing ran.
+
+    `events` starts at the `after` of the call, or at the end of the log when
+    the call gives no `after`.
+    """
 
     thread: ThreadReport
     events: EventsPage
@@ -296,21 +304,54 @@ class AnswerRefused:
     outcome: Literal["answer_refused"] = "answer_refused"
 
 
+EVENT_LIMIT_DEFAULT = 50
+"""The most shown events in the page of a turn, and the default `limit` of status."""
+EVENT_LIMIT_MAX = 200
+"""The largest `limit` that status takes."""
+
+_ERROR_LINES_MAX = 20
+_ERROR_LINE_LENGTH_MAX = 200
+_CUT = " (cut)"
+
+
 @dataclass(frozen=True)
 class InvalidInput:
     """The arguments do not fit the schema. Nothing ran. It holds no thread data.
 
     `errors` holds one line for each problem: the path of the value and the reason.
+    The adapter checks the arguments before it calls the `thread=` hook, except
+    an answer: the open question selects its schema, so the hook runs first.
     """
 
     message: str
     errors: tuple[str, ...]
     outcome: Literal["invalid_input"] = "invalid_input"
 
+    @classmethod
+    def of(cls, message: str, errors: Sequence[str]) -> InvalidInput:
+        """The result with 20 lines of *errors* at most, each 200 characters at most.
+
+        A longer line ends with `(cut)`. When lines are left out, a last line
+        gives their count.
+        """
+        kept = [
+            line
+            if len(line) <= _ERROR_LINE_LENGTH_MAX
+            else line[: _ERROR_LINE_LENGTH_MAX - len(_CUT)] + _CUT
+            for line in errors[:_ERROR_LINES_MAX]
+        ]
+        if len(errors) > _ERROR_LINES_MAX:
+            kept.append(f"{len(errors) - _ERROR_LINES_MAX} more lines are not shown.")
+        return cls(message, tuple(kept))
+
 
 @dataclass(frozen=True)
 class ThreadRefused:
-    """The server refused the thread of the call. It holds no thread data."""
+    """The server refused the thread of the call. It holds no thread data.
+
+    The `thread=` hook raised `ThreadRefusedError`. `message` is the text of that
+    error. The hook runs before each read of the thread.
+    """
 
     message: str
     outcome: Literal["thread_refused"] = "thread_refused"

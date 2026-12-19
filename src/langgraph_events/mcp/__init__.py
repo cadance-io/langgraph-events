@@ -1,8 +1,20 @@
-"""Wire contracts and tool results for a Model Context Protocol server."""
+"""An `EventGraph` as tools of a Model Context Protocol server: the adapter, the wire
+contracts and the tool results."""
 
-_EXTRA_MODULES = frozenset({"jsonschema", "pydantic"})
+_EXTRA_MODULES = frozenset({"fastmcp", "jsonschema", "pydantic"})
 
 try:
+    from langgraph_events.mcp._adapter import (
+        EventLoopTurnLock,
+        MCPAdapter,
+        Progress,
+        StoredThreadIdError,
+        ThreadAction,
+        ThreadRefusedError,
+        ThreadScope,
+        TurnLock,
+        TurnStreams,
+    )
     from langgraph_events.mcp._contract import (
         Answer,
         ContractError,
@@ -12,6 +24,8 @@ try:
         View,
     )
     from langgraph_events.mcp._report import (
+        EVENT_LIMIT_DEFAULT,
+        EVENT_LIMIT_MAX,
         AnswerRefused,
         AnswerResult,
         EventsPage,
@@ -50,15 +64,20 @@ except ModuleNotFoundError as exc:
     ) from exc
 
 __all__ = [
+    "EVENT_LIMIT_DEFAULT",
+    "EVENT_LIMIT_MAX",
     "Answer",
     "AnswerRefused",
     "AnswerResult",
     "ContractError",
     "Entry",
+    "EventLoopTurnLock",
     "EventsPage",
     "HostAdvice",
     "InvalidArgumentsError",
     "InvalidInput",
+    "MCPAdapter",
+    "Progress",
     "Question",
     "ReportedFailed",
     "ReportedNotStarted",
@@ -76,11 +95,17 @@ __all__ = [
     "StartResult",
     "StatusResult",
     "StopReason",
+    "StoredThreadIdError",
+    "ThreadAction",
     "ThreadRead",
     "ThreadRefused",
+    "ThreadRefusedError",
     "ThreadReport",
+    "ThreadScope",
     "TurnFailed",
+    "TurnLock",
     "TurnRan",
+    "TurnStreams",
     "Unanswerable",
     "View",
     "to_wire",

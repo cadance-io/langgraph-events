@@ -8,10 +8,22 @@ below proves that mypy rejects that call.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
-from langgraph_events import Event, IntegrationEvent, Interrupted
-from langgraph_events.mcp import Answer, Entry, View
+from langgraph_events import Event, EventGraph, IntegrationEvent, Interrupted
+from langgraph_events.mcp import (
+    Answer,
+    AnswerRefused,
+    AnswerResult,
+    Entry,
+    InvalidInput,
+    StaleInterruptId,
+    ThreadRefused,
+    TurnFailed,
+    TurnRan,
+    TurnStreams,
+    View,
+)
 
 if TYPE_CHECKING:
     from langgraph_events.mcp._contract import (
@@ -69,3 +81,22 @@ def build_gets_the_exact_question_class() -> None:
 def render_gets_the_exact_event_class() -> None:
     View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.title))
     View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.name))  # type: ignore[attr-defined]
+
+
+def an_event_graph_is_a_turn_streams(graph: EventGraph) -> None:
+    turns: TurnStreams = graph
+    del turns
+
+
+def each_operation_returns_its_own_union(result: AnswerResult) -> str:
+    match result:
+        case TurnRan() | TurnFailed():
+            return result.thread.thread_id
+        case StaleInterruptId() | AnswerRefused():
+            return result.message
+        case InvalidInput():
+            return "\n".join(result.errors)
+        case ThreadRefused():
+            return result.message
+        case _:
+            assert_never(result)

@@ -30,3 +30,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --group dev
       - run: uv run pytest tests/
+
+  test-fastmcp-floor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev
+      - run: uv run --with fastmcp==3.4.10 python -c "from importlib.metadata import version; assert version('fastmcp') == '3.4.10', version('fastmcp')"
+      - run: uv run --with fastmcp==3.4.10 pytest tests/test_mcp_contract.py tests/test_mcp_report.py tests/test_mcp_adapter.py
