@@ -593,7 +593,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. Each question gets its own id, also when one handler step asks a second question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
+| `id` | The LangGraph id of the interrupt. Each question gets its own id, also when one handler step asks a second question. A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. A repeated first answer answers it. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 

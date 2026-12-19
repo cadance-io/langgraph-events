@@ -250,7 +250,7 @@ The refusal protects the `EventGraph` thread. It has three limits:
 
 Stored data can hold such a pending interrupt. In this release, one more case can make it:
 
-- An `Interrupted` whose class the serde cannot rebuild. When LangGraph's default serde wrote it, it reads as `None` or as a `dict`. This also holds when the graph now has a `NamespaceAwareSerde`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
+- An `Interrupted` whose class the serde cannot rebuild. When LangGraph's default serde wrote it, it reads as a `dict`. This also holds when the graph now has a `NamespaceAwareSerde`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
 - A stored `Interrupted` that a migration maps onto a class that is not an `Interrupted`. See [Retiring an Interrupted subclass](retiring-interrupted.md).
 - A pause that an older release stored for a raw `interrupt()` call.
 - A raw `interrupt()` call in a LangChain callback handler at the boundary of a node. See [A raw `interrupt()` in a handler](#a-raw-interrupt-in-a-handler).
@@ -349,9 +349,11 @@ graph.resume(
 
 - An open interrupt that the mapping does not name stays open. The run stores the answers that it got, and the thread stays paused. The handlers of those answers run when a resume answers the last open interrupt of the round.
 - A key that names no open interrupt raises `ValueError` before the graph runs. The thread keeps every question.
-- Each question gets its own id, also when one handler step asks a second question. So a repeated answer, for example a double submit, raises `ValueError`.
+- Each question gets its own id, also when one handler step asks a second question. So a repeated answer, for example a double submit, raises `ValueError` while another question is open. When the thread is not paused, the `on_unresumable` policy applies. By default, `resume()` raises `UnresumableError`.
+- A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. So a repeated first answer answers it.
 - An empty mapping, or a value that is not an `Event`, raises `TypeError`.
 - A single `Event` still answers a thread with one open interrupt. With more than one open interrupt, LangGraph refuses it with `RuntimeError`.
+- A single `Event` names no question. So a repeated `resume(event)`, for example a double submit, answers the next open question.
 
 `Dismissed(interrupted=...)` is the answer to a question that a person dismissed without an answer. The run dispatches it like any answer. Subscribe with `@on(Dismissed, interrupted=AddressRequested)` to react to one question. Unlike `abandon()`, it closes one question and the thread goes on.
 
