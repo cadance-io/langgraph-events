@@ -74,7 +74,8 @@ def make_seed_node(
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
         pending = state.get("_pending") or []
-        # A thread stored before the fix of #295 keeps the cursor on its halt.
+        # The router stores MaxRoundsExceeded at the cursor. The seeds of the
+        # next run follow it, so the seed skips only the halt at that position.
         if pending and isinstance(pending[0], MaxRoundsExceeded):
             if all_events[prev_cursor : prev_cursor + 1] == pending:
                 prev_cursor += 1
@@ -168,14 +169,14 @@ def make_router_node(
             return pad_causes(update, FRAMEWORK)
 
         # A new run on the same thread reads its new events from the cursor.
-        # The cursor moves past each event that the router stores, so the
-        # next run dispatches its own seeds.
+        # The cursor moves past a stop or a pause. It stays on
+        # MaxRoundsExceeded, and the seed of the next run skips that halt.
         end = len(events)
         if cancelled is not None:
             return route([cancelled], end + 1, cancelled)
         if current_round > max_rounds:
             halted = MaxRoundsExceeded(rounds=max_rounds)
-            return route([halted], end + 1, halted)
+            return route([halted], end, halted)
         # The resume round always dispatches, like the seed round. A pause
         # here would store the resume value and never dispatch it.
         paused = None if has_resume else _pause_budget(config).pause_now()
@@ -208,7 +209,10 @@ def dispatchable(state: StateDict) -> list[tuple[int, Event]]:
     """The pending events that a handler can take, each with its log index.
 
     The pending events sit at [_cursor - len(_pending), _cursor) in events on
-    every path: the seed, the router, RunPaused and each Halted event.
+    every path that dispatches a handler: the seed, the router and RunPaused.
+    MaxRoundsExceeded leaves _cursor on the halted event, and the seed of the
+    next run skips it. Dispatch sends a Halted event to END, so no handler
+    reads it.
 
     A router round never dispatches a ``HandlerAbandonedOnSignal``. Its run
     pauses over it. When a sibling handler interrupts in the same superstep,

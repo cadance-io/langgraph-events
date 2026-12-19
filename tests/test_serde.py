@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import ormsgpack
 import pytest
-from conftest import A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT, Started
+from conftest import Started
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -4259,23 +4259,8 @@ def describe_pending_reducer_write():
 
             return NamespaceAwareSerde().loads_typed(stored)
 
-        def when_langgraph_checkpoint_is_older_than_4_3_0():
-
-            @pytest.mark.skipif(
-                A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-            )
-            def it_revives_the_event_as_None():
-                assert _revived() == _Contributions([None])
-
-        def when_langgraph_checkpoint_is_4_3_0_or_newer():
-
-            @pytest.mark.skipif(
-                not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint older than 4.3.0 returns None",
-            )
-            def it_revives_the_event_as_a_dict_of_its_stored_fields():
-                assert _revived() == _Contributions([{"by": 3}])
+        def it_revives_the_event_as_a_dict_of_its_stored_fields():
+            assert _revived() == _Contributions([{"by": 3}])
 
     def when_a_stored_nested_event_was_renamed():
 

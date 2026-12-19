@@ -18,7 +18,6 @@ from typing import Any
 import pytest
 from _dict_saver import DictSaver
 from conftest import (
-    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     Ended,
     Started,
 )
@@ -1014,27 +1013,10 @@ def describe_rewrite_store_refusals():
             ) in thread.reason
             return thread.reason
 
-        def when_langgraph_checkpoint_is_older_than_4_3_0():
-            @pytest.mark.skipif(
-                A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+        def it_refuses_the_thread_and_names_dict():
+            assert _refused_reason().startswith(
+                "channel 'events' holds 1 entry that revives as dict, not as an event."
             )
-            def it_refuses_the_thread_and_names_NoneType():
-                assert _refused_reason().startswith(
-                    "channel 'events' holds 1 entry that revives as NoneType, not "
-                    "as an event."
-                )
-
-        def when_langgraph_checkpoint_is_4_3_0_or_newer():
-            @pytest.mark.skipif(
-                not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint older than 4.3.0 returns None",
-            )
-            def it_refuses_the_thread_and_names_dict():
-                assert _refused_reason().startswith(
-                    "channel 'events' holds 1 entry that revives as dict, not as "
-                    "an event."
-                )
 
         def when_a_completed_sibling_write_holds_the_entry():
             # The thread paused in its first superstep, so its history
@@ -1072,31 +1054,13 @@ def describe_rewrite_store_refusals():
                 )
                 return thread.reason, start
 
-            def when_langgraph_checkpoint_is_older_than_4_3_0():
-                @pytest.mark.skipif(
-                    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+            def it_names_the_task_the_channel_and_dict():
+                reason, start = _refusal()
+
+                assert reason.startswith(f"{start}dict, not as an event. ")
+                assert reason.endswith(
+                    "add each class to allowed_msgpack_modules, then rerun"
                 )
-                def it_names_the_task_the_channel_and_NoneType():
-                    reason, start = _refusal()
-
-                    assert reason.startswith(f"{start}NoneType, not as an event. ")
-                    assert reason.endswith(
-                        "delete_thread() if nobody needs it, then rerun"
-                    )
-
-            def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                @pytest.mark.skipif(
-                    not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint older than 4.3.0 returns None",
-                )
-                def it_names_the_task_the_channel_and_dict():
-                    reason, start = _refusal()
-
-                    assert reason.startswith(f"{start}dict, not as an event. ")
-                    assert reason.endswith(
-                        "add each class to allowed_msgpack_modules, then rerun"
-                    )
 
             async def it_refuses_the_thread_through_the_async_saver():
                 graph = _paused_beside_the_entry(MemorySaver())
