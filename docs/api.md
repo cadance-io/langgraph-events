@@ -26,6 +26,8 @@
 - `@on(kwargs=...)`: inferred, with modifiers.
 - `@on(Type, ...)`: explicit. Required for a multi-event subscription.
 
+`@on` does not stack. A second `@on` on one function raises `ValueError` at decoration time. To subscribe to multiple event types or add modifiers, combine them in one `@on(A, B, ...)` decorator. For separate field matchers, write separate handlers.
+
 Modifiers:
 
 - `*field_matchers`: [field dispatch](control-flow.md#field-matchers). A `type` value matches by `isinstance`. An `Event`, `Exception` or `Invariant` subclass is a valid type. A `str` value matches by equality.

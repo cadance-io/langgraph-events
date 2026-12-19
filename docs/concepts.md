@@ -111,6 +111,8 @@ async def call_llm(event: Event) -> AssistantMessage: ...
 
 Bare `@on` requires a single annotated `Event` parameter. Otherwise it raises at decoration.
 
+`@on` does not stack. A second `@on` on one function raises `ValueError` at decoration time. To subscribe to multiple event types or add modifiers, combine them in one `@on(A, B, ...)` decorator. For separate field matchers, write separate handlers.
+
 `@on(Event)` subscribes a handler to every dispatched event. That includes library events such as `Resumed`, `HandlerRaised` and `HandlerRetried`. An `Interrupted` event reaches it when the thread resumes. A `Halted` event never reaches it, because a `Halted` event ends the run before any handler matches. `@on(Event)` does not hide an `OrphanedEventWarning`.
 
 ### Signature injection
