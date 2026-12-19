@@ -9,7 +9,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
-from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
 
 from langgraph_events import Event, Interrupted
@@ -18,7 +18,7 @@ from langgraph_events._event import is_abstract_event
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from jsonschema.exceptions import (  # type: ignore[import-untyped]
+    from jsonschema.exceptions import (
         ValidationError as SchemaError,
     )
 
@@ -281,7 +281,7 @@ def _tagged_member(error: SchemaError) -> int | None:
     mapping = cast("JsonObject", discriminator.get("mapping", {}))
     tag = error.instance.get(discriminator["propertyName"])
     ref = mapping.get(tag) if isinstance(tag, str) else None
-    members = cast("list[JsonObject]", schema[error.validator])
+    members = cast("list[JsonObject]", schema[str(error.validator)])
     found = [i for i, member in enumerate(members) if member.get("$ref") == ref]
     return found[0] if ref and found else None
 
