@@ -250,6 +250,29 @@ class TaggedByAlias(BaseModel):
     v: AliasedAsk | AliasedTell = Field(discriminator="kind_")
 
 
+class Card(BaseModel):
+    kind: Literal[1]
+    number: str
+
+
+class Cash(BaseModel):
+    kind: Literal[2]
+    amount: int
+
+
+class TaggedByNumber(BaseModel):
+    v: Card | Cash = Field(discriminator="kind")
+
+
+class AskOrNote(BaseModel):
+    kind: Literal["ask", "note"]
+    text: str
+
+
+class TaggedByEnum(BaseModel):
+    v: AskOrNote | Tell = Field(discriminator="kind")
+
+
 class OptionalBrief(BaseModel):
     v: Brief | None = None
 
@@ -842,6 +865,51 @@ def describe_unions():
             assert caught.value.errors == (
                 "$.v.kind: the schema expects one of 'ask', 'tell'",
             )
+
+        def when_the_tags_are_numbers():
+            def when_a_value_of_the_member_has_the_wrong_type():
+                def it_names_the_path_in_the_member():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(TaggedByNumber, _draft).parse(
+                            {"v": {"kind": 1, "number": 5}}
+                        )
+
+                    assert caught.value.errors == (
+                        "$.v.number: the schema expects a string",
+                    )
+
+            @pytest.mark.parametrize(
+                "value",
+                [
+                    pytest.param({"kind": 3, "amount": 1}, id="unknown-tag"),
+                    pytest.param({"kind": True, "amount": 1}, id="boolean-tag"),
+                    pytest.param({"amount": 1}, id="missing-tag"),
+                ],
+            )
+            def it_names_the_allowed_tags_as_numbers(value: dict[str, Any]):
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(TaggedByNumber, _draft).parse({"v": value})
+
+                assert caught.value.errors == (
+                    "$.v.kind: the schema expects one of 1, 2",
+                )
+
+        def when_a_member_takes_more_than_one_tag():
+            def it_names_the_path_in_the_member_of_the_second_tag():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(TaggedByEnum, _draft).parse({"v": {"kind": "note"}})
+
+                assert caught.value.errors == (
+                    "$.v.text: the schema requires this key",
+                )
+
+            def it_names_each_tag_of_each_member():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(TaggedByEnum, _draft).parse({"v": {"kind": "shout"}})
+
+                assert caught.value.errors == (
+                    "$.v.kind: the schema expects one of 'ask', 'note', 'tell'",
+                )
 
     def when_a_union_has_one_member_that_is_not_a_scalar():
         @pytest.mark.parametrize(
