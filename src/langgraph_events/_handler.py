@@ -150,6 +150,46 @@ def normalize_previous_names(previously: object, *, owner: str) -> tuple[str, ..
     return previous_names
 
 
+def _find_existing_subscription(
+    fn: object,
+) -> tuple[object, tuple[type[Event], ...]] | None:
+    """Find an existing ``_event_types`` stamp on *fn* or its ``__wrapped__`` chain."""
+    seen: set[int] = set()
+    current: object = fn
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        existing = getattr(current, "_event_types", None)
+        if existing is not None:
+            return current, existing
+        current = getattr(current, "__wrapped__", None)
+    return None
+
+
+def _refuse_stacked_on(fn: object) -> None:
+    """Raise ``ValueError`` when *fn* or its ``__wrapped__`` chain already has an
+    ``@on`` subscription or an inline ``Command`` stamp.
+    """
+    found = _find_existing_subscription(fn)
+    if found is None:
+        return
+    target, existing = found
+    name = getattr(fn, "__qualname__", repr(fn))
+    inline_cmd = getattr(target, "_inline_command", None)
+    if inline_cmd is not None:
+        raise ValueError(
+            f"Handler {name!r} is the inline handler of Command "
+            f"{inline_cmd.__qualname__!r}. "
+            f"Remove @on, or write a separate @on handler."
+        )
+    subscribed = ", ".join(t.__qualname__ for t in existing)
+    raise ValueError(
+        f"Handler {name!r} already subscribes to {subscribed} via @on. "
+        f"@on does not stack. "
+        f"Combine event types and modifiers in one @on(A, B, ...) decorator. "
+        f"For separate field matchers, write separate handlers."
+    )
+
+
 def _build_on_decorator(
     event_types: tuple[type[Event], ...],
     *,
@@ -160,6 +200,7 @@ def _build_on_decorator(
     node_name: str | None = None,
     previous_names: tuple[str, ...] = (),
     retry: RetryPolicy | None = None,
+    allow_restamp: bool = False,
 ) -> Callable[[F], F]:
     """Validate arguments and return the decorator that stamps attributes.
 
@@ -227,6 +268,8 @@ def _build_on_decorator(
             )
 
     def decorator(fn: F) -> F:
+        if not allow_restamp:
+            _refuse_stacked_on(fn)
         fn._event_types = event_types  # type: ignore[attr-defined]
         if field_matchers:
             fn._field_matchers = dict(field_matchers)  # type: ignore[attr-defined]
@@ -310,6 +353,11 @@ def on(
     positionally via ``**field_matchers``. Inline ``Command`` handlers declare
     historic node names as a class attribute instead:
     ``previously: ClassVar = (...)``.
+
+    ``@on`` does not stack. A second ``@on`` on one function raises
+    ``ValueError``. Combine event types and modifiers in one
+    ``@on(A, B, ...)`` decorator. For separate field matchers, write
+    separate handlers.
     """
     if node_name is not None and not isinstance(node_name, str):
         raise TypeError(f"@on() node_name= must be a str, got {node_name!r}")
@@ -329,11 +377,13 @@ def on(
 
     if sole_arg_is_function and no_modifiers:
         fn = event_types[0]
+        _refuse_stacked_on(fn)
         return _build_on_decorator((_infer_event_type(fn),))(fn)
 
     if not event_types:
 
         def inferring(fn: F) -> F:
+            _refuse_stacked_on(fn)
             return _build_on_decorator(
                 (_infer_event_type(fn),),
                 raises=raises,
@@ -355,6 +405,55 @@ def on(
         previous_names=previous_names,
         retry=retry,
     )
+
+
+def stamp_command_handler(
+    fn: F,
+    command_cls: type[Event],
+    *,
+    raises: type[Exception] | tuple[type[Exception], ...] = (),
+    invariants: dict[type[Invariant], Callable[..., bool]] | None = None,
+    previous_names: tuple[str, ...] = (),
+    retry: RetryPolicy | None = None,
+) -> F:
+    """Stamp an inline ``Command`` handler with its subscription metadata.
+
+    It re-stamps across repeated graph builds so changed class attributes
+    take effect. It raises ``ValueError`` when the inline method already
+    carries ``@on``. It raises ``TypeError`` when the handler is already
+    bound to another ``Command``.
+    """
+    found = _find_existing_subscription(fn)
+    if found is not None:
+        target, _ = found
+        other_cmd = getattr(target, "_inline_command", None)
+        if other_cmd is not None and other_cmd is not command_cls:
+            handler_name = getattr(fn, "__name__", "<handler>")
+            raise TypeError(
+                f"Command {command_cls.__qualname__}'s inline handler "
+                f"({handler_name!r}) is already bound to "
+                f"{other_cmd.__qualname__}. Define each Command's handler "
+                f"in its own class body."
+            )
+        if other_cmd is None:
+            name = getattr(fn, "__qualname__", repr(fn))
+            raise ValueError(
+                f"Inline handler {name!r} of Command {command_cls.__qualname__!r} "
+                f"already carries @on. "
+                f"Remove @on from the inline command method. "
+                f"Declare modifiers (raises, invariants, previously, retry) as "
+                f"class attributes on the Command."
+            )
+    stamped = _build_on_decorator(
+        (command_cls,),
+        raises=raises,
+        invariants=invariants,
+        previous_names=previous_names,
+        retry=retry,
+        allow_restamp=True,
+    )(fn)
+    stamped._inline_command = command_cls  # type: ignore[attr-defined]
+    return stamped
 
 
 class ServiceRequirement(NamedTuple):
