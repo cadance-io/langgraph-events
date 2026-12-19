@@ -63,8 +63,11 @@ class Stopped:
 
     `event` is the last event of the log: a `Halted` or a `RunPaused`. A
     deadline, a pause signal, a stop signal, a cancel of the run task,
-    `MaxRoundsExceeded`, `abandon()`, a resume that `on_unresumable="halt"`
-    refused and a handler that returns a `Halted` each end a run this way.
+    `MaxRoundsExceeded`, `abandon()` and a resume that `on_unresumable="halt"`
+    refused each end a run this way.
+    A handler that returns a `Halted` gives this phase only when its event is
+    the last event of the log. A parallel step of the same round can store an
+    event after it. The phase is then `Settled`.
     The next event is dispatched.
     An event of the stopped round can have no handler call. No later call of
     core dispatches it.
@@ -132,21 +135,38 @@ class Stranded:
     that handler. LangGraph reports no task for it.
     `values` holds the `Interrupted` event of each such interrupt. It is never
     empty. This case wins over each other case.
-    `waiting` holds each open question of a step that this graph schedules and
-    that did not fail, as `Failed.waiting` does.
+    `failed` names each registered step that holds a stored error, as
+    `Failed.nodes` does.
+    `waiting` holds each open question of a registered step that did not fail,
+    as `Failed.waiting` does.
 
-    When `waiting` is empty, a `resume()` with an event applies the
-    `on_unresumable` policy of the graph. The default `"raise"` raises
-    `UnresumableError`. `"halt"` stores `Unresumable`, and `"warn"` warns and
-    stores nothing. A new event drops each stranded question with no record.
-    When `waiting` is not empty, a new event raises `ThreadPausedError`. A
-    `resume()` with one event raises the `RuntimeError` of LangGraph for two or
-    more open interrupts. Answer by id with `resume({interrupt_id: answer})`.
-    That answer drops each stranded question with no record.
-    `abandon(config)` drops each open question, and the phase is then `Stopped`.
+    The next call depends on the questions that LangGraph lists as open.
+    LangGraph does not list a stranded question. It lists each question of
+    `waiting` and the question of each failed step that asked one.
+    `get_state(config).is_interrupted` is `True` when it lists one.
+
+    When LangGraph lists no open question and `failed` is empty, a `resume()`
+    with an event applies the `on_unresumable` policy of the graph. The
+    default `"raise"` raises `UnresumableError`. `"halt"` stores
+    `Unresumable`, and `"warn"` warns and stores nothing. A new event drops
+    each stranded question with no record.
+    When LangGraph lists no open question and `failed` is not empty, a
+    `resume()` with an event runs each failed step again. It does not store
+    the event, and it drops each stranded question with no record. A new
+    event drops each failed step and each stranded question with no record.
+    When LangGraph lists an open question, a new event raises
+    `ThreadPausedError`. A `resume()` with one event raises the `RuntimeError`
+    of LangGraph for two or more open interrupts. Answer an id of `waiting`
+    with `resume({interrupt_id: answer})`. That answer also runs each failed
+    step again, and it drops each stranded question with no record. Do not
+    answer an id that is not in `waiting`, as for `Failed`.
+    `abandon(config)` drops each open question, also a stranded question and
+    the question of a failed step. The phase is then `Stopped`.
+    `abandon(config, require_interrupt=False)` does the same.
     """
 
     values: tuple[Interrupted, ...]
+    failed: tuple[str, ...]
     waiting: tuple[OpenInterrupt, ...]
 
 
@@ -209,9 +229,9 @@ def thread_phase(
         if task.error is None
         for frame in frames
     )
-    if stranded:
-        return Stranded(tuple(frame.value for frame in stranded), waiting)
     failed = tuple(task.name for task, _ in questions if task.error is not None)
+    if stranded:
+        return Stranded(tuple(frame.value for frame in stranded), failed, waiting)
     if failed:
         return Failed(failed, waiting)
     if waiting:

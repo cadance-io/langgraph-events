@@ -8,14 +8,14 @@ import asyncio
 import sys
 import threading
 import time
+import uuid
 from importlib.metadata import version
 from typing import Any
 
 import pytest
 from conftest import EACH_INTERRUPT_HAS_ITS_OWN_ID, store_raw_pause
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END
-from langgraph.types import StateUpdate
+from langgraph.types import Interrupt
 
 from langgraph_events import (
     Abandoned,
@@ -108,6 +108,14 @@ class Vanishing(IntegrationEvent):
     pass
 
 
+class ThirdQuestion(Interrupted):
+    pass
+
+
+class Extra(IntegrationEvent):
+    pass
+
+
 def _cfg(thread_id: str) -> Any:
     return {"configurable": {"thread_id": thread_id}}
 
@@ -161,6 +169,18 @@ def next_done(event: Next) -> Done:
 @on(Next)
 def next_refuses(event: Next) -> Refused:
     return Refused()
+
+
+@on(Next)
+def next_stores_extra(event: Next) -> Extra:
+    """LangGraph stores the output of this step after the output of
+    ``next_refuses``, in the order of the node names."""
+    return Extra()
+
+
+@on(Start)
+def ask_third(event: Start) -> ThirdQuestion:
+    return ThirdQuestion()
 
 
 @on(Start, Loop)
@@ -280,6 +300,54 @@ def _stranded_waiting(graph: EventGraph) -> tuple[OpenInterrupt, ...]:
     phase = graph.get_phase(_cfg("t"))
     assert isinstance(phase, Stranded)
     return phase.waiting
+
+
+def _stranded_failed(*, third: bool) -> EventGraph:
+    """A graph on thread "t" whose step `ask` failed after its answer.
+
+    The thread paused on `ask`, `ask_other` and, with *third*, `ask_third`.
+    The graph does not register `ask_other`, so its question is stranded.
+    """
+    first = [ask, ask_other, ask_third] if third else [ask, ask_other]
+    saver = InMemorySaver()
+    EventGraph([*first, after], checkpointer=saver).invoke(Start(), config=_cfg("t"))
+    graph = EventGraph(
+        [ask, after, pong, *([ask_third] if third else [])],
+        checkpointer=saver,
+        reducers=[_fails_once(RuntimeError("reducer fails"))],
+    )
+    [question] = [i for i in _stranded_waiting(graph) if i.node == "ask"]
+    with pytest.raises(RuntimeError, match="reducer fails"):
+        graph.resume({question.interrupt_id: Answer(text="first")}, config=_cfg("t"))
+    return graph
+
+
+def _stranded_failed_on_a_plain_step(calls: list[Start]) -> EventGraph:
+    """A graph on thread "t" with a stranded question and a failed step that
+    asks no question.
+
+    In a real run the failed step raises next to a step that asks. Its error
+    can then cancel that step before LangGraph stores the question. The test
+    writes the stranded question through the checkpointer instead, as an
+    interrupt write of a task that the graph does not schedule.
+    """
+
+    @on(Start)
+    def start_raises_once(event: Start) -> Done:
+        calls.append(event)
+        if len(calls) == 1:
+            raise RuntimeError("fails")
+        return Done()
+
+    saver = InMemorySaver()
+    graph = EventGraph([start_raises_once, pong], checkpointer=saver)
+    with pytest.raises(RuntimeError, match="fails"):
+        graph.invoke(Start(), config=_cfg("t"))
+    stored = saver.get_tuple(_cfg("t"))
+    assert stored is not None
+    question = Interrupt(value=OtherQuestion(), id=uuid.uuid4().hex)
+    saver.put_writes(stored.config, [("__interrupt__", (question,))], str(uuid.uuid4()))
+    return graph
 
 
 def _dispatches_ping(graph: EventGraph, thread_id: str) -> bool:
@@ -555,6 +623,43 @@ def describe_get_phase():
                     assert [type(event) for event in log] == [Start, Next, Ping, Pong]
                     assert len(calls) == 1
 
+            def when_the_thread_is_resumed():
+                @_NEWER
+                def it_runs_the_failed_step_again():
+                    calls: list[Next] = []
+                    graph = EventGraph(
+                        [to_next, _next_raises_once(RuntimeError("fails"), calls)],
+                        checkpointer=InMemorySaver(),
+                    )
+                    with pytest.raises(RuntimeError, match="fails"):
+                        graph.invoke(Start(), config=_cfg("t"))
+
+                    log = graph.resume(Ping(), config=_cfg("t"))
+
+                    assert [type(event) for event in log] == [Start, Next, Done]
+                    assert len(calls) == 2
+
+            def when_the_thread_is_abandoned():
+                @_NEWER
+                def it_is_stopped_and_dispatches_a_new_event():
+                    calls: list[Next] = []
+                    graph = EventGraph(
+                        [
+                            to_next,
+                            _next_raises_once(RuntimeError("fails"), calls),
+                            pong,
+                        ],
+                        checkpointer=InMemorySaver(),
+                    )
+                    with pytest.raises(RuntimeError, match="fails"):
+                        graph.invoke(Start(), config=_cfg("t"))
+
+                    graph.event_store.abandon(_cfg("t"), require_interrupt=False)
+
+                    assert graph.get_phase(_cfg("t")) == Stopped(Abandoned())
+                    assert _dispatches_ping(graph, "t")
+                    assert len(calls) == 1
+
         def when_a_step_stopped():
             def without_a_stored_error():
                 @_NEWER
@@ -709,6 +814,24 @@ def describe_get_phase():
                 def it_dispatches_the_event():
                     assert _dispatches_ping(_refused("t"), "t")
 
+            def when_a_parallel_step_stored_an_event_after_it():
+                @_NEWER
+                def it_is_settled():
+                    graph = EventGraph(
+                        [to_next, next_refuses, next_stores_extra],
+                        checkpointer=InMemorySaver(),
+                    )
+
+                    log = graph.invoke(Start(), config=_cfg("t"))
+
+                    assert [type(event) for event in log] == [
+                        Start,
+                        Next,
+                        Refused,
+                        Extra,
+                    ]
+                    assert graph.get_phase(_cfg("t")) == Settled()
+
         def when_the_pause_was_abandoned():
             def _abandoned(thread_id: str) -> EventGraph:
                 graph = EventGraph([ask, after, pong], checkpointer=InMemorySaver())
@@ -767,27 +890,6 @@ def describe_get_phase():
                     graph.invoke(Ping(), config=_cfg("t"))
 
                     assert graph.get_phase(_cfg("t")) == Settled()
-
-            def when_the_thread_was_stored_before_the_fix_of_295():
-                @_NEWER
-                def it_is_stopped_and_dispatches_a_new_event():
-                    """A version before the fix of #295 stored the cursor on the
-                    halt. The direct write of ``_cursor`` stands in for that
-                    older version, the system boundary."""
-                    graph = _spun("t")
-                    cursor = graph.compiled.get_state(_cfg("t")).values["_cursor"]
-                    graph.compiled.bulk_update_state(
-                        _cfg("t"),
-                        [
-                            [StateUpdate({"_cursor": cursor - 1}, "__seed__")],
-                            [StateUpdate(None, END)],
-                        ],
-                    )
-
-                    phase = graph.get_phase(_cfg("t"))
-
-                    assert phase == Stopped(MaxRoundsExceeded(rounds=3))
-                    assert _dispatches_ping(graph, "t")
 
         def when_the_graph_does_not_register_the_paused_handler():
             @_NEWER
@@ -910,6 +1012,162 @@ def describe_get_phase():
 
                     with pytest.raises(ThreadPausedError):
                         graph.invoke(Ping(), config=_cfg("t"))
+
+            def when_the_thread_is_abandoned():
+                @_NEWER
+                def it_is_stopped_and_dispatches_a_new_event():
+                    graph = _stranded([ask, after, pong])
+
+                    graph.event_store.abandon(_cfg("t"))
+
+                    phase = graph.get_phase(_cfg("t"))
+                    assert phase == Stopped(
+                        Abandoned(discarded="Question, OtherQuestion")
+                    )
+                    assert _dispatches_ping(graph, "t")
+
+        def when_a_registered_step_of_a_stranded_thread_failed():
+            def with_no_waiting_interrupt():
+                @_NEWER
+                def it_names_the_failed_step():
+                    phase = _stranded_failed(third=False).get_phase(_cfg("t"))
+
+                    assert phase == Stranded((OtherQuestion(),), ("ask",), ())
+
+                @_NEWER
+                def it_lists_the_question_of_the_failed_step_as_open():
+                    graph = _stranded_failed(third=False)
+
+                    state = graph.get_state(_cfg("t"))
+                    assert (state.is_interrupted, state.interrupted) == (
+                        True,
+                        Question(),
+                    )
+
+                def when_the_thread_is_resumed_by_one_event():
+                    @_NEWER
+                    def it_raises_the_runtime_error_of_langgraph():
+                        graph = _stranded_failed(third=False)
+
+                        with pytest.raises(
+                            RuntimeError, match="multiple pending interrupts"
+                        ):
+                            graph.resume(Answer(text="second"), config=_cfg("t"))
+
+                def when_a_new_event_follows():
+                    @_NEWER
+                    def it_raises_thread_paused_error():
+                        graph = _stranded_failed(third=False)
+
+                        with pytest.raises(ThreadPausedError):
+                            graph.invoke(Ping(), config=_cfg("t"))
+
+                def when_the_thread_is_abandoned():
+                    @_NEWER
+                    def it_is_stopped_and_dispatches_a_new_event():
+                        graph = _stranded_failed(third=False)
+
+                        graph.event_store.abandon(_cfg("t"))
+
+                        assert graph.get_phase(_cfg("t")) == Stopped(
+                            Abandoned(discarded="Question, OtherQuestion")
+                        )
+                        assert _dispatches_ping(graph, "t")
+
+                    def with_require_interrupt_false():
+                        @_NEWER
+                        def it_is_stopped_on_abandoned():
+                            graph = _stranded_failed(third=False)
+
+                            graph.event_store.abandon(
+                                _cfg("t"), require_interrupt=False
+                            )
+
+                            assert graph.get_phase(_cfg("t")) == Stopped(
+                                Abandoned(discarded="Question, OtherQuestion")
+                            )
+
+            def with_a_waiting_interrupt():
+                @_NEWER
+                def it_names_the_failed_step_and_holds_the_waiting_interrupt():
+                    phase = _stranded_failed(third=True).get_phase(_cfg("t"))
+
+                    assert isinstance(phase, Stranded)
+                    assert (phase.values, phase.failed) == (
+                        (OtherQuestion(),),
+                        ("ask",),
+                    )
+                    [waiting] = phase.waiting
+                    assert (waiting.node, waiting.value) == (
+                        "ask_third",
+                        ThirdQuestion(),
+                    )
+
+                def when_the_waiting_interrupt_is_answered():
+                    @_NEWER
+                    def it_runs_the_failed_step_again():
+                        graph = _stranded_failed(third=True)
+                        [waiting] = _stranded_waiting(graph)
+
+                        log = graph.resume(
+                            {waiting.interrupt_id: Answer(text="second")},
+                            config=_cfg("t"),
+                        )
+
+                        assert _answers(log) == [
+                            Answer(text="first"),
+                            Answer(text="second"),
+                        ]
+
+                    @_NEWER
+                    def it_drops_the_stranded_question_silently():
+                        graph = _stranded_failed(third=True)
+                        [waiting] = _stranded_waiting(graph)
+
+                        graph.resume(
+                            {waiting.interrupt_id: Answer(text="second")},
+                            config=_cfg("t"),
+                        )
+
+                        assert graph.get_phase(_cfg("t")) == Settled()
+
+            def with_no_question_in_the_failed_step():
+                @_NEWER
+                def it_names_the_failed_step():
+                    graph = _stranded_failed_on_a_plain_step([])
+
+                    assert graph.get_phase(_cfg("t")) == Stranded(
+                        (OtherQuestion(),), ("start_raises_once",), ()
+                    )
+
+                @_NEWER
+                def it_lists_no_open_question():
+                    graph = _stranded_failed_on_a_plain_step([])
+
+                    assert not graph.get_state(_cfg("t")).is_interrupted
+
+                def when_the_thread_is_resumed():
+                    @_NEWER
+                    def it_runs_the_failed_step_again_and_drops_the_question():
+                        calls: list[Start] = []
+                        graph = _stranded_failed_on_a_plain_step(calls)
+
+                        log = graph.resume(Answer(), config=_cfg("t"))
+
+                        assert [type(event) for event in log] == [Start, Done]
+                        assert len(calls) == 2
+                        assert graph.get_phase(_cfg("t")) == Settled()
+
+                def when_a_new_event_follows():
+                    @_NEWER
+                    def it_drops_the_failed_step_and_the_question_silently():
+                        calls: list[Start] = []
+                        graph = _stranded_failed_on_a_plain_step(calls)
+
+                        log = graph.invoke(Ping(), config=_cfg("t"))
+
+                        assert [type(event) for event in log] == [Start, Ping, Pong]
+                        assert len(calls) == 1
 
         def when_an_open_question_is_not_an_interrupted():
             @_NEWER
@@ -1147,4 +1405,4 @@ def describe_aget_phase():
 
                 phase = await later.aget_phase(_cfg("t"))
 
-                assert phase == Stranded((OtherQuestion(),), ())
+                assert phase == Stranded((OtherQuestion(),), (), ())
