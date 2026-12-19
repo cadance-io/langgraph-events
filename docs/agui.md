@@ -593,7 +593,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. Each question gets its own id, also when one handler step asks a second question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
+| `id` | The LangGraph id of the interrupt. Each question gets its own id, also when one handler step asks a second question. A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. A repeated first answer answers it. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 
@@ -628,7 +628,7 @@ An AG-UI 1.0 client answers in `RunAgentInput.resume`, one `ResumeEntry` for eac
 
 The adapter resumes every answered interrupt in one run. An open interrupt that no entry names stays open, and the run ends with the interrupt outcome for it. The answer to a covered interrupt is stored at once. Its handlers run in the run that answers the last open interrupt of the same round.
 
-Before the graph runs, the adapter refuses the list with `RUN_ERROR` in two cases. The thread then keeps every question.
+Before the graph runs, the adapter refuses the list with `RUN_ERROR` in these cases. The thread then keeps every question.
 
 | Case | `RUN_ERROR.code` |
 |---|---|

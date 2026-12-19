@@ -235,8 +235,7 @@ def _payload_failure(
         effect = (
             f"LangGraph cannot build {live.__qualname__} from these fields. It "
             f"logs 'Could not reconstruct {live.__module__}.{live.__name__} from "
-            f"checkpoint' and returns the stored fields, or an older "
-            f"langgraph-checkpoint returns None."
+            f"checkpoint' and returns the stored fields."
         )
     if (live.__module__, live.__name__) in serde.client_tables.value_transform_table:
         fix = (
