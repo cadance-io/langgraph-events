@@ -134,7 +134,7 @@ View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.title))
 
 `View.dump(event)` raises `TypeError` when the event is not of the exact class `event_type`. The dump of a subclass through the model of its base drops the fields of the subclass. `View.dump(event)` also raises `TypeError` when `render` returns a value that is not an instance of `model`.
 
-A view only dumps, so it checks the serialization schema of its model. A custom serializer is accepted when it has a return type.
+A view only dumps, so it checks the serialization schema of its model. A custom serializer is accepted when it has a return type. A field of type `Any` is accepted. `View.dump(event)` raises pydantic's `PydanticSerializationError` when the value of such a field has no JSON form, for example an instance of an arbitrary class.
 
 ### Classes that a contract refuses
 
@@ -148,15 +148,16 @@ A contract accepts each concrete event class that `invoke()` and `resume()` acce
 
 ### Field types
 
-A field type that pydantic can read is accepted, a message class too. A contract raises `ContractError` when it is built in these cases:
+A contract raises `ContractError` when it is built in these cases:
 
 - pydantic has no JSON Schema for a field type, for example for a callable or for a field of an arbitrary class. The message names the field.
 - A field type holds a name that is not defined.
 - The schema of the model is not an object, for example for `int`. For a view, this is the schema of the dump.
-- A field has an empty schema, as for `Any` or `object`.
 - A custom serializer of a view model has no return type.
-- The model of a view is not a class, for example a `TypedDict`. `dump()` cannot check that `render` returns an instance of it.
-- A union in the model of an `Entry` or an `Answer` has two or more members that can be an object, and no discriminator. See [Unions](#unions).
+- The model of a view has no `isinstance` check, for example a `TypedDict` or `list[int]`. `dump()` cannot check that `render` returns an instance of it.
+- The schema of an `Entry` or an `Answer` breaks a rule of [Input schema rules](#input-schema-rules).
+
+These field types are accepted: scalars, enums, `Literal`, `UUID`, `datetime`, lists, tuples, sets, `dict[str, X]`, nested models, dataclasses, `TypedDict`, `Model | None`, `int | str`, `list[int] | Model`, discriminated unions, recursive models, `Any` and a message class such as `HumanMessage`.
 
 ### Strict validation
 
@@ -168,22 +169,60 @@ A value that the schema accepts and pydantic refuses comes in its own `InvalidAr
 
 - The schema does not check `format`. pydantic refuses a string that is not a UUID, a date or a datetime.
 - JSON Schema counts `3.0` as an integer. pydantic refuses `3.0` for an `int`.
-- pydantic refuses a dict key that does not parse to the key type, for example `"x"` for `dict[int, int]`.
 - A validator or a constructor refuses the value.
 
-A line of pydantic has the location of pydantic as its path. It can hold the tag of a union member, for example `$.when.datetime` for a field `datetime | int`. It holds `[key]` after the key of a dict when the key is wrong, for example `$.by_id.x.[key]`.
+A line of pydantic has the location of pydantic as its path. It can hold the tag of a union member, for example `$.when.datetime` for a field `datetime | int`.
 
 A `ValueError` from a validator or from `__post_init__` becomes a line of `InvalidArgumentsError`. A `TypeError` from the constructor is raised as is, because `parse()` cannot tell it apart from a bug in the constructor. To refuse a value in a constructor, raise `ValueError`.
 
 ### Unknown keys
 
-`parse()` refuses a key that the schema does not name. The schema states this rule: each object schema with properties gets `additionalProperties: false`. A class that allows extra keys, for example a message class, keeps `additionalProperties: true` in its schema and accepts them.
+`parse()` refuses a key that the schema does not name. Each object schema of a class gets `additionalProperties: false`. A class that keeps extra keys with `extra="allow"`, for example a message class, has `additionalProperties: true` and accepts them.
 
 The schema is the only rule for keys. So a field with a validation alias takes the alias as its key, and a `computed_field` key that a host sends is refused.
 
-The schema does not state the other rules of a model. A field validator, a `"before"` validator or a custom `__init__` can refuse a value that the schema allows.
+The schema does not state the other rules of a model. A field validator, a `"before"` validator or a custom `__init__` is code of the model. It can refuse a value that the schema allows, or remove a key. The contract does not check this code.
 
-A class that ignores extra keys can get a schema that allows them, through `json_schema_extra={"additionalProperties": True}`. Its schema then accepts an unknown key, and pydantic drops it with no error. Do not set `additionalProperties` in `json_schema_extra`. To keep extra keys, set `extra="allow"`.
+### Input schema rules
+
+`parse()` checks the arguments against the schema, then pydantic builds the model. A key that the schema accepts and the model does not read is lost with no error. So when a contract for an `Entry` or an `Answer` is built, it checks three rules on each node of the schema: the root, each definition and each nested position. A node that breaks a rule raises `ContractError`. The message names the field or the class, the problem and the fix.
+
+1. **Each keyword of the node is on a closed list.** The list holds what pydantic 2.12 to 2.14 writes for the field types above. The check refuses each other keyword.
+
+   | Class | Keywords |
+   |---|---|
+   | Annotation, which changes no result | `title`, `description`, `default`, `examples`, `deprecated`, `readOnly`, `writeOnly`, `format`, `discriminator` |
+   | Value rule, which `jsonschema` checks | `type`, `enum`, `const`, `required`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`, `minItems`, `maxItems`, `uniqueItems`, `minProperties`, `maxProperties` |
+   | Applicator, which the check goes into | `properties`, `items`, `prefixItems`, `additionalProperties`, `propertyNames`, `anyOf`, `oneOf`, `$ref`, `$defs` |
+
+   `jsonschema` checks no `format`. pydantic checks it, see [Strict validation](#strict-validation).
+
+2. **Each node that can hold an object states its keys.** pydantic must make the node from a class, a dict type or `Any`:
+   - A class node has `additionalProperties: false`. It has `additionalProperties: true`, or a schema, only when the class keeps extra keys with `extra="allow"`. The class reads each key of `properties`.
+   - A dict node has `additionalProperties` as the schema of its values. Its key type keeps each input key apart: `str`, a `Literal` of strings, or an enum of strings that does not define `_missing_`.
+   - An `Any` node accepts each value, and pydantic keeps the value as it is. This rule is the same at each position, so `Any`, `list[Any]` and `dict[str, Any]` are accepted.
+   - A change of the node after pydantic made it is refused when it changes `properties` or `additionalProperties`.
+
+3. **A union with two or more members that can hold an object has a discriminator.** See [Unions](#unions).
+
+The contract refuses these forms when it is built:
+
+| Form | Rule | Reason |
+|---|---|---|
+| `Json[Model]` | 1: `contentMediaType`, `contentSchema` | `jsonschema` does not check the content of a JSON string |
+| A dict key type with a pattern | 1: `patternProperties` | The check does not judge a key pattern |
+| A keyword that is not on the list, for example `not` from a hand-written schema | 1 | The check cannot judge it |
+| `WithJsonSchema(...)` on a field that can hold an object | 2 | No class, dict type or `Any` made the node |
+| `json_schema_extra` or `__get_pydantic_json_schema__` that changes `properties` or `additionalProperties` | 2 | The class does not read the key, or ignores extra keys |
+| `AliasPath` or `AliasChoices` as a validation alias | 2 | The schema can name one plain key only |
+| A dataclass field with `init=False` | 2 | The class does not read the key |
+| `validate_by_alias=False` with an alias, in pydantic 2.12 | 2 | The schema names the alias, and the class reads the name. pydantic 2.14 names the name, and the contract is accepted |
+| A dict key of the type `UUID`, `int`, `float`, `Decimal` or `date` | 2 | pydantic can parse two input keys to one key, for example `"1"` and `"01"` |
+| A dict key of the type `str` with `to_lower`, `to_upper` or `strip_whitespace` | 2 | Two input keys can become one key |
+| A dict with `str` keys, when a class of the model sets `str_to_lower`, `str_to_upper` or `str_strip_whitespace` in its config | 2 | Two input keys can become one key |
+| Two members that can hold an object, with no discriminator or with a discriminator function | 3 | pydantic can build a member that ignores a key |
+
+To fix a refused form, use a form that the rules accept, or pass a model that holds only wire fields and convert the value in `build`.
 
 ### Unions
 
@@ -191,6 +230,8 @@ A contract for an `Entry` or an `Answer` refuses, when it is built, a union in w
 
 Reason: the schema accepts an object that one member names in full. pydantic can build another member that ignores a key of the object, so the key is lost with no error. To fix the union, give it a discriminator with `Field(discriminator="<tag field>")`, or use one object shape.
 
-These unions are accepted: a discriminated union, `Model | None`, `int | str` and `list[int] | Model`. For a discriminated union, a problem in the member that the tag names gets its own line, for example `$.v.z: the schema names no such key`.
+These unions are accepted: a union with a discriminator on a field, `Model | None`, `int | str` and `list[int] | Model`. A discriminator function, for example `Discriminator(<function>)`, is refused, because it can pick another member than the tag that `jsonschema` reads.
+
+For a discriminated union, a problem in the member that the tag names gets its own line, for example `$.v.z: the schema names no such key`. This holds when the tag is a string and the union is not nested in another discriminated union. Else the line names the union, for example ``$.v: the value does not fit `oneOf` of the schema``.
 
 A view does not check this rule, because `dump()` reads no input.
