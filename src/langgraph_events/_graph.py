@@ -427,6 +427,16 @@ class EventGraph:
         """The topology that this graph runs."""
         return self._topology
 
+    @property
+    def checkpointer(self) -> BaseCheckpointSaver | None:
+        """The checkpoint saver that the graph was built with.
+
+        ``None`` when the graph was built with no saver object.
+        """
+        if isinstance(self._checkpointer, BaseCheckpointSaver):
+            return self._checkpointer
+        return None
+
     @functools.cached_property
     def event_store(self) -> EventStore:
         """The :class:`EventStore` of the threads of this graph.

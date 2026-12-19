@@ -731,6 +731,22 @@ class EventTopology:
         )
 
     @property
+    def interrupt_types(self) -> frozenset[type[Interrupted]]:
+        """Each ``Interrupted`` class that a handler return annotation names.
+
+        A handler with no return annotation adds nothing. So the set can be
+        smaller than what a run opens. A class inside ``Scatter[...]`` adds
+        nothing too: a scattered ``Interrupted`` joins the log and does not
+        pause the run.
+        """
+        return frozenset(
+            cls
+            for info in self._return_info.values()
+            for cls in info.event_types
+            if issubclass(cls, Interrupted)
+        )
+
+    @property
     def retired_events(self) -> tuple[type[Event], ...]:
         """Each event class of ``retired=``, once, in the order given."""
         return self._retired
