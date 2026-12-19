@@ -1,6 +1,6 @@
 # MCP Wire Contracts
 
-`langgraph_events.mcp` holds the wire contracts for a [Model Context Protocol](https://modelcontextprotocol.io) server. A contract turns the JSON arguments of a tool call into an event, or an event into JSON. The adapter that serves these contracts as MCP tools is not part of this release yet. Today, your own server code can use a contract with no adapter.
+`langgraph_events.mcp` holds the wire contracts for a [Model Context Protocol](https://modelcontextprotocol.io) server, and the result types that a host reads. A contract turns the JSON arguments of a tool call into an event, or an event into JSON. The adapter that serves these contracts as MCP tools is not part of this release yet. Today, your own server code can use a contract with no adapter.
 
 In this page, the host is the program that calls the tools of your server, for example an AI assistant. The wire model is the class whose fields are the keys of the JSON. An exact class is one class, and not one of its subclasses.
 
@@ -205,3 +205,108 @@ A contract does not prove at build time that each key that the schema accepts re
 - A model with `validate_by_alias=False` and `validate_by_name=True`. The schema names the alias, and pydantic reads only the field name. So a key that the schema accepts is lost, and the field name is refused as an unknown key.
 
 To keep each key, use a closed class or `dict[str, X]` in place of the first four shapes. Do not use `init=False` on a field of a wire model. Keep `validate_by_alias` on for a wire model.
+
+## What a host reads
+
+A host reads a thread as one `ThreadReport`, which holds no event. An open question is not in the log, so the events page does not show it. The question joins the log when the step that asked it finishes, after its last answer. Then the events page shows it when the server has a `View` for its exact class. A result that ran or read a thread also holds an `EventsPage`. The adapter that makes these results is not part of this release yet.
+
+### The thread report
+
+```json
+{
+  "thread": {
+    "thread_id": "thread-7",
+    "cursor": 2,
+    "phase": {
+      "questions": [
+        {
+          "interrupt_id": "8f1c",
+          "type": "ApprovalRequested",
+          "data": {"draft": "Q3 plan"},
+          "answer_schema": {
+            "additionalProperties": false,
+            "properties": {"approved": {"title": "Approved", "type": "boolean"}},
+            "required": ["approved"],
+            "title": "ApprovalSubmitted",
+            "type": "object"
+          },
+          "host_advice": "ask_person"
+        }
+      ],
+      "unanswerable": [],
+      "status": "waiting"
+    },
+    "state": null,
+    "instruction": "Stop. Show each question to the person. Call review_answer only with the answer of the person."
+  },
+  "events": {
+    "events": [{"index": 1, "type": "DraftWritten", "data": {"title": "Q3 plan"}}],
+    "next": 2,
+    "omitted": 0
+  },
+  "outcome": "read"
+}
+```
+
+| Field | What it holds |
+|---|---|
+| `thread_id` | The id of the thread |
+| `cursor` | The count of events in the log |
+| `phase` | The phase of the thread, tagged by `status`. See the table below |
+| `state` | The object that the state function of the server returns, or `null` with no state function. The function must return a `dict`. Else the report raises `TypeError` |
+| `instruction` | The next step for the host. It follows from `phase` only |
+
+### Phases
+
+Each phase of [The phase of a thread](control-flow.md#the-phase-of-a-thread) has one reported form. `<p>` is the tool prefix of the server.
+
+| `status` | Fields | `instruction` |
+|---|---|---|
+| `waiting`, a question with `ask_person` | `questions`, `unanswerable` | Stop. Show each question to the person. Call `<p>_answer` only with the answer of the person. |
+| `waiting`, each question `host_can_decide` | `questions`, `unanswerable` | Answer each question with `<p>_answer`. Each answer must fit its answer_schema. |
+| `waiting`, a question and an entry in `unanswerable` | `questions`, `unanswerable` | One of the two texts above, then: The thread also waits on an interrupt that no tool can answer. Tell the person. |
+| `waiting`, no question | `questions`, `unanswerable` | This thread waits on a question that this server cannot take. Tell the person. |
+| `failed` | `nodes` | Do not send or answer. A step of the thread failed. Tell the person that the server owner must recover the thread. |
+| `unfinished` | `nodes` | Do not send or answer. A turn can be live. Read `<p>_status` later. If the status stays, tell the person. |
+| `stranded` | `types` | Do not send or answer. The thread waits on a question of a step that this server no longer runs. Tell the person that the server owner must recover the thread. |
+| `stopped`, reason `max_rounds` | `reason` | The last turn passed the round limit of the server. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `stopped`, reason `deadline`, `pause_signal`, `paused`, `stop_signal` or `cancelled` | `reason` | The last turn stopped before it ended. The server does not continue it. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `stopped`, reason `abandoned`, `unresumable` or `halted` | `reason` | The last turn ended on a stop of the graph. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `settled` | none | The turn is finished. Show the result to the person. Call `<p>_send` only with an input that the person gives. |
+| `not_started` | none | This thread holds no event. Call `<p>_send` only with an input that the person gives. |
+
+A `waiting` phase lists each open interrupt one time. An interrupt whose exact class has an `Answer` contract is a question. Its data comes from the `View` of that exact class, or from `View.of(<class>)`. An interrupt with no contract is in `unanswerable`, with its type name, its node name and no id. A type name is the qualified name of the class, for example `Billing.Approval` for a class `Approval` inside a namespace `Billing`. So two classes with one name in two namespaces have two type names.
+
+A `failed` phase holds only node names. A `stranded` phase holds only type names. The stored error text, each stored answer, the data of a stranded question and each open question of another step stay on the server.
+
+`reason` of a `stopped` phase names the class of the last event, the most specific class first: `deadline` (`RunPausedOnDeadline`), `pause_signal` (`RunPausedOnSignal`), `paused` (another `RunPaused`), `stop_signal` (`CancelledOnSignal`), `cancelled` (`Cancelled`), `max_rounds` (`MaxRoundsExceeded`), `abandoned` (`Abandoned`), `unresumable` (`Unresumable`) and `halted` (`Halted` or another subclass).
+
+### Outcomes
+
+Each tool call gives one result. `outcome` tags it.
+
+| `outcome` | Type | Fields | Tools |
+|---|---|---|---|
+| `ran` | `TurnRan` | `thread`, `events` | start, send, answer |
+| `run_failed` | `TurnFailed` | `thread`, `events` | start, send, answer |
+| `read` | `ThreadRead` | `thread`, `events` | status |
+| `stale_cursor` | `StaleCursor` | `thread`, `message` | send, status |
+| `send_refused` | `SendRefused` | `thread`, `message` | send |
+| `stale_interrupt_id` | `StaleInterruptId` | `thread`, `message` | answer |
+| `answer_refused` | `AnswerRefused` | `thread`, `message` | answer |
+| `invalid_input` | `InvalidInput` | `message`, `errors` | each tool |
+| `thread_refused` | `ThreadRefused` | `message` | each tool |
+
+A refusal holds no events. `stale_cursor`, `send_refused`, `stale_interrupt_id` and `answer_refused` hold the report. `invalid_input` and `thread_refused` hold no report. `to_wire(result)` gives the JSON object of a result. `StartResult`, `SendResult`, `AnswerResult` and `StatusResult` hold the results of one tool.
+
+### The events page
+
+An `EventsPage` holds the shown events of the log from one index, in log order, up to a limit. An event is shown only when the server has a `View` for its exact class. A subclass of a viewed class is not shown.
+
+| Field | What it holds |
+|---|---|
+| `events` | Each shown event: its `index` in the log, its qualified type name and its `data` from the view |
+| `next` | The index from which the next read starts. When `omitted` is 0, it is the count of events in the log |
+| `omitted` | The count of shown events from `next` that the page does not hold |
+
+To read the rest, read again from `next`. Each shown event is then in one page only.

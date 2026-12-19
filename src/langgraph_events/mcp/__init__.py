@@ -1,4 +1,4 @@
-"""Wire contracts for a Model Context Protocol server of langgraph-events."""
+"""Wire contracts and tool results for a Model Context Protocol server."""
 
 _EXTRA_MODULES = frozenset({"jsonschema", "pydantic"})
 
@@ -11,6 +11,36 @@ try:
         InvalidArgumentsError,
         View,
     )
+    from langgraph_events.mcp._report import (
+        AnswerRefused,
+        AnswerResult,
+        EventsPage,
+        InvalidInput,
+        Question,
+        ReportedFailed,
+        ReportedNotStarted,
+        ReportedPhase,
+        ReportedSettled,
+        ReportedStopped,
+        ReportedStranded,
+        ReportedUnfinished,
+        ReportedWaiting,
+        SendRefused,
+        SendResult,
+        ShownEvent,
+        StaleCursor,
+        StaleInterruptId,
+        StartResult,
+        StatusResult,
+        StopReason,
+        ThreadRead,
+        ThreadRefused,
+        ThreadReport,
+        TurnFailed,
+        TurnRan,
+        Unanswerable,
+        to_wire,
+    )
 except ModuleNotFoundError as exc:
     if exc.name not in _EXTRA_MODULES:
         raise
@@ -21,9 +51,37 @@ except ModuleNotFoundError as exc:
 
 __all__ = [
     "Answer",
+    "AnswerRefused",
+    "AnswerResult",
     "ContractError",
     "Entry",
+    "EventsPage",
     "HostAdvice",
     "InvalidArgumentsError",
+    "InvalidInput",
+    "Question",
+    "ReportedFailed",
+    "ReportedNotStarted",
+    "ReportedPhase",
+    "ReportedSettled",
+    "ReportedStopped",
+    "ReportedStranded",
+    "ReportedUnfinished",
+    "ReportedWaiting",
+    "SendRefused",
+    "SendResult",
+    "ShownEvent",
+    "StaleCursor",
+    "StaleInterruptId",
+    "StartResult",
+    "StatusResult",
+    "StopReason",
+    "ThreadRead",
+    "ThreadRefused",
+    "ThreadReport",
+    "TurnFailed",
+    "TurnRan",
+    "Unanswerable",
     "View",
+    "to_wire",
 ]
