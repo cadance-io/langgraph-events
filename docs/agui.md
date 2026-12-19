@@ -628,7 +628,7 @@ An AG-UI 1.0 client answers in `RunAgentInput.resume`, one `ResumeEntry` for eac
 
 The adapter resumes every answered interrupt in one run. An open interrupt that no entry names stays open, and the run ends with the interrupt outcome for it. The answer to a covered interrupt is stored at once. Its handlers run in the run that answers the last open interrupt of the same round.
 
-Before the graph runs, the adapter refuses the list with `RUN_ERROR` in two cases. The thread then keeps every question.
+Before the graph runs, the adapter refuses the list with `RUN_ERROR` in these cases. The thread then keeps every question.
 
 | Case | `RUN_ERROR.code` |
 |---|---|

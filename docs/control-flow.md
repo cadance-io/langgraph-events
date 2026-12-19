@@ -193,7 +193,7 @@ A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.
 - The call takes no answer, and the thread opens no question. The run raises the error.
 - A LangChain callback handler with the default `raise_error = False` does not make the run raise. LangChain catches the error, logs it at `WARNING`, and the handler goes on. The run stores no pause, and LangGraph keeps no failed step.
 - `raises=Exception` on the handler does not catch it.
-- A handler can catch the error itself and go on. The refused call took no answer, so an `Interrupted` that the handler then returns gets the answer of the next resume.
+- A handler, or code that it runs, can catch the error and go on. For example, `ToolNode(..., handle_tool_errors=True)` turns the error into a tool message, and nobody is asked. The refused call took no answer, so an `Interrupted` that the handler then returns gets the answer of the next resume.
 - LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the code.
 - A `GraphInterrupt` that user code raises itself, such as the deprecated `NodeInterrupt`, gets the same error.
 - The message names the place of the call and the next step.
@@ -242,8 +242,8 @@ These uses of `interrupt()` have no replacement:
 
 The refusal protects the `EventGraph` thread. It has three limits:
 
-- A LangChain callback handler at the boundary of a node, for example `on_chain_start()` of the handler node, runs outside the handler step. The library does not refuse a call of `interrupt()` in it. With `raise_error = True` on the callback handler, the call stores a raw pause in the thread. Each reader of the open questions then raises `UnreadableInterruptError`. With `raise_error = False`, LangChain logs the error of the call, and the run goes on. On the next resume, the call in the callback handler takes the answer, and the thread asks the same question again. Do not call `interrupt()` in a callback handler.
-- A call of `interrupt()` in the `fold=` of a `FoldReducer` or in the `reducer=` merge of a reducer raises the `RuntimeError` of LangGraph, and stores no pause. LangGraph stores the pending writes of the failed step, and each later read of the thread runs the merge on them again. Each later run, each `get_state()` and `graph.event_store.abandon(config)` then raise the same error. To recover, remove the call from the merge. Then follow the steps for a merge function that raises in [A new event on a paused thread](#a-new-event-on-a-paused-thread). The same thread then reads and runs again.
+- A LangChain callback handler at the boundary of a node, for example `on_chain_start()` of the handler node, runs outside the handler step. The library does not refuse a call of `interrupt()` in it. LangChain calls `on_chain_start()` two times for a handler node. A call of `interrupt()` in the first call raises the `RuntimeError` of LangGraph, and stores no pause. With `raise_error = True` on the callback handler, a call in the second call stores a raw pause in the thread. Each reader of the open questions then raises `UnreadableInterruptError`. With `raise_error = False`, LangChain logs the error of each call, and the run goes on. When the handler returns an `Interrupted`, the call in the second `on_chain_start()` takes the answer of the next resume, and the thread asks the same question again. Do not call `interrupt()` in a callback handler.
+- A call of `interrupt()` in the `fold=` of a `FoldReducer` or in the `reducer=` merge of a reducer raises `RuntimeError: Called get_config outside of a runnable context` of LangGraph, and stores no pause. LangGraph stores the pending writes of the failed step, and each later read of the thread runs the merge on them again. Each later run, each `get_state()` and `graph.event_store.abandon(config)` then raise the same error. To recover, remove the call from the merge. Then follow the steps for a merge function that raises in [A new event on a paused thread](#a-new-event-on-a-paused-thread). The same thread then reads and runs again. A `Derived` that the library computes outside a handler step raises this `RuntimeError` too, for example for a frame of `stream_events(include_reducers=True)`.
 - A handler can run a graph with its own checkpointer and its own thread id. That graph pauses in its own thread, and returns LangGraph's result to the handler. The library does not see that pause, does not show it as a question, and does not support it.
 
 ### A pending interrupt that is not an `Interrupted`
@@ -261,7 +261,7 @@ Each reader of the open questions refuses such a thread with [`UnreadableInterru
 |---|---|
 | `get_state()`, `aget_state()` | Raise the error |
 | The `InterruptFrame` of a stream | The stream raises the error after a run that leaves two or more interrupts pending, because it then reads their values from the checkpoint. With one pending interrupt, the frame holds the value of the run, so the stream does not raise for a class that the serde cannot rebuild. It raises after a run in which a callback handler made a raw pause |
-| `resume()`, `stream_resume()` and their async forms, with `seeds=` | Raise the error before the run |
+| `stream_resume()` and `astream_resume()`, with `seeds=` | Raise the error before the run |
 | `AGUIAdapter.stream()` and `connect()` | `RUN_ERROR` with code `unreadable_interrupt`. See [Run outcomes](agui.md#run-outcomes) |
 | `TestThread` | Raises the error. See [What a TestThread refuses](testing.md#what-a-testthread-refuses) |
 
@@ -269,15 +269,17 @@ Each reader of the open questions refuses such a thread with [`UnreadableInterru
 
 It is recommended to answer each thread that is paused on a raw call on the older release, before you deploy this release. After the deploy, do these steps:
 
-1. Find the paused threads with `graph.event_store.threads_paused_on(None, thread_ids=...)`. A thread for which `get_state(config)` raises `UnreadableInterruptError` is such a thread.
+1. Find the paused threads with `graph.event_store.threads_paused_on(None, thread_ids=...)`. A thread for which `get_state(config)` raises `UnreadableInterruptError` is such a thread. A raw call that passed an `Interrupted` reads as a normal question, so this check does not find it. Search the code of the older release for `interrupt(`.
 2. To answer the call, read its id from `graph.compiled.get_state(config).interrupts`, then call `graph.resume({id: answer}, config=config)`. The paused handler runs again from its start. The result depends on the place of the stored call and on the handler code of this release:
 
     | The stored call was in | The handler now | Result |
     |---|---|---|
-    | The handler body, or a function that it calls | Returns an `Interrupted` | The `Interrupted` gets the answer, and the run goes on |
+    | The handler body, or a function that it calls, as the first raw call of the step | Returns an `Interrupted` | The `Interrupted` gets the answer, and the run goes on |
+    | The handler body, or a function that it calls, after an earlier raw call that has its answer | Returns an `Interrupted` | The `Interrupted` gets the answer of that earlier call. The new answer is lost, with no error. Answer such a thread on the older release, or call `abandon()` |
     | The handler body, or a function that it calls | Still calls `interrupt()` | `RawInterruptError`. The thread stays paused on the stored call |
     | A LangGraph graph that the handler runs | Returns an `Interrupted` | The answer is lost. The thread pauses on the `Interrupted`, with a new id |
     | A LangGraph graph that the handler runs | Still runs that graph | The call in that graph gets the answer, and the run goes on |
+    | Any place | Has no call, and returns no `Interrupted` | The answer is lost, with no error. The run goes on |
 
 3. To drop the question instead, call `graph.event_store.abandon(config)`. It records `Abandoned(discarded="")`.
 
