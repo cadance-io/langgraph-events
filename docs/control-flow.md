@@ -317,7 +317,7 @@ For a class that the serde cannot rebuild, make the class importable again befor
 | `Stopped` | The last event of the log is a `Halted` or a `RunPaused`. A deadline, a pause signal, a stop signal, a cancel, `MaxRoundsExceeded`, `abandon()`, a refused resume and a returned `Halted` give such an event. The next event is dispatched | `event`, the last event of the log |
 | `Waiting` | Waits on one question | One `OpenInterrupt` |
 | `Waiting` | Waits on two parallel questions | Two interrupts with two ids. After an answer to one by its id, the other stays |
-| `Waiting` | Waits on the second question of one step. A handler that takes two events in one step asks one question for each | One `OpenInterrupt` with a new id |
+| `Waiting` | Waits on the second question of one step. A handler that takes two events in one step asks one question for each | One `OpenInterrupt` with a new id. When LangGraph older than 1.2.20 stored the second question, it keeps the id of the first question |
 | `Waiting` | A step stopped with no stored error after it read the answer | The same question with the same id. The next answer by that id replaces the first |
 | `Failed` | The step of the question failed after its answer | `nodes` names the step. `waiting` is empty |
 | `Failed` | A step failed next to a parallel step that waits | `nodes` names the failed step. `waiting` holds the open interrupt of the other step |
@@ -361,7 +361,7 @@ match await graph.aget_phase(config):
         assert_never(unknown)
 ```
 
-`OpenInterrupt.value` is the `Interrupted` event that the handler returned. `OpenInterrupt.interrupt_id` is the LangGraph interrupt id and the key of `resume({interrupt_id: answer})`. `OpenInterrupt.node` is the node name of the handler step. Each question of a thread has its own id. A `resume()` with the id of an answered question raises `ValueError` while another question is open. The id does not show that a resume runs now. While a resume runs, the checkpoint gives the same id, so a client that takes answers from two callers must hold a lock.
+`OpenInterrupt.value` is the `Interrupted` event that the handler returned. `OpenInterrupt.interrupt_id` is the LangGraph interrupt id and the key of `resume({interrupt_id: answer})`. `OpenInterrupt.node` is the node name of the handler step. Each question that LangGraph 1.2.20 or newer stores has its own id. A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. A repeated first answer then answers it. A `resume()` with the id of an answered question raises `ValueError` while another question is open. The id does not show that a resume runs now. While a resume runs, the checkpoint gives the same id, so a client that takes answers from two callers must hold a lock.
 
 `get_phase()` does not change `GraphState`. `get_state(config).is_interrupted` stays `True` on a thread whose step failed after its answer, where the phase is `Failed`. An interrupt of a failed step is not in `Failed.waiting`, so a client that answers only the ids of `waiting` does not send an answer that LangGraph ignores.
 
