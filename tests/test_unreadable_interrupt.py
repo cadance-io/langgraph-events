@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 from ag_ui.core import EventType, ResumeEntry, RunAgentInput
 from conftest import (
-    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     ApprovalRequested,
     Ended,
     ReviewApproved,
@@ -137,27 +136,12 @@ def describe_get_state():
                 asyncio.run(graph.aget_state(_config("aget-state")))
 
     def when_the_class_cannot_be_rebuilt():
-        def when_langgraph_checkpoint_is_older_than_4_3_0():
-            @pytest.mark.skipif(
-                A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-            )
-            def it_names_none_as_the_type_of_the_value():
-                graph = _lost_paused("type-old")
 
-                with pytest.raises(UnreadableInterruptError, match=r"\['NoneType'\]"):
-                    graph.get_state(_config("type-old"))
+        def it_names_dict_as_the_type_of_the_value():
+            graph = _lost_paused("type-new")
 
-        def when_langgraph_checkpoint_is_4_3_0_or_newer():
-            @pytest.mark.skipif(
-                not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                reason="langgraph-checkpoint older than 4.3.0 returns None",
-            )
-            def it_names_dict_as_the_type_of_the_value():
-                graph = _lost_paused("type-new")
-
-                with pytest.raises(UnreadableInterruptError, match=r"\['dict'\]"):
-                    graph.get_state(_config("type-new"))
+            with pytest.raises(UnreadableInterruptError, match=r"\['dict'\]"):
+                graph.get_state(_config("type-new"))
 
 
 def describe_resume_seeds():

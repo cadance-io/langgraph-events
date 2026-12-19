@@ -95,10 +95,9 @@ class GraphState(NamedTuple):
     :meth:`EventGraph.get_state` raises :class:`UnreadableInterruptError` for
     an open interrupt whose value is not an :class:`Interrupted`.
 
-    It can be an answered question in three cases. LangGraph older than 1.2.13
-    reports each question of a step until the step completes. With a
-    ``checkpoint_id`` in the config, LangGraph reports each question of that
-    checkpoint, also after its answer. A resume can fail after LangGraph stored
+    It can be an answered question in two cases. With a ``checkpoint_id`` in
+    the config, LangGraph reports each question of that checkpoint, also
+    after its answer. A resume can fail after LangGraph stored
     the answer. A later ``resume()`` then applies the stored answer and ignores
     its own value, a :class:`Dismissed` too.
     """
@@ -724,20 +723,16 @@ class EventGraph:
     def _awaits_resume(snapshot: StateSnapshot) -> bool:
         """Whether *snapshot* has work to resume into.
 
-        A resume is awaited when the checkpoint's ``next`` is set, or when a
-        task holds a pending interrupt. With neither, nothing is scheduled.
-        Then ``resume()`` does nothing: the paused handler is gone, the thread
-        finished, or the thread was resumed twice.
+        A resume is awaited when the checkpoint's ``next`` is set. Without
+        it, nothing is scheduled. Then ``resume()`` does nothing: the paused
+        handler is gone, the thread finished, or the thread was resumed twice.
 
-        ``next`` is read because a failed run leaves a scheduled node and no
-        interrupt. A Phase-1 ``@on(previously=...)`` alias keeps the node
-        live, so a declared rename still reports ``True``.
-
-        The interrupts are read because LangGraph before 1.2.13 drops from
-        ``next`` a task that holds a saved resume write. A handler that pauses
-        a second time in one run is such a task. See :meth:`_is_interrupted`.
+        ``next`` holds each task with a pending interrupt, and each node that
+        a failed run left scheduled with no interrupt. A Phase-1
+        ``@on(previously=...)`` alias keeps the node live, so a declared
+        rename still reports ``True``.
         """
-        return bool(snapshot.next) or EventGraph._is_interrupted(snapshot)
+        return bool(snapshot.next)
 
     def _resume_snapshot(self, kwargs: dict[str, Any]) -> StateSnapshot | None:
         config = kwargs.get("config")
@@ -980,9 +975,7 @@ class EventGraph:
         """Whether *snapshot* is currently paused at a real interrupt.
 
         Reads ``snapshot.tasks[*].interrupts``, not ``snapshot.next``. A
-        cancelled or crashed graph also leaves ``next`` set. Before LangGraph
-        1.2.13, ``next`` also drops a task that holds a ``__resume__`` write,
-        for example a handler that pauses a second time in one run.
+        cancelled or crashed graph also leaves ``next`` set.
 
         Topology-dependent: ``snapshot.tasks`` only reports a task the
         graph that produced *snapshot* can still schedule, so a thread

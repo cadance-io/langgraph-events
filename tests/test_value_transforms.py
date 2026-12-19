@@ -4,6 +4,7 @@ import base64
 import contextlib
 import enum
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -23,6 +24,9 @@ from typing import (
 import ormsgpack
 import pydantic
 import pytest
+from conftest import (
+    forget_logged_langgraph_classes,
+)
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer, _option
 
@@ -1739,9 +1743,7 @@ def describe_the_gate_on_value_fields():
 
     def when_a_field_was_dropped():
         def without_a_transform():
-            def it_reports_unrevivable_value(
-                tmp_path: Path, temp_module: types.ModuleType
-            ):
+            def _check_dropped(tmp_path: Path, temp_module: types.ModuleType):
                 @dataclass
                 class Slip:
                     total: int
@@ -1757,7 +1759,23 @@ def describe_the_gate_on_value_fields():
                 update_baseline(target)
                 _recorded(path, "Slip", {"count": None, "total": None})
 
-                report = check(target)
+                return check(target)
+
+            def _langgraph_log(
+                tmp_path: Path,
+                temp_module: types.ModuleType,
+                monkeypatch: pytest.MonkeyPatch,
+                caplog: pytest.LogCaptureFixture,
+            ) -> str:
+                forget_logged_langgraph_classes(monkeypatch)
+                caplog.set_level(logging.WARNING)
+                _check_dropped(tmp_path, temp_module)
+                return caplog.text
+
+            def it_reports_unrevivable_value(
+                tmp_path: Path, temp_module: types.ModuleType
+            ):
+                report = _check_dropped(tmp_path, temp_module)
 
                 findings = [
                     f for f in report.findings if isinstance(f, UnrevivableValue)
@@ -1770,6 +1788,32 @@ def describe_the_gate_on_value_fields():
                     findings[0].error
                 )
                 assert "Could not reconstruct" in findings[0].error
+
+            def it_logs_that_langgraph_deserializes_an_unregistered_type(
+                tmp_path: Path,
+                temp_module: types.ModuleType,
+                monkeypatch: pytest.MonkeyPatch,
+                caplog: pytest.LogCaptureFixture,
+            ):
+                log = _langgraph_log(tmp_path, temp_module, monkeypatch, caplog)
+
+                assert (
+                    f"Deserializing unregistered type {temp_module.__name__}.Slip"
+                    in log
+                )
+
+            def it_logs_that_langgraph_could_not_reconstruct_the_class(
+                tmp_path: Path,
+                temp_module: types.ModuleType,
+                monkeypatch: pytest.MonkeyPatch,
+                caplog: pytest.LogCaptureFixture,
+            ):
+                log = _langgraph_log(tmp_path, temp_module, monkeypatch, caplog)
+
+                assert (
+                    f"Could not reconstruct {temp_module.__name__}.Slip"
+                    " from checkpoint (TypeError)" in log
+                )
 
             def it_is_a_record_that_langgraph_does_not_build(
                 temp_module: types.ModuleType,

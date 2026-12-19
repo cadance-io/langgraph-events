@@ -593,7 +593,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. With LangGraph older than 1.2.20, LangGraph derives it from the paused handler step only. So when one handler step asks a second question, the second question has the same id as the first. On these versions, a client must not treat the id as unique for each question, because a repeated first answer answers the second question. From LangGraph 1.2.20, each question gets its own id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
+| `id` | The LangGraph id of the interrupt. Each question gets its own id, also when one handler step asks a second question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 
@@ -612,8 +612,6 @@ A run can answer a thread that is not paused. A thread is paused while its check
 
 The adapter does not call `astream_resume()` for such a run, so `EventGraph(on_unresumable=...)` does not apply to it. A paused handler that was renamed without `previously=` also leaves the thread not paused, so its answers are dropped in the same way.
 
-With LangGraph older than 1.2.20, a double submit is not always dropped. When the handler step asked a second question, the thread is paused, and the next question has the id of the answered question. The repeated answer then answers the next question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
-
 A thread can wait on an interrupt whose value is not an `Interrupted`, from stored data or from a raw `interrupt()` call in a LangChain callback handler at the boundary of a node. Each run and each `connect()` on such a thread ends with `RUN_ERROR` code `unreadable_interrupt`, before any handler runs. A run also ends with this code after its handlers ran, when the stream of the run raises `UnreadableInterruptError`. The thread stays paused. The `message` of the `RUN_ERROR` holds no detail of the thread, and `error_message=` does not replace it, as for each refusal code. The adapter logs the detail and the next step at `WARNING`, with the thread id. See [A pending interrupt that is not an `Interrupted`](control-flow.md#a-pending-interrupt-that-is-not-an-interrupted).
 
 A thread can have a scheduled node but no open interrupt, for example after a handler failed. The adapter resumes such a thread, as `astream_resume()` does. Client state cannot ride in that resume, so a run with client state ends with `RUN_ERROR` code `pending_run_takes_no_client_state`, and the thread keeps its pending run.
@@ -626,7 +624,7 @@ An AG-UI 1.0 client answers in `RunAgentInput.resume`, one `ResumeEntry` for eac
 |---|---|
 | `status="resolved"` | The result of `agui_answer(payload)` on the interrupt value |
 | `status="cancelled"` | `Dismissed(interrupted=<the interrupt value>)` |
-| An `interrupt_id` that names no open interrupt | None. The adapter drops the entry with a `WARNING`. With LangGraph older than 1.2.20, the id of an answered question can name the next question of the same handler step. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
+| An `interrupt_id` that names no open interrupt | None. The adapter drops the entry with a `WARNING`. |
 
 The adapter resumes every answered interrupt in one run. An open interrupt that no entry names stays open, and the run ends with the interrupt outcome for it. The answer to a covered interrupt is stored at once. Its handlers run in the run that answers the last open interrupt of the same round.
 

@@ -33,7 +33,6 @@ from ag_ui.core import Interrupt as AguiInterrupt
 from ag_ui.core import ToolMessage as AguiToolMessage
 from ag_ui.core import UserMessage as AguiUserMessage
 from conftest import (
-    EACH_INTERRUPT_HAS_ITS_OWN_ID,
     Counted,
     LoadCountingSaver,
     count_to_twenty,
@@ -5997,52 +5996,30 @@ def describe_run_finished_outcome():
                     (second_id,) = await _open_interrupt_ids(graph, thread_id)
                     return graph, second_id, await _stream(graph, answer)
 
-                def when_langgraph_is_older_than_1_2_20():
-                    @pytest.mark.skipif(
-                        EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                        reason="LangGraph 1.2.20 gives each interrupt its own id",
-                    )
-                    async def it_gives_the_first_answer_to_the_second_question():
-                        _, _, events = await _resend_first_answer("o-resend-old")
-
-                        assert events[-1] == RunFinishedEvent(
-                            thread_id="o-resend-old", run_id="run-1"
+                async def it_drops_the_answer_and_keeps_the_second_question(
+                    caplog,
+                ):
+                    with caplog.at_level(logging.WARNING, "langgraph_events"):
+                        graph, second_id, events = await _resend_first_answer(
+                            "o-resend-new"
                         )
-                        assert [m.content for m in _roled(events, "assistant")] == [
-                            "first=True",
-                            "second=True",
-                        ]
 
-                def when_langgraph_is_1_2_20_or_newer():
-                    @pytest.mark.skipif(
-                        not EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                        reason="LangGraph before 1.2.20 repeats the id of the step",
-                    )
-                    async def it_drops_the_answer_and_keeps_the_second_question(
-                        caplog,
-                    ):
-                        with caplog.at_level(logging.WARNING, "langgraph_events"):
-                            graph, second_id, events = await _resend_first_answer(
-                                "o-resend-new"
+                    assert events[-1].outcome == RunFinishedInterruptOutcome(
+                        interrupts=[
+                            AguiInterrupt(
+                                id=second_id,
+                                reason="ApprovalRequested",
+                                metadata={"payload": {"draft": "second"}},
                             )
-
-                        assert events[-1].outcome == RunFinishedInterruptOutcome(
-                            interrupts=[
-                                AguiInterrupt(
-                                    id=second_id,
-                                    reason="ApprovalRequested",
-                                    metadata={"payload": {"draft": "second"}},
-                                )
-                            ]
-                        )
-                        assert _roled(events, "assistant") == []
-                        assert await _open_interrupt_ids(graph, "o-resend-new") == [
-                            second_id
                         ]
-                        assert _adapter_warnings(caplog) == [
-                            "Dropping AG-UI resume entries that name no open "
-                            "interrupt: 1."
-                        ]
+                    )
+                    assert _roled(events, "assistant") == []
+                    assert await _open_interrupt_ids(graph, "o-resend-new") == [
+                        second_id
+                    ]
+                    assert _adapter_warnings(caplog) == [
+                        "Dropping AG-UI resume entries that name no open interrupt: 1."
+                    ]
 
         def when_the_resume_list_cancels_the_interrupt():
             async def it_dispatches_the_dismissal_of_the_question():

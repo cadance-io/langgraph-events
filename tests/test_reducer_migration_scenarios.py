@@ -32,7 +32,6 @@ from typing import Any
 
 import ormsgpack
 import pytest
-from conftest import A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT
 from pydantic import BaseModel
 
 from langgraph_events.serde import NamespaceAwareSerde
@@ -265,10 +264,8 @@ def describe_reducer_migration_scenarios():
         def when_new_field_has_no_default():
             # If the new field is REQUIRED (no default), the upstream
             # LangGraph serde does NOT raise. It emits a warning and revives
-            # the value as ``None`` with ``langgraph-checkpoint`` older than
-            # 4.3.0, and as a ``dict`` of the stored fields with 4.3.0 or
-            # newer. Either way a reducer channel value is wrong with no
-            # exception to catch.
+            # the value as a ``dict`` of the stored fields. So a reducer
+            # channel value is wrong with no exception to catch.
             #
             # A reducer reading the channel may silently rebuild from
             # scratch, mis-classify the thread as fresh, or crash on
@@ -295,28 +292,10 @@ def describe_reducer_migration_scenarios():
                 finally:
                     mod.OldStats = original
 
-            def when_langgraph_checkpoint_is_older_than_4_3_0():
-                @pytest.mark.skipif(
-                    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-                )
-                def it_silently_revives_as_None():
-                    revived = _revive_as_a_class_that_requires_a_version()
+            def it_silently_revives_as_a_dict_of_the_stored_fields():
+                revived = _revive_as_a_class_that_requires_a_version()
 
-                    assert revived is None, (
-                        f"Expected None (silent data loss); got "
-                        f"{type(revived).__name__}: {revived!r}"
-                    )
-
-            def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                @pytest.mark.skipif(
-                    not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint older than 4.3.0 returns None",
-                )
-                def it_silently_revives_as_a_dict_of_the_stored_fields():
-                    revived = _revive_as_a_class_that_requires_a_version()
-
-                    assert revived == {"count": 3, "last_seen": "2026-01-01"}
+                assert revived == {"count": 3, "last_seen": "2026-01-01"}
 
     # -----------------------------------------------------------------------
     # 5. dict[str, int] reducer output — shape changed structurally

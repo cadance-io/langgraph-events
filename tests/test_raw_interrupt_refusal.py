@@ -24,6 +24,7 @@ from langgraph.graph import StateGraph
 from langgraph.types import Interrupt, interrupt
 
 from langgraph_events import (
+    Abandoned,
     Derived,
     EventGraph,
     FoldReducer,
@@ -115,6 +116,11 @@ class _AskingToolCallback(BaseCallbackHandler):
         interrupt("from a tool callback")
 
 
+class _LoggedToolCallback(BaseCallbackHandler):
+    def on_tool_start(self, serialized: Any, input_str: str, **kwargs: Any) -> None:
+        interrupt("from a tool callback")
+
+
 @tool
 def _quiet_tool(question: str) -> str:
     """Answer a question."""
@@ -148,6 +154,10 @@ def _asking_seed_reducer_fn(event: Started) -> list[str]:
 
 def _asking_fold(count: int, event: Ended) -> int:
     interrupt("from a fold")
+    return count + 1
+
+
+def _quiet_fold(count: int, event: Ended) -> int:
     return count + 1
 
 
@@ -554,6 +564,31 @@ _REFUSED_CASES = pytest.mark.parametrize(
 )
 
 
+_ASKING_MERGES = pytest.mark.parametrize(
+    "reducer",
+    [
+        pytest.param(
+            FoldReducer[int, Ended](
+                name="count",
+                event_type=Ended,
+                default_factory=int,
+                fold=_asking_fold,
+            ),
+            id="fold=",
+        ),
+        pytest.param(
+            Reducer[Ended, str](
+                name="words",
+                event_type=Ended,
+                fn=lambda e: [e.result],
+                reducer=_asking_merge,
+            ),
+            id="reducer=",
+        ),
+    ],
+)
+
+
 def describe_a_raw_interrupt_in_user_code():
     def when_user_code_calls_it():
         @_REFUSED_CASES
@@ -620,6 +655,34 @@ def describe_a_raw_interrupt_in_user_code():
             snapshot = graph.compiled.get_state(_config("new-code"))
             assert [i.value for i in snapshot.interrupts] == [RawAsk(note="real")]
 
+    def when_a_callback_in_the_step_keeps_the_default_raise_error():
+        # LangChain catches the error of a callback handler with
+        # raise_error = False, logs it, and the handler goes on.
+        def it_logs_the_refusal(caplog):
+            graph = EventGraph([in_a_quiet_tool], checkpointer=MemorySaver())
+            config = {**_config("logged"), "callbacks": [_LoggedToolCallback()]}
+
+            with caplog.at_level("WARNING"):
+                graph.invoke(Started(), config=config)
+
+            assert "RawInterruptError" in caplog.text
+
+        def it_runs_the_handler_to_its_end():
+            graph = EventGraph([in_a_quiet_tool], checkpointer=MemorySaver())
+            config = {**_config("logged"), "callbacks": [_LoggedToolCallback()]}
+
+            log = graph.invoke(Started(), config=config)
+
+            assert log.latest(Ended) == Ended(result="answer")
+
+        def it_leaves_no_open_question():
+            graph = EventGraph([in_a_quiet_tool], checkpointer=MemorySaver())
+            config = {**_config("logged"), "callbacks": [_LoggedToolCallback()]}
+
+            graph.invoke(Started(), config=config)
+
+            assert graph.compiled.get_state(_config("logged")).interrupts == ()
+
     def when_a_callback_at_the_node_boundary_calls_it():
         # The on_chain_start() of the handler node runs outside the handler
         # step, so the library does not refuse its call. This is a stated limit.
@@ -635,34 +698,96 @@ def describe_a_raw_interrupt_in_user_code():
     def when_a_channel_merge_calls_it():
         # A fold= or a reducer= merge runs in the channel update of LangGraph,
         # outside each node. This is a stated limit.
-        @pytest.mark.parametrize(
-            "reducer",
-            [
-                pytest.param(
-                    FoldReducer[int, Ended](
-                        name="count",
-                        event_type=Ended,
-                        default_factory=int,
-                        fold=_asking_fold,
-                    ),
-                    id="fold=",
-                ),
-                pytest.param(
-                    Reducer[Ended, str](
-                        name="words",
-                        event_type=Ended,
-                        fn=lambda e: [e.result],
-                        reducer=_asking_merge,
-                    ),
-                    id="reducer=",
-                ),
-            ],
-        )
+        @_ASKING_MERGES
         def it_raises_the_runtime_error_of_langgraph(reducer):
             graph = EventGraph([ends], checkpointer=MemorySaver(), reducers=[reducer])
 
             with pytest.raises(RuntimeError, match="outside of a runnable context"):
                 _run_sync(graph, "merge")
+
+        def when_the_merge_still_calls_it():
+            # LangGraph stores the pending writes of the failed step. Each
+            # later read of the thread runs the merge on them again.
+            @pytest.mark.parametrize(
+                "call",
+                [
+                    pytest.param(lambda g: _run_sync(g, "stuck"), id="next run"),
+                    pytest.param(
+                        lambda g: g.compiled.get_state(_config("stuck")),
+                        id="get_state()",
+                    ),
+                    pytest.param(
+                        lambda g: g.event_store.abandon(_config("stuck")),
+                        id="event_store.abandon()",
+                    ),
+                ],
+            )
+            @_ASKING_MERGES
+            def it_raises_at_each_later_call(reducer, call):
+                graph = EventGraph(
+                    [ends], checkpointer=MemorySaver(), reducers=[reducer]
+                )
+                with pytest.raises(RuntimeError):
+                    _run_sync(graph, "stuck")
+
+                with pytest.raises(RuntimeError, match="outside of a runnable context"):
+                    call(graph)
+
+        def when_the_merge_no_longer_calls_it():
+            # The steps of a merge that raises on the events of a finished
+            # round: correct it, read the state, abandon, then send the event.
+            @pytest.mark.parametrize(
+                ("asking", "corrected"),
+                [
+                    pytest.param(
+                        FoldReducer[int, Ended](
+                            name="count",
+                            event_type=Ended,
+                            default_factory=int,
+                            fold=_asking_fold,
+                        ),
+                        FoldReducer[int, Ended](
+                            name="count",
+                            event_type=Ended,
+                            default_factory=int,
+                            fold=_quiet_fold,
+                        ),
+                        id="fold=",
+                    ),
+                    pytest.param(
+                        Reducer[Ended, str](
+                            name="words",
+                            event_type=Ended,
+                            fn=lambda e: [e.result],
+                            reducer=_asking_merge,
+                        ),
+                        Reducer[Ended, str](
+                            name="words", event_type=Ended, fn=lambda e: [e.result]
+                        ),
+                        id="reducer=",
+                    ),
+                ],
+            )
+            def it_runs_the_same_thread_again(asking, corrected):
+                saver = MemorySaver()
+                with pytest.raises(RuntimeError):
+                    _run_sync(
+                        EventGraph([ends], checkpointer=saver, reducers=[asking]),
+                        "corrected",
+                    )
+                graph = EventGraph([ends], checkpointer=saver, reducers=[corrected])
+
+                graph.compiled.get_state(_config("corrected"))
+                graph.event_store.abandon(_config("corrected"), require_interrupt=False)
+                log = graph.invoke(Started(), config=_config("corrected"))
+
+                assert [type(event) for event in log] == [
+                    Started,
+                    Ended,
+                    Abandoned,
+                    Started,
+                    Ended,
+                ]
 
     def when_a_handler_runs_a_graph_in_its_own_thread():
         # The graph has its own checkpointer and its own thread id. It pauses
