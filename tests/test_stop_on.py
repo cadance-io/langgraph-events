@@ -27,6 +27,8 @@ from langgraph_events import (
     Scatter,
     on,
 )
+from langgraph_events._run_signals import _STOP_SIGNAL_KEY, SignalLatch
+from langgraph_events._stop import run_step
 
 
 @on(Processed)
@@ -438,6 +440,61 @@ def describe_stop_on():
                 await asyncio.sleep(0)
 
             assert effects == []
+
+        async def it_cancels_the_handler_again_after_the_grace(short_stop_grace):
+            started = asyncio.Event()
+            cancels: list[str] = []
+
+            class _Failing:
+                def is_set(self) -> bool:
+                    if started.is_set():
+                        raise LookupError("signal store lost")
+                    return False
+
+            @on(Started)
+            async def stubborn(event: Started) -> Ended:
+                started.set()
+                try:
+                    await asyncio.sleep(100)
+                except asyncio.CancelledError:
+                    cancels.append("lost")
+                await asyncio.sleep(100)
+                return Ended(result="done")
+
+            async with asyncio.timeout(5):
+                with pytest.raises(LookupError):
+                    await EventGraph([stubborn]).ainvoke(
+                        Started(data="go"), stop_on=_Failing()
+                    )
+
+            assert cancels == ["lost"]
+
+    def when_the_step_coroutine_is_closed_while_a_handler_awaits():
+        # A pending node task that is destroyed with no cancel closes its
+        # coroutine. A closed coroutine cannot await.
+        async def it_cancels_the_handler_and_closes_cleanly():
+            release = asyncio.Event()
+            effects: list[str] = []
+
+            async def work() -> None:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    effects.append("cancelled")
+                    raise
+                effects.append("late effect")
+
+            latch = SignalLatch(asyncio.Event())
+            step = run_step(work(), {"configurable": {_STOP_SIGNAL_KEY: latch}})
+            step.send(None)
+            await asyncio.sleep(0)
+
+            step.close()
+            release.set()
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+            assert effects == ["cancelled"]
 
     def when_the_handler_await_loses_the_first_cancel():
 

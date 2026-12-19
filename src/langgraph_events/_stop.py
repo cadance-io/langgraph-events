@@ -106,6 +106,10 @@ async def run_step(work: Coroutine[Any, Any, None], config: RunnableConfig) -> b
     try:
         while not task.done() and not stop.is_set():
             await asyncio.wait({task}, timeout=_STOP_TICK_SECONDS)
+    except GeneratorExit:
+        # A closed coroutine cannot await, so the cancel is not awaited.
+        task.cancel()
+        raise
     except BaseException:
         # A cancel of the caller, or an error of ``is_set()``, ends the run.
         await _cancel_until_done(task)

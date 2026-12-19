@@ -191,6 +191,7 @@ The resume value must be an `Event`. Another value raises `TypeError` before the
 A handler pauses only by returning an `Interrupted`. A call of `langgraph.types.interrupt()` in user code that the library runs raises [`RawInterruptError`](api.md#errors), a `TypeError`, where the call is made. This user code is the handler body, its invariants, the `fn=` of each reducer, a `Derived` and a service factory. A LangChain callback handler that fires in a handler step is user code too, for example `on_tool_start()` of a tool that the handler runs. Each function, tool or LangGraph graph that one of them runs in the `EventGraph` thread is user code too. The `is_set()` of a `pause_on=` or `stop_on=` signal, and a field value that an `@on()` field matcher compares, are user code too. Only an `Interrupted` puts a question and its answer into the event log, so the library refuses a raw call.
 
 - The call takes no answer, and the thread opens no question. The run raises the error.
+- A LangChain callback handler with the default `raise_error = False` does not make the run raise. LangChain catches the error, logs it at `WARNING`, and the handler goes on. The run stores no pause, and LangGraph keeps no failed step.
 - `raises=Exception` on the handler does not catch it.
 - A handler can catch the error itself and go on. The refused call took no answer, so an `Interrupted` that the handler then returns gets the answer of the next resume.
 - LangGraph keeps the failed step. Each new run on the thread raises the error again until you fix the code.
@@ -242,7 +243,7 @@ These uses of `interrupt()` have no replacement:
 The refusal protects the `EventGraph` thread. It has three limits:
 
 - A LangChain callback handler at the boundary of a node, for example `on_chain_start()` of the handler node, runs outside the handler step. The library does not refuse a call of `interrupt()` in it. With `raise_error = True` on the callback handler, the call stores a raw pause in the thread. Each reader of the open questions then raises `UnreadableInterruptError`. With `raise_error = False`, LangChain logs the error of the call, and the run goes on. On the next resume, the call in the callback handler takes the answer, and the thread asks the same question again. Do not call `interrupt()` in a callback handler.
-- A call of `interrupt()` in the `fold=` of a `FoldReducer` or in the `reducer=` merge of a reducer raises the `RuntimeError` of LangGraph, also at each later `get_state()`, and stores no pause.
+- A call of `interrupt()` in the `fold=` of a `FoldReducer` or in the `reducer=` merge of a reducer raises the `RuntimeError` of LangGraph, and stores no pause. LangGraph stores the pending writes of the failed step, and each later read of the thread runs the merge on them again. Each later run, each `get_state()` and `graph.event_store.abandon(config)` then raise the same error. To recover, remove the call from the merge. Then follow the steps for a merge function that raises in [A new event on a paused thread](#a-new-event-on-a-paused-thread). The same thread then reads and runs again.
 - A handler can run a graph with its own checkpointer and its own thread id. That graph pauses in its own thread, and returns LangGraph's result to the handler. The library does not see that pause, does not show it as a question, and does not support it.
 
 ### A pending interrupt that is not an `Interrupted`
@@ -456,6 +457,7 @@ stopping.set()
 - After the first cancel, the handler has a grace period of 1 second to clean up. After the grace period, the cancel repeats every 0.05 seconds until the handler ends.
 - WARNING: a cleanup that takes longer than 1 second is cancelled again. To keep a longer cleanup, run it under `asyncio.shield()`.
 - With `stop_on=` given, a cancel of the run task also gets the grace period and the repeated cancels. The run then stores a plain `Cancelled`.
+- When the `is_set()` of the signal raises, the running async handler also gets the grace period and the repeated cancels. The run then raises the error of `is_set()`.
 - The step of a stopped handler discards all the events of that handler. A sync handler is not interrupted, but its step also discards its events.
 - `CancelledOnSignal.discarded` names each handler whose step the stop cut, joined with `", "`. It is `""` when the signal was set after the last handler step.
 - When a sibling handler interrupts in the same round, the interrupt wins. The thread stores the question and no `CancelledOnSignal`. The resume stores one `HandlerCutOnSignal` for each cut handler, then dispatches the answer. No handler runs on `HandlerCutOnSignal`, and no later `CancelledOnSignal.discarded` names its handler.
