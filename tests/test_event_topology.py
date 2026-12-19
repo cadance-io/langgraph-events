@@ -32,6 +32,7 @@ from langgraph_events import (
     OrphanedEventWarning,
     Resumed,
     ScalarReducer,
+    Scatter,
     ServiceRequirement,
     on,
 )
@@ -159,6 +160,29 @@ def _after_failure(event: HandlerRaised | HandlerCutOnSignal) -> None:
 
 
 def describe_EventTopology():
+    def describe_interrupt_types():
+        def when_a_return_annotation_names_an_interrupted_class():
+            def it_holds_the_class():
+                assert EventTopology([_ask, _finish]).interrupt_types == frozenset(
+                    {_Approval}
+                )
+
+        def when_a_handler_has_no_return_annotation():
+            def it_adds_nothing():
+                @on(Started)
+                def ask_unannotated(event: Started):  # type: ignore[no-untyped-def]
+                    return _Approval()
+
+                assert EventTopology([ask_unannotated]).interrupt_types == frozenset()
+
+        def when_a_handler_scatters_an_interrupted_class():
+            def it_adds_nothing():
+                @on(Started)
+                def scatter(event: Started) -> Scatter[_Approval]:
+                    return Scatter([_Approval()])
+
+                assert EventTopology([scatter]).interrupt_types == frozenset()
+
     def describe_handlers_taking():
         topology = EventTopology([_ask, _count, _finish, _after_approval])
 

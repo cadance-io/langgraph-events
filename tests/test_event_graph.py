@@ -496,6 +496,18 @@ def _tool_call_chunk_message(
 
 def describe_EventGraph():
 
+    def describe_checkpointer():
+        def when_the_graph_has_a_saver():
+            def it_is_that_saver():
+                saver = MemorySaver()
+                assert (
+                    EventGraph([to_processed], checkpointer=saver).checkpointer is saver
+                )
+
+        def when_the_graph_has_no_checkpointer():
+            def it_is_none():
+                assert EventGraph([to_processed]).checkpointer is None
+
     def describe_invoke():
 
         def describe_linear_chain():

@@ -176,6 +176,16 @@ def describe_reporter_of():
             with pytest.raises(ValueError, match="ApprovalRequested"):
                 _reporter(answers=(APPROVAL, other))
 
+        def when_the_class_is_nested_in_a_class():
+            def it_names_the_qualified_name():
+                answer = Answer.of(Billing.Approval, ApprovalSubmitted)
+
+                with pytest.raises(
+                    ValueError,
+                    match=r"^answers= holds two contracts for Billing\.Approval\.",
+                ):
+                    _reporter(answers=(answer, answer))
+
     def when_two_views_name_one_class():
         def it_raises_value_error_that_names_the_class():
             card = View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.title))
@@ -460,12 +470,13 @@ def describe_instruction():
             )
 
     def when_no_question_of_the_waiting_thread_has_a_contract():
-        def it_tells_the_host_to_tell_the_person():
+        def it_tells_the_host_that_the_server_owner_must_recover_the_thread():
             report = _report(_waiting(EditRequested()))
 
             assert report.instruction == (
-                "This thread waits on a question that this server cannot take. "
-                "Tell the person."
+                "Do not send or answer. This thread waits on a question that this "
+                "server cannot take. Tell the person that the server owner must "
+                "recover the thread."
             )
 
     def when_the_thread_is_failed():
