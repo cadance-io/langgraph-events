@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde import jsonplus
 from packaging.version import Version
 
 from langgraph_events import (
@@ -32,6 +33,36 @@ _T = TypeVar("_T")
 
 EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
 """From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
+
+A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT = Version(
+    version("langgraph-checkpoint")
+) >= Version("4.3.0")
+"""With ``langgraph-checkpoint`` 4.3.0 or newer, LangGraph's reader returns a
+dataclass that it cannot rebuild as a ``dict`` of its stored fields. With
+``langgraph-checkpoint`` older than 4.3.0, it returns ``None``."""
+
+
+def forget_logged_langgraph_classes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make LangGraph log a class again that it logged before in this process.
+
+    LangGraph logs each warning of its reader one time for each class in each
+    process. A test that asserts the log calls this before the read.
+    """
+    mark_langgraph_classes_as_logged(monkeypatch, 0)
+
+
+def mark_langgraph_classes_as_logged(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    """Make LangGraph hold *count* other classes as logged in this process.
+
+    Each warning of LangGraph's reader holds its own set of logged classes.
+    """
+    for name in ("_warned_unregistered_types", "_warned_unreconstructable_types"):
+        if hasattr(jsonplus, name):
+            monkeypatch.setattr(
+                jsonplus, name, {("other_module", f"Other{i}") for i in range(count)}
+            )
 
 
 class LoadCountingSaver(MemorySaver):
