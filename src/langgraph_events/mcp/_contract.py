@@ -204,24 +204,58 @@ def _escaped(key: str) -> str:
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in key)
 
 
-def _tagged_member(error: SchemaError) -> int | str | None:
-    """The member that the discriminator of *error* names.
+@dataclass(frozen=True)
+class _TagFound:
+    """The tag value names the member at `index` of the union."""
 
-    It is the index of the member, or the tag name when the tag is missing or
-    unknown. It is `None` when there is no discriminator, or no member has the ref.
-    """
+    index: int
+
+
+@dataclass(frozen=True)
+class _TagRefused:
+    """The tag `name` is missing, or names no member. `allowed` holds each tag."""
+
+    name: str
+    allowed: tuple[JsonValue, ...]
+
+
+@dataclass(frozen=True)
+class _NoTag:
+    """The union has no discriminator, or the value is not an object."""
+
+
+def _tags(member: JsonObject, name: str, definitions: JsonObject) -> list[JsonValue]:
+    """The `const` or the `enum` of the tag property *name* of *member*."""
+    if isinstance(ref := member.get("$ref"), str):
+        member = cast("JsonObject", definitions[ref.removeprefix("#/$defs/")])
+    properties = cast("JsonObject", member.get("properties", {}))
+    tag = cast("JsonObject", properties.get(name, {}))
+    if "const" in tag:
+        return [tag["const"]]
+    return list(cast("list[JsonValue]", tag.get("enum", [])))
+
+
+def _same_json(a: JsonValue, b: JsonValue) -> bool:
+    return a == b and isinstance(a, bool) == isinstance(b, bool)
+
+
+def _tag_of(
+    error: SchemaError, definitions: JsonObject
+) -> _TagFound | _TagRefused | _NoTag:
+    """The member of a union that the tag value of *error* names."""
     schema = cast("JsonObject", error.schema)
     discriminator = schema.get("discriminator")
     if not isinstance(discriminator, dict) or not isinstance(error.instance, dict):
-        return None
-    mapping = cast("JsonObject", discriminator.get("mapping", {}))
+        return _NoTag()
     name = str(discriminator["propertyName"])
-    tag = error.instance.get(name)
-    if not isinstance(tag, str) or tag not in mapping:
-        return name
     members = cast("list[JsonObject]", schema[str(error.validator)])
-    found = [i for i, m in enumerate(members) if m.get("$ref") == mapping[tag]]
-    return found[0] if found else None
+    tags = [_tags(member, name, definitions) for member in members]
+    if name in error.instance:
+        given = cast("JsonValue", error.instance[name])
+        for index, allowed in enumerate(tags):
+            if any(_same_json(given, tag) for tag in allowed):
+                return _TagFound(index)
+    return _TagRefused(name, tuple(tag for allowed in tags for tag in allowed))
 
 
 _TYPE_NAMES = {
@@ -281,7 +315,9 @@ def _one_problem(error: SchemaError, where: _Location) -> tuple[_Location, str]:
     return where, f"the schema expects {expected}"
 
 
-def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
+def _schema_problems(
+    error: SchemaError, definitions: JsonObject
+) -> Iterator[tuple[_Location, str]]:
     """The location and the reason of each problem in one error of the schema.
 
     The reason names no input value, but a path can hold a key of the input. For
@@ -302,7 +338,7 @@ def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
                 yield (*where, key), "the schema requires this key"
         return
     if error.validator in ("anyOf", "oneOf") and error.context:
-        yield from _union_problems(error, where)
+        yield from _union_problems(error, where, definitions)
         return
     yield _one_problem(error, where)
 
@@ -312,35 +348,32 @@ def _refuses_type(error: SchemaError) -> bool:
 
 
 def _union_problems(
-    error: SchemaError, where: _Location
+    error: SchemaError, where: _Location, definitions: JsonObject
 ) -> Iterator[tuple[_Location, str]]:
     """The problems of an `anyOf` or `oneOf` error that no member accepts.
 
-    The problems come from the member that the discriminator value names. A missing
-    or unknown tag gives one line at the tag, with the tags of the mapping. With no
+    The problems come from the member whose tag property holds the tag value.
+    *definitions* holds the `$defs` of the root schema. A missing or unknown tag
+    gives one line at the tag, with the tag of each member as a JSON value. With no
     discriminator, they come from the one member whose type fits, if there is
     exactly one. When each member refuses only the type, the reason names each type.
     """
     members: dict[object, list[SchemaError]] = {}
     for sub in error.context or ():
         members.setdefault(sub.schema_path[0], []).append(sub)
-    tagged = _tagged_member(error)
-    if isinstance(tagged, str):
-        discriminator = cast(
-            "JsonObject", cast("JsonObject", error.schema)["discriminator"]
-        )
-        tags = list(cast("JsonObject", discriminator.get("mapping", {})))
-        yield (*where, tagged), f"the schema expects {_one_of(tags)}"
-        return
-    if tagged is not None:
-        fitting = [members.get(tagged, [])]
-    else:
-        fitting = [
-            subs for subs in members.values() if not any(map(_refuses_type, subs))
-        ]
+    match _tag_of(error, definitions):
+        case _TagRefused(name, allowed):
+            yield (*where, name), f"the schema expects {_one_of(allowed)}"
+            return
+        case _TagFound(index):
+            fitting = [members.get(index, [])]
+        case _NoTag():
+            fitting = [
+                subs for subs in members.values() if not any(map(_refuses_type, subs))
+            ]
     if len(fitting) == 1 and fitting[0]:
         for sub in fitting[0]:
-            yield from _schema_problems(sub)
+            yield from _schema_problems(sub, definitions)
     elif all(len(subs) == 1 and _refuses_type(subs[0]) for subs in members.values()):
         kinds = " or ".join(str(_expected(subs[0])) for subs in members.values())
         yield where, f"the schema expects {kinds}"
@@ -370,11 +403,12 @@ class _Parser[M]:
 
         Arguments that nest too deep for the schema check give one line at `$`.
         """
+        definitions = cast("JsonObject", self.schema.get("$defs", {}))
         try:
             found = [
                 f"{_path(where)}: {reason}"
                 for error in self.schema_validator.iter_errors(arguments)
-                for where, reason in _schema_problems(error)
+                for where, reason in _schema_problems(error, definitions)
             ]
         except RecursionError as exc:
             raise InvalidArgumentsError(["$: the arguments nest too deep"]) from exc
