@@ -27,6 +27,7 @@ from conftest import (
     forget_logged_langgraph_classes,
     mark_langgraph_classes_as_logged,
     store_raw_pause,
+    strip_channels,
     to_processed,
 )
 from langchain_core.messages import (
@@ -216,20 +217,36 @@ def _pong(event: _Pinged) -> _Ponged:
     return _Ponged()
 
 
+class _GaveUp(IntegrationEvent):
+    pass
+
+
+@on(_GaveUp)
+def _give_up(event: _GaveUp) -> MaxRoundsExceeded:
+    return MaxRoundsExceeded(rounds=3)
+
+
 def _halted_graph(
     thread_id: str, reducers: list[typing.Any] | None = None
 ) -> tuple[EventGraph, dict[str, typing.Any]]:
     """Checkpointed graph with ``max_rounds=3`` whose thread halted on
     ``MaxRoundsExceeded``, plus its config."""
-    graph = EventGraph(
-        [_loop_again, _pong],
-        checkpointer=MemorySaver(),
-        max_rounds=3,
-        reducers=reducers,
-    )
+    graph = _halt_graph(reducers)
     config = {"configurable": {"thread_id": thread_id}}
     graph.invoke(_Looped(), config=config)
     return graph, config
+
+
+def _halt_graph(
+    reducers: list[typing.Any] | None = None, saver: MemorySaver | None = None
+) -> EventGraph:
+    """Checkpointed graph with ``max_rounds=3`` and a handler for each test event."""
+    return EventGraph(
+        [_loop_again, _pong, _give_up],
+        checkpointer=saver or MemorySaver(),
+        max_rounds=3,
+        reducers=reducers,
+    )
 
 
 def _halts() -> Reducer[Halted, str]:
@@ -3751,6 +3768,60 @@ def describe_EventGraph():
                     )
 
                     assert not log.has(_Ponged)
+
+            def describe_a_halt_that_a_handler_returned():
+
+                def when_the_next_run_seeds_another_event():
+
+                    def it_dispatches_the_event():
+                        graph = _halt_graph()
+                        config = {"configurable": {"thread_id": "handler-halt-ping"}}
+                        graph.invoke(_GaveUp(), config=config)
+
+                        log = graph.invoke(_Pinged(), config=config)
+
+                        assert log.has(_Ponged)
+
+                def when_the_next_run_seeds_an_equal_halt():
+
+                    def it_collects_both_halts():
+                        graph = _halt_graph([_halts()])
+                        config = {"configurable": {"thread_id": "handler-halt-seed"}}
+                        graph.invoke(_GaveUp(), config=config)
+
+                        graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                        assert graph.compiled.get_state(config).values["halts"] == [
+                            "MaxRoundsExceeded",
+                            "MaxRoundsExceeded",
+                        ]
+
+            def describe_a_halt_seeded_in_two_runs():
+
+                def it_collects_both_halts():
+                    graph = _halt_graph([_halts()])
+                    config = {"configurable": {"thread_id": "seeded-halt-twice"}}
+                    graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                    graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                    assert graph.compiled.get_state(config).values["halts"] == [
+                        "MaxRoundsExceeded",
+                        "MaxRoundsExceeded",
+                    ]
+
+            def describe_a_halt_saved_before_causes_existed():
+
+                def it_dispatches_the_event_in_the_next_run():
+                    saver = MemorySaver(serde=NamespaceAwareSerde())
+                    graph = _halt_graph(saver=saver)
+                    config = {"configurable": {"thread_id": "legacy-halt-ping"}}
+                    graph.invoke(_Looped(), config=config)
+                    strip_channels(saver, config, "causes")
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
 
         def describe_streamed_recursion_limit():
 

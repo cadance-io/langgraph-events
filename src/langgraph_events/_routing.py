@@ -20,7 +20,7 @@ from langchain_core.runnables import (
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
-from langgraph_events._causes import FRAMEWORK, pad_causes
+from langgraph_events._causes import FRAMEWORK, NOT_RECORDED, pad_causes, resolve
 from langgraph_events._event import (
     Event,
     Halted,
@@ -73,11 +73,15 @@ def make_seed_node(
     def seed(state: StateDict) -> StateDict:
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
-        pending = state.get("_pending") or []
-        # The router stores MaxRoundsExceeded at the cursor. The seeds of the
-        # next run follow it, so the seed skips only the halt at that position.
-        if pending and isinstance(pending[0], MaxRoundsExceeded):
-            if all_events[prev_cursor : prev_cursor + 1] == pending:
+        # The router stores MaxRoundsExceeded at the cursor, and the seeds of
+        # the next run follow it. The seed skips the halt only when its cause
+        # states that the router wrote it. A seed or a handler writes another
+        # cause. The halt of a thread saved before causes existed has no
+        # recorded cause, and only the router leaves the cursor on an old event.
+        at_cursor = all_events[prev_cursor : prev_cursor + 1]
+        if at_cursor and isinstance(at_cursor[0], MaxRoundsExceeded):
+            causes, _ = resolve(all_events, state.get("causes"))
+            if causes[prev_cursor] in (FRAMEWORK, NOT_RECORDED):
                 prev_cursor += 1
         new_events = all_events[prev_cursor:]
 
