@@ -1192,6 +1192,22 @@ def describe_stacked_on_decorators():
             assert handle._event_types == (_PlainInlineDomain.Place,)  # type: ignore[attr-defined]
             assert handle._inline_command is _PlainInlineDomain.Place  # type: ignore[attr-defined]
 
+        def it_is_idempotent_for_a_wrapper_around_the_same_command_handler():
+            cmd = _PlainInlineDomain.Place
+            EventTopology([cmd])
+            built = cmd.__command_handler__
+            assert built is not None
+
+            @functools.wraps(built, updated=())
+            def wrapped(self):
+                return built(self)
+
+            stamped = stamp_command_handler(wrapped, cmd)
+
+            assert stamped is wrapped
+            assert wrapped._event_types == (cmd,)  # type: ignore[attr-defined]
+            assert wrapped._inline_command is cmd  # type: ignore[attr-defined]
+
     def when_a_second_decorator_fails():
 
         def it_keeps_all_inner_attributes_and_dispatch_intact():

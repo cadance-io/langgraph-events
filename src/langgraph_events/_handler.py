@@ -423,9 +423,8 @@ def stamp_command_handler(
     carries ``@on``. It raises ``TypeError`` when the handler is already
     bound to another ``Command``.
     """
-    existing_cmd = getattr(fn, "_inline_command", None)
     found = _find_existing_subscription(fn)
-    if existing_cmd is not command_cls and found is not None:
+    if found is not None:
         target, _ = found
         other_cmd = getattr(target, "_inline_command", None)
         if other_cmd is not None and other_cmd is not command_cls:
@@ -451,7 +450,7 @@ def stamp_command_handler(
         invariants=invariants,
         previous_names=previous_names,
         retry=retry,
-        allow_restamp=(existing_cmd is command_cls),
+        allow_restamp=True,
     )(fn)
     stamped._inline_command = command_cls  # type: ignore[attr-defined]
     return stamped
