@@ -316,6 +316,37 @@ class TypingLabels(typing.TypedDict):
     a: int
 
 
+class Tree(BaseModel):
+    kids: list[Tree] = []
+
+
+class Parcel[T](IntegrationEvent):
+    item: str = ""
+
+
+class PickRequested[T](Interrupted):
+    hint: str = ""
+
+
+class Person(BaseModel):
+    first_name: str = Field(alias="firstName")
+
+
+class Seats(BaseModel):
+    n: int = Field(le=10)
+
+
+class ShapeHolder(BaseModel):
+    v: dict[str, Any] = Field(default={"type": "object", "properties": {}})
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    tree: dict[str, Any] = {}
+    for _ in range(depth):
+        tree = {"kids": [tree]}
+    return tree
+
+
 def _schema_of_def(schema: dict[str, Any], name: str) -> dict[str, Any]:
     definitions = schema["$defs"]
     assert isinstance(definitions, dict)
@@ -386,6 +417,18 @@ def describe_entry():
             def it_raises_contract_error():
                 with pytest.raises(ContractError, match=r"Section is not an Event"):
                     Entry.of(Section)  # type: ignore[type-var]
+
+        def when_the_class_is_parameterized():
+            def it_raises_contract_error_that_names_the_class_itself():
+                with pytest.raises(
+                    ContractError, match=r"Pass Parcel, not Parcel\[int\]\.$"
+                ):
+                    Entry.of(Parcel[int])
+
+    def when_build_is_not_callable():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"^build of Entry\("):
+                Entry(Brief, None)  # type: ignore[arg-type]
 
     def describe_schema():
         def when_the_caller_changes_the_returned_schema():
@@ -561,6 +604,34 @@ def describe_entry():
                     "$.seats: the value does not fit `uniqueItems` of the schema",
                 )
 
+        def when_a_value_is_out_of_a_numeric_bound():
+            def it_names_the_bound():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(Seats, _draft).parse({"n": 11})
+
+                assert caught.value.errors == (
+                    "$.n: the value does not fit `maximum` 10 of the schema",
+                )
+
+        def when_the_arguments_nest_too_deep_for_the_schema_check():
+            def it_raises_invalid_arguments_error_that_says_so():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(Tree, _draft).parse(_nested(sys.getrecursionlimit()))
+
+                assert caught.value.errors == ("$: the arguments nest too deep",)
+
+        def when_build_raises_invalid_arguments_error():
+            def it_raises_the_lines_of_build():
+                def build(m: Counted) -> DraftWritten:
+                    raise InvalidArgumentsError([f"$.count: {m.count} is taken"])
+
+                entry = Entry(Counted, build)
+
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    entry.parse({"count": 3})
+
+                assert caught.value.errors == ("$.count: 3 is taken",)
+
         def when_the_constructor_raises_value_error():
             def it_raises_invalid_arguments_error():
                 with pytest.raises(
@@ -713,6 +784,12 @@ def describe_entry():
 
                 assert entry.parse({"a": 2}) == DraftWritten(title="Computed")
 
+        def when_the_model_is_a_typed_dict():
+            def it_passes_a_dict_to_build():
+                entry = Entry(TypingLabels, lambda m: DraftWritten(title=repr(m)))
+
+                assert entry.parse({"a": 1}) == DraftWritten(title="{'a': 1}")
+
 
 def describe_unions():
     def when_a_union_has_a_discriminator():
@@ -750,6 +827,21 @@ def describe_unions():
                     )
 
                 assert caught.value.errors == ("$.v.text: the schema expects a string",)
+
+        @pytest.mark.parametrize(
+            "value",
+            [
+                pytest.param({"kind": "shout", "text": "t"}, id="unknown-tag"),
+                pytest.param({"text": "t"}, id="missing-tag"),
+            ],
+        )
+        def it_names_the_tag_path_and_the_allowed_tags(value: dict[str, Any]):
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(TaggedAskOrTell, _draft).parse({"v": value})
+
+            assert caught.value.errors == (
+                "$.v.kind: the schema expects one of 'ask', 'tell'",
+            )
 
     def when_a_union_has_one_member_that_is_not_a_scalar():
         @pytest.mark.parametrize(
@@ -878,6 +970,41 @@ def describe_published_schema():
 
             assert caught.value.errors == ("$.h.z: the schema names no such key",)
 
+    def when_a_default_looks_like_a_class_node():
+        def it_keeps_the_default_as_pydantic_writes_it():
+            schema = Entry(ShapeHolder, _draft).schema()
+
+            assert schema["properties"]["v"]["default"] == {
+                "type": "object",
+                "properties": {},
+            }
+
+    def when_the_model_is_recursive_at_the_top_level():
+        def it_publishes_an_object_schema():
+            schema = Entry(Tree, _draft).schema()
+
+            assert schema["type"] == "object"
+            assert schema["properties"]["kids"]["items"] == {"$ref": "#/$defs/Tree"}
+
+        def it_refuses_an_unknown_key_at_depth():
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(Tree, _draft).parse({"kids": [{"kids": [{"z": 1}]}]})
+
+            assert caught.value.errors == (
+                "$.kids[0].kids[0].z: the schema names no such key",
+            )
+
+
+def describe_invalid_arguments_error():
+    def when_it_gets_a_list():
+        def it_holds_a_tuple():
+            assert InvalidArgumentsError(["$.a: no"]).errors == ("$.a: no",)
+
+    def when_it_gets_one_string():
+        def it_raises_type_error_that_names_the_list_form():
+            with pytest.raises(TypeError, match=r"InvalidArgumentsError\(\[line\]\)"):
+                InvalidArgumentsError("$.a: no")
+
 
 def describe_answer():
     def describe_of():
@@ -895,7 +1022,6 @@ def describe_answer():
             ("question_type", "answer_type"),
             [
                 pytest.param(StartReview, ApprovalSubmitted, id="not-an-interrupt"),
-                pytest.param(Interrupted, ApprovalSubmitted, id="the-base-class"),
                 pytest.param(ApprovalSubmitted, ApprovalRequested, id="swapped"),
             ],
         )
@@ -911,7 +1037,35 @@ def describe_answer():
             with pytest.raises(ContractError, match=r"RunPaused is abstract"):
                 Answer.of(ApprovalRequested, RunPaused)
 
+    def when_the_question_type_is_interrupted_itself():
+        def it_raises_contract_error_that_asks_for_a_subclass():
+            with pytest.raises(
+                ContractError, match=r"Interrupted itself.*a subclass of Interrupted"
+            ):
+                Answer(Interrupted, Verdict, lambda q, m: StartReview(title="x"))
+
+    def when_the_question_type_is_parameterized():
+        def it_raises_contract_error_that_names_the_class_itself():
+            with pytest.raises(
+                ContractError,
+                match=r"Pass PickRequested, not PickRequested\[int\]\.$",
+            ):
+                Answer(PickRequested[int], Verdict, lambda q, m: StartReview(title="x"))
+
+    def when_build_is_not_callable():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"^build of Answer\("):
+                Answer(ApprovalRequested, Verdict, "build")  # type: ignore[arg-type]
+
     def describe_schema():
+        def when_the_caller_changes_the_returned_schema():
+            def it_keeps_the_schema_of_the_contract():
+                answer = Answer.of(ApprovalRequested, ApprovalSubmitted)
+
+                answer.schema()["properties"].clear()
+
+                assert set(answer.schema()["properties"]) == {"approved"}
+
         def when_one_event_class_answers_two_interrupt_classes():
             def it_gives_each_its_own_schema():
                 approval = Answer.of(ApprovalRequested, ApprovalSubmitted)
@@ -1034,6 +1188,27 @@ def describe_view():
         def it_raises_contract_error():
             with pytest.raises(ContractError, match=r"Section is not an Event"):
                 View.of(Section)  # type: ignore[type-var]
+
+    def when_the_event_type_is_parameterized():
+        def it_raises_contract_error_that_names_the_class_itself():
+            with pytest.raises(
+                ContractError, match=r"Pass Parcel, not Parcel\[int\]\.$"
+            ):
+                View(Parcel[int], DraftCard, lambda e: DraftCard(summary=e.item))
+
+    def when_render_is_not_callable():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"^render of View\("):
+                View(DraftWritten, DraftCard, None)  # type: ignore[arg-type]
+
+    def when_a_field_of_the_model_has_an_alias():
+        def it_dumps_the_keys_that_the_entry_schema_names():
+            view = View(DraftWritten, Person, lambda e: Person(firstName=e.title))
+
+            data = view.dump(DraftWritten(title="Ana"))
+
+            assert data == {"firstName": "Ana"}
+            assert set(data) == set(Entry(Person, _draft).schema()["properties"])
 
     def when_the_dump_of_the_model_is_not_an_object():
         def it_raises_contract_error():
