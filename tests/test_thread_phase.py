@@ -1111,6 +1111,28 @@ def describe_get_phase():
             ):
                 graph.get_phase(pinned)
 
+    def when_the_config_names_a_checkpoint_ns():
+        def it_raises_value_error_that_names_the_next_step():
+            graph = EventGraph([ask, after], checkpointer=InMemorySaver())
+            _waiting(graph, "t")
+            config = {"configurable": {"thread_id": "t", "checkpoint_ns": "sub"}}
+
+            with pytest.raises(ValueError) as raised:
+                graph.get_phase(config)
+
+            assert str(raised.value) == (
+                "get_phase() reads the root graph of a thread. Remove "
+                "checkpoint_ns from the config, or set it to ''."
+            )
+
+    def when_the_config_names_the_root_checkpoint_ns():
+        def it_reads_the_phase():
+            graph = EventGraph([ask, after], checkpointer=InMemorySaver())
+            waiting = _waiting(graph, "t")
+            config = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+
+            assert graph.get_phase(config) == waiting
+
     def when_the_checkpointer_gives_no_checkpoint_for_the_snapshot():
         def it_raises_runtime_error_that_names_the_checkpoint_id():
             graph = EventGraph([finish], checkpointer=_ForgetsEachCheckpointId())
@@ -1147,6 +1169,36 @@ def describe_aget_phase():
             graph = EventGraph([finish], checkpointer=InMemorySaver())
 
             assert await graph.aget_phase(_cfg("t")) == NotStarted()
+
+    def when_the_config_names_a_checkpoint_ns():
+        async def it_raises_value_error_that_names_the_next_step():
+            graph = EventGraph([ask, after], checkpointer=InMemorySaver())
+            await graph.ainvoke(Start(), config=_cfg("t"))
+            config = {"configurable": {"thread_id": "t", "checkpoint_ns": "sub"}}
+
+            with pytest.raises(ValueError) as raised:
+                await graph.aget_phase(config)
+
+            assert str(raised.value) == (
+                "aget_phase() reads the root graph of a thread. Remove "
+                "checkpoint_ns from the config, or set it to ''."
+            )
+
+    def when_the_checkpointer_gives_no_checkpoint_for_the_snapshot():
+        async def it_raises_runtime_error_that_names_the_checkpoint_id():
+            graph = EventGraph([finish], checkpointer=_ForgetsEachCheckpointId())
+            await graph.ainvoke(Start(), config=_cfg("t-gone"))
+            snapshot = await graph.compiled.aget_state(_cfg("t-gone"))
+            checkpoint_id = snapshot.config["configurable"]["checkpoint_id"]
+
+            with pytest.raises(RuntimeError) as raised:
+                await graph.aget_phase(_cfg("t-gone"))
+
+            assert str(raised.value) == (
+                f"aget_phase() read the checkpoint '{checkpoint_id}' of thread "
+                "'t-gone', and the checkpointer then gave no checkpoint for "
+                "that id. Call aget_phase() again."
+            )
 
     def when_one_question_is_open():
         async def it_holds_one_open_interrupt():

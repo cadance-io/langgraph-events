@@ -1039,10 +1039,15 @@ class EventGraph:
         """The phase of the latest checkpoint of the thread. See :data:`ThreadPhase`.
 
         Raises:
-            ValueError: The graph has no checkpointer, or *config* names a
-                ``checkpoint_id``.
+            ValueError: The graph has no checkpointer, *config* names a
+                ``checkpoint_id``, or *config* names a non-empty
+                ``checkpoint_ns``. Also raised when the interrupt write of a
+                step that this graph cannot schedule holds an entry that is
+                not a LangGraph ``Interrupt``.
             UnreadableInterruptError: The value of a pending interrupt is not
                 an :class:`Interrupted`.
+            RuntimeError: The checkpointer gave no checkpoint for the id that
+                the state read named.
         """
         return read_phase(
             self.compiled, require_checkpointer(self, "get_phase"), config
