@@ -36,7 +36,7 @@ from langgraph_events._handler import (
     ServiceRequirement,
     is_coercible_schema,
     normalize_previous_names,
-    on,
+    stamp_command_handler,
 )
 from langgraph_events._hints import _resolve_hints_and_errors
 from langgraph_events._identity import command_identity
@@ -485,9 +485,9 @@ def _expand_command_handlers(
 ) -> list[Callable[..., Any]]:
     """Replace ``Command`` subclasses with their inline handler functions.
 
-    Each substituted function is stamped via ``on(cls, raises=...,
-    invariants=..., previously=...)(fn)`` so that ``HandlerMeta.of``
-    sees it like any other ``@on``-subscribed handler.
+    Each substituted function is stamped via ``stamp_command_handler`` so
+    ``HandlerMeta.of`` sees it like any other ``@on``-subscribed handler.
+    Repeated graph builds stay idempotent.
     ``raises``/``invariants``/``retry``/``previously`` are read from
     class-level attributes on the Command, since inline handlers have no
     decorator slot for them — and a concrete Command may not be subclassed,
@@ -504,16 +504,6 @@ def _expand_command_handlers(
                     f"Define one public method inside the command class "
                     f"(any name — `handle`, `place`, `ship`, …)."
                 )
-            existing = getattr(fn, "_inline_command", None)
-            if existing is not None and existing is not h:
-                handler_name = getattr(fn, "__name__", "<handler>")
-                raise TypeError(
-                    f"Command {h.__qualname__}'s inline handler "
-                    f"({handler_name!r}) is already bound to "
-                    f"{existing.__qualname__}. This happens if you alias the "
-                    f"same function across Command classes — define each "
-                    f"Command's handler in its own class body."
-                )
             cmd_raises = getattr(h, "raises", ())
             cmd_invariants = getattr(h, "invariants", None)
             cmd_retry = getattr(h, "retry", None)
@@ -521,14 +511,14 @@ def _expand_command_handlers(
                 getattr(h, "previously", ()),
                 owner=f"Command {command_identity(h)!r}:",
             )
-            on(
+            stamp_command_handler(
+                fn,
                 h,
                 raises=cmd_raises,
                 invariants=cmd_invariants,
-                previously=cmd_previously,
+                previous_names=cmd_previously,
                 retry=cmd_retry,
-            )(fn)
-            fn._inline_command = h
+            )
             expanded.append(fn)
         else:
             expanded.append(h)
