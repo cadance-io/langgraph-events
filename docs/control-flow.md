@@ -250,7 +250,7 @@ The refusal protects the `EventGraph` thread. It has three limits:
 
 Stored data can hold such a pending interrupt. In this release, one more case can make it:
 
-- An `Interrupted` whose class the serde cannot rebuild. When LangGraph's default serde wrote it, it reads as `None` or as a `dict`. This also holds when the graph now has a `NamespaceAwareSerde`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
+- An `Interrupted` whose class the serde cannot rebuild. When LangGraph's default serde wrote it, it reads as a `dict`. This also holds when the graph now has a `NamespaceAwareSerde`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
 - A stored `Interrupted` that a migration maps onto a class that is not an `Interrupted`. See [Retiring an Interrupted subclass](retiring-interrupted.md).
 - A pause that an older release stored for a raw `interrupt()` call.
 - A raw `interrupt()` call in a LangChain callback handler at the boundary of a node. See [A raw `interrupt()` in a handler](#a-raw-interrupt-in-a-handler).
@@ -296,9 +296,8 @@ For a class that the serde cannot rebuild, make the class importable again befor
 | Waits on two or more `Interrupted` | `True` | The first in checkpoint task order. Read every open question and its id from `graph.compiled.get_state(config).interrupts` |
 | Waits on a value that is not an `Interrupted` | `get_state()` raises `UnreadableInterruptError` | See [A pending interrupt that is not an `Interrupted`](#a-pending-interrupt-that-is-not-an-interrupted) |
 
-`interrupted` can be an answered question in three cases:
+`interrupted` can be an answered question in two cases:
 
-- LangGraph older than 1.2.13 reports each question of a step until the step completes.
 - With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
 - A resume failed after LangGraph stored the answer. A later `resume()` applies the stored answer and ignores its own value, a `Dismissed` too. To discard the stored answer, call `abandon()`. See [issue 277](https://github.com/cadance-io/langgraph-events/issues/277).
 
@@ -350,9 +349,11 @@ graph.resume(
 
 - An open interrupt that the mapping does not name stays open. The run stores the answers that it got, and the thread stays paused. The handlers of those answers run when a resume answers the last open interrupt of the round.
 - A key that names no open interrupt raises `ValueError` before the graph runs. The thread keeps every question.
-- With LangGraph older than 1.2.20, this refusal has a limit. When one handler step asks a second question, the second question gets the id of the first question. This occurs when a handler takes two events in one step and returns an `Interrupted` for each. So the id of an answered question names the next open question of that handler step. A repeated first answer, for example a double submit, then answers the second question. Do not use the id to detect a repeated answer on these versions. From LangGraph 1.2.20, each question gets its own id, and the repeated answer raises `ValueError`.
+- Each question gets its own id, also when one handler step asks a second question. So a repeated answer, for example a double submit, raises `ValueError` while another question is open. When the thread is not paused, the `on_unresumable` policy applies. By default, `resume()` raises `UnresumableError`.
+- A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. So a repeated first answer answers it.
 - An empty mapping, or a value that is not an `Event`, raises `TypeError`.
 - A single `Event` still answers a thread with one open interrupt. With more than one open interrupt, LangGraph refuses it with `RuntimeError`.
+- A single `Event` names no question. So a repeated `resume(event)`, for example a double submit, answers the next open question.
 
 `Dismissed(interrupted=...)` is the answer to a question that a person dismissed without an answer. The run dispatches it like any answer. Subscribe with `@on(Dismissed, interrupted=AddressRequested)` to react to one question. Unlike `abandon()`, it closes one question and the thread goes on.
 

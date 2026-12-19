@@ -3,14 +3,12 @@
 import dataclasses
 import uuid
 from dataclasses import field
-from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde import jsonplus
 from langgraph.types import Interrupt
-from packaging.version import Version
 
 from langgraph_events import (
     Command,
@@ -31,16 +29,6 @@ if TYPE_CHECKING:
 pytest_plugins = ("_live_set_fixtures",)
 
 _T = TypeVar("_T")
-
-EACH_INTERRUPT_HAS_ITS_OWN_ID = Version(version("langgraph")) >= Version("1.2.20")
-"""From LangGraph 1.2.20, a second interrupt of one handler step gets a new id."""
-
-A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT = Version(
-    version("langgraph-checkpoint")
-) >= Version("4.3.0")
-"""With ``langgraph-checkpoint`` 4.3.0 or newer, LangGraph's reader returns a
-dataclass that it cannot rebuild as a ``dict`` of its stored fields. With
-``langgraph-checkpoint`` older than 4.3.0, it returns ``None``."""
 
 
 def forget_logged_langgraph_classes(monkeypatch: pytest.MonkeyPatch) -> None:
