@@ -33,10 +33,8 @@ class InterruptFrame(NamedTuple):
     :class:`UnreadableInterruptError` for a value that does not read as an
     ``Interrupted``.
 
-    ``interrupt_id`` is the LangGraph id of the interrupt. With LangGraph
-    older than 1.2.20, LangGraph derives it from the paused handler step
-    only. So a second interrupt of the same step gets the same id. From
-    LangGraph 1.2.20, each interrupt of a step gets its own id.
+    ``interrupt_id`` is the LangGraph id of the interrupt. Each interrupt of
+    a handler step gets its own id.
     """
 
     value: Interrupted
