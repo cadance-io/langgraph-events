@@ -16,7 +16,7 @@ from langgraph_events import Event, Interrupted
 from langgraph_events._event import is_abstract_event
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from jsonschema.exceptions import (
         ValidationError as SchemaError,
@@ -50,13 +50,19 @@ class InvalidArgumentsError(ValueError):
     The reason of a pydantic line is its `msg` without the `input` of the error. A
     `msg` can quote a part of the input, for example a character of a bad UUID, and
     a `msg` that a validator writes can hold any value.
+    `build` can raise it with its own lines. One string is refused with `TypeError`.
     """
 
     errors: tuple[str, ...]
 
-    def __init__(self, errors: tuple[str, ...]) -> None:
-        super().__init__("\n".join(errors))
-        self.errors = errors
+    def __init__(self, errors: Iterable[str]) -> None:
+        if isinstance(errors, str):
+            raise TypeError(
+                "InvalidArgumentsError takes a list of lines, not one string. "
+                "Pass InvalidArgumentsError([line])."
+            )
+        self.errors = tuple(errors)
+        super().__init__("\n".join(self.errors))
 
 
 class HostAdvice(enum.Enum):
@@ -100,6 +106,7 @@ def _wire_schema[M](
 
     Raises `ContractError` when pydantic has no schema for *model*, or when the
     schema is not an object. In validation mode, each class node is closed.
+    When the top level is a `$ref`, the referenced node is put at the top level.
     """
     name = _name(model)
     try:
@@ -119,10 +126,11 @@ def _wire_schema[M](
             f"{where} {reason}, or pass {call_form} with a model that holds only "
             f"wire fields."
         ) from exc
-    top: JsonValue = schema
     if isinstance(ref := schema.get("$ref"), str):
-        top = cast("JsonObject", schema["$defs"])[ref.removeprefix("#/$defs/")]
-    if cast("JsonObject", top).get("type") != "object":
+        definitions = cast("JsonObject", schema["$defs"])
+        top = cast("JsonObject", definitions[ref.removeprefix("#/$defs/")])
+        schema = {**top, "$defs": definitions}
+    if schema.get("type") != "object":
         raise ContractError(
             f"{name} has no JSON object schema. A tool argument and a view must be "
             f"objects. Pass {call_form} with a dataclass or a pydantic model."
@@ -160,7 +168,25 @@ def _refuse_abstract(cls: type[object]) -> None:
         )
 
 
+def _refuse_parameterized(cls: object, base: type[Event]) -> None:
+    origin = typing.get_origin(cls)
+    if isinstance(origin, type) and issubclass(origin, base):
+        args = ", ".join(_name(arg) for arg in typing.get_args(cls))
+        raise ContractError(
+            f"{origin.__name__}[{args}] is a parameterized class. A contract takes "
+            f"the class itself. Pass {origin.__name__}, not {origin.__name__}[{args}]."
+        )
+
+
+def _require_callable(function: object, role: str, call_form: str) -> None:
+    if not callable(function):
+        raise ContractError(
+            f"{role} of {call_form} is not callable. Pass a function as {role}."
+        )
+
+
 def _require_event(cls: type[object], call_form: str) -> None:
+    _refuse_parameterized(cls, Event)
     if not (isinstance(cls, type) and issubclass(cls, Event)):
         raise ContractError(
             f"{_name(cls)} is not an Event. Pass {call_form} with an event class."
@@ -178,18 +204,24 @@ def _escaped(key: str) -> str:
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in key)
 
 
-def _tagged_member(error: SchemaError) -> int | None:
-    """The index of the member that the discriminator of *error* names, if any."""
+def _tagged_member(error: SchemaError) -> int | str | None:
+    """The member that the discriminator of *error* names.
+
+    It is the index of the member, or the tag name when the tag is missing or
+    unknown. It is `None` when there is no discriminator, or no member has the ref.
+    """
     schema = cast("JsonObject", error.schema)
     discriminator = schema.get("discriminator")
     if not isinstance(discriminator, dict) or not isinstance(error.instance, dict):
         return None
     mapping = cast("JsonObject", discriminator.get("mapping", {}))
-    tag = error.instance.get(discriminator["propertyName"])
-    ref = mapping.get(tag) if isinstance(tag, str) else None
+    name = str(discriminator["propertyName"])
+    tag = error.instance.get(name)
+    if not isinstance(tag, str) or tag not in mapping:
+        return name
     members = cast("list[JsonObject]", schema[str(error.validator)])
-    found = [i for i, member in enumerate(members) if member.get("$ref") == ref]
-    return found[0] if ref and found else None
+    found = [i for i, m in enumerate(members) if m.get("$ref") == mapping[tag]]
+    return found[0] if found else None
 
 
 _TYPE_NAMES = {
@@ -217,24 +249,35 @@ def _expected(error: SchemaError) -> str | None:
     if error.validator == "const":
         return _shown(value)
     if error.validator == "enum" and isinstance(value, list):
-        if len(value) == 1:
-            return _shown(value[0])
-        shown = ", ".join(_shown(v) for v in value[:_SHOWN_VALUES])
-        more = len(value) - _SHOWN_VALUES
-        return f"one of {shown}" + (f", and {more} more" if more > 0 else "")
+        return _one_of(value)
     return None
 
 
+def _one_of(values: Sequence[JsonValue]) -> str:
+    if len(values) == 1:
+        return _shown(values[0])
+    shown = ", ".join(_shown(v) for v in values[:_SHOWN_VALUES])
+    more = len(values) - _SHOWN_VALUES
+    return f"one of {shown}" + (f", and {more} more" if more > 0 else "")
+
+
 def _one_problem(error: SchemaError, where: _Location) -> tuple[_Location, str]:
-    """The location and the reason of an error of one keyword at *where*."""
+    """The location and the reason of an error of one keyword at *where*.
+
+    When the value of the keyword is a number, the reason names it.
+    """
     expected = _expected(error)
+    rule = f"`{error.validator}`"
+    bound = error.validator_value
+    if isinstance(bound, int | float) and not isinstance(bound, bool):
+        rule = f"{rule} {bound}"
     if "propertyNames" in error.absolute_schema_path:
         key = (*where, str(error.instance))
         if expected is None:
-            return key, f"the key name does not fit `{error.validator}` of the schema"
+            return key, f"the key name does not fit {rule} of the schema"
         return key, f"the schema expects a key name that is {expected}"
     if expected is None:
-        return where, f"the value does not fit `{error.validator}` of the schema"
+        return where, f"the value does not fit {rule} of the schema"
     return where, f"the schema expects {expected}"
 
 
@@ -273,7 +316,8 @@ def _union_problems(
 ) -> Iterator[tuple[_Location, str]]:
     """The problems of an `anyOf` or `oneOf` error that no member accepts.
 
-    The problems come from the member that the discriminator value names. With no
+    The problems come from the member that the discriminator value names. A missing
+    or unknown tag gives one line at the tag, with the tags of the mapping. With no
     discriminator, they come from the one member whose type fits, if there is
     exactly one. When each member refuses only the type, the reason names each type.
     """
@@ -281,6 +325,13 @@ def _union_problems(
     for sub in error.context or ():
         members.setdefault(sub.schema_path[0], []).append(sub)
     tagged = _tagged_member(error)
+    if isinstance(tagged, str):
+        discriminator = cast(
+            "JsonObject", cast("JsonObject", error.schema)["discriminator"]
+        )
+        tags = list(cast("JsonObject", discriminator.get("mapping", {})))
+        yield (*where, tagged), f"the schema expects {_one_of(tags)}"
+        return
     if tagged is not None:
         fitting = [members.get(tagged, [])]
     else:
@@ -315,12 +366,18 @@ class _Parser[M]:
         return cls(schema, Draft202012Validator(schema), adapter)
 
     def parse(self, arguments: JsonValue) -> M:
-        """The value of *arguments*. Raises `InvalidArgumentsError`."""
-        found = [
-            f"{_path(where)}: {reason}"
-            for error in self.schema_validator.iter_errors(arguments)
-            for where, reason in _schema_problems(error)
-        ]
+        """The value of *arguments*. Raises `InvalidArgumentsError`.
+
+        Arguments that nest too deep for the schema check give one line at `$`.
+        """
+        try:
+            found = [
+                f"{_path(where)}: {reason}"
+                for error in self.schema_validator.iter_errors(arguments)
+                for where, reason in _schema_problems(error)
+            ]
+        except RecursionError as exc:
+            raise InvalidArgumentsError(["$: the arguments nest too deep"]) from exc
         if found:
             raise InvalidArgumentsError(tuple(found))
         try:
@@ -383,7 +440,8 @@ class EventView(Protocol):
 class Entry[M]:
     """How a tool argument becomes an event.
 
-    `model` is the wire type. `build` gets the validated model, never a dict.
+    `model` is the wire type. `build` gets the value that pydantic validates: an
+    instance of a class model, or a dict for a `TypedDict` model.
     `__post_init__` builds the schema, so a bad model fails here.
     """
 
@@ -392,6 +450,7 @@ class Entry[M]:
     _parser: _Parser[M] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        _require_callable(self.build, "build", "Entry(<model>, <build>)")
         _refuse_abstract(self.model)
         parser = _Parser.of(self.model, "Entry(<model>, <build>)")
         object.__setattr__(self, "_parser", parser)
@@ -438,6 +497,7 @@ class View[E: Event, M]:
     def __post_init__(self) -> None:
         call_form = "View(<event_type>, <model>, <render>)"
         _require_event(self.event_type, call_form)
+        _require_callable(self.render, "render", call_form)
         _refuse_abstract(self.event_type)
         try:
             isinstance(None, self.model)
@@ -466,7 +526,7 @@ class View[E: Event, M]:
         Raises `TypeError` when *event* is not of the exact class `event_type`,
         or when `render` returns a value that is not an instance of `model`.
         Raises pydantic's `PydanticSerializationError` when the value of an `Any`
-        field has no JSON form.
+        field has no JSON form. Each key is written by its alias, as in the schema.
         """
         if type(event) is not self.event_type:
             raise TypeError(
@@ -481,7 +541,9 @@ class View[E: Event, M]:
                 f"{type(rendered).__name__}, not {_name(self.model)}. Return a "
                 f"{_name(self.model)} from render."
             )
-        dumped: JsonObject = self._adapter.dump_python(rendered, mode="json")
+        dumped: JsonObject = self._adapter.dump_python(
+            rendered, mode="json", by_alias=True
+        )
         return dumped
 
 
@@ -506,15 +568,18 @@ class Answer[Q: Interrupted, M]:
     def __post_init__(self) -> None:
         call_form = "Answer(<question_type>, <model>, <build>)"
         question = self.question_type
-        if not (
-            isinstance(question, type)
-            and issubclass(question, Interrupted)
-            and question is not Interrupted
-        ):
+        if question is Interrupted:
+            raise ContractError(
+                f"The question type is Interrupted itself. An answer is for one "
+                f"exact class. Pass {call_form} with a subclass of Interrupted first."
+            )
+        _refuse_parameterized(question, Interrupted)
+        if not (isinstance(question, type) and issubclass(question, Interrupted)):
             raise ContractError(
                 f"The question type {_name(question)} must be a subclass of "
                 f"Interrupted. Pass {call_form} with the interrupt class first."
             )
+        _require_callable(self.build, "build", call_form)
         _refuse_abstract(question)
         _refuse_abstract(self.model)
         object.__setattr__(self, "_parser", _Parser.of(self.model, call_form))
