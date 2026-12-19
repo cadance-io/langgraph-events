@@ -1,13 +1,14 @@
 """Tests for the wire contracts of `langgraph_events.mcp`."""
 
+import datetime  # noqa: TC003 - pydantic reads it at runtime
 import enum
 import json
 import subprocess
 import sys
 import typing
-import uuid  # noqa: TC003 - pydantic reads it at runtime
+import uuid
 from collections.abc import Callable  # noqa: TC003 - pydantic reads it at runtime
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 import pytest
@@ -22,11 +23,14 @@ from pydantic import (
     Field,
     GetJsonSchemaHandler,
     Json,
+    RootModel,
     StringConstraints,
     Tag,
     WithJsonSchema,
     computed_field,
+    create_model,
     field_serializer,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -321,6 +325,38 @@ class BriefOrAny(BaseModel):
     v: Brief | Any
 
 
+class TwoListsOfModels(BaseModel):
+    v: list[Brief] | list[LongBrief]
+
+
+class TwoListsOfScalars(BaseModel):
+    v: list[int] | list[str]
+
+
+class TwoTuples(BaseModel):
+    v: tuple[Brief, int] | tuple[dict[str, int], int]
+
+
+class RootBrief(RootModel[Brief]):
+    pass
+
+
+class RootModelOrDict(BaseModel):
+    v: RootBrief | dict[str, int]
+
+
+class BriefOrStr(BaseModel):
+    v: Brief | str
+
+
+class BriefsOrNone(BaseModel):
+    v: list[Brief] | None = None
+
+
+class AnyOrInt(BaseModel):
+    v: Any | int
+
+
 def _shape_of(value: object) -> str:
     return "long" if isinstance(value, dict) and "b" in value else "brief"
 
@@ -468,6 +504,91 @@ class ByTag(BaseModel):
 
 class ByShade(BaseModel):
     v: dict[Shade, int]
+
+
+class Color(enum.Enum):
+    RED = "red"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Color | None:
+        return cls.RED if isinstance(value, str) and value.lower() == "red" else None
+
+
+class ByColor(BaseModel):
+    v: dict[Color, int]
+
+
+class ByDay(BaseModel):
+    v: dict[datetime.date, int]
+
+
+class ByBytes(BaseModel):
+    v: dict[bytes, int]
+
+
+class ByIdOnWire(BaseModel):
+    v: dict[str, int]
+
+    @field_validator("v")
+    @classmethod
+    def one_spelling_per_key(cls, value: dict[str, int]) -> dict[str, int]:
+        for key in value:
+            if str(uuid.UUID(key)) != key:
+                raise ValueError("each key must be a UUID in lower case")
+        return value
+
+
+class LowerName(BaseModel):
+    model_config = ConfigDict(str_to_lower=True)
+    name: str
+
+
+class LowerNameAndCounts(BaseModel):
+    who: LowerName
+    v: dict[str, int]
+
+
+class LowerFieldAndCounts(BaseModel):
+    name: Annotated[str, StringConstraints(to_lower=True)]
+    v: dict[str, int]
+
+
+class AliasByAliasAndName(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+    a: int = Field(0, alias="A")
+
+
+@dataclass
+class Sealed:
+    a: int
+    secret: InitVar[str] = ""
+
+
+class SealedOnWire(BaseModel):
+    a: int
+    secret: str = ""
+
+
+class StampedOnWire(BaseModel):
+    a: int
+
+
+class PlainJson(BaseModel):
+    v: Json
+
+
+class KeywordNames(BaseModel):
+    type: dict[str, int]
+    description: Any = None
+    default: Ask | Tell = Field(discriminator="kind")
+
+
+class OneTag(BaseModel):
+    v: Literal["ask"]
+
+
+class TenTags(BaseModel):
+    v: Literal["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
 
 
 class ExtensionsLabels(typing_extensions.TypedDict):
@@ -672,7 +793,7 @@ def describe_entry():
                     assert sorted(caught.value.errors) == [
                         "$.a: the schema names no such key",
                         "$.b: the schema names no such key",
-                        "$.title: the value does not fit `type` of the schema",
+                        "$.title: the schema expects a string",
                     ]
 
             def when_it_is_at_the_top_level_of_a_pydantic_model():
@@ -719,6 +840,14 @@ def describe_entry():
                 with pytest.raises(TypeError, match=r"n is too large"):
                     Entry.of(Bounded).parse({"n": 10})
 
+        def when_build_raises_value_error():
+            def it_raises_the_value_error_as_is():
+                def build(m: ReviewRequest) -> DraftWritten:
+                    raise ValueError("no such review")
+
+                with pytest.raises(ValueError, match=r"^no such review$"):
+                    Entry(ReviewRequest, build).parse({"text": "Q3"})
+
         def when_build_returns_no_event():
             def it_raises_type_error_that_names_the_contract():
                 entry = Entry(ReviewRequest, lambda m: m.text)  # type: ignore[arg-type,return-value]
@@ -732,6 +861,41 @@ def describe_entry():
             def it_raises_invalid_arguments_error():
                 with pytest.raises(InvalidArgumentsError, match=r"\$\.title"):
                     Entry.of(StartReview).parse({"priority": "high"})
+
+        def when_a_value_is_not_in_the_enum_of_the_schema():
+            def it_names_the_values_that_the_schema_expects():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry.of(StartReview).parse({"title": "Q3", "priority": "top"})
+
+                assert caught.value.errors == (
+                    "$.priority: the schema expects one of 'low', 'high'",
+                )
+
+            def when_the_enum_has_more_than_eight_values():
+                def it_names_the_first_eight_and_counts_the_rest():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(TenTags, _draft).parse({"v": "z"})
+
+                    assert caught.value.errors == (
+                        "$.v: the schema expects one of 'a', 'b', 'c', 'd', 'e', "
+                        "'f', 'g', 'h', and 2 more",
+                    )
+
+        def when_a_value_is_not_the_const_of_the_schema():
+            def it_names_the_value_that_the_schema_expects():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(OneTag, _draft).parse({"v": "tell"})
+
+                assert caught.value.errors == ("$.v: the schema expects 'ask'",)
+
+        def when_a_dict_key_does_not_fit_the_schema():
+            def it_puts_the_key_into_the_path():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(ByTag, _draft).parse({"v": {"a": 1, "c": 2}})
+
+                assert caught.value.errors == (
+                    "$.v.c: the schema expects a key name that is one of 'a', 'b'",
+                )
 
         def when_the_arguments_do_not_fit():
             def it_gives_one_line_per_error_that_holds_no_input_value():
@@ -807,7 +971,7 @@ def describe_entry():
 
 
 def describe_unions():
-    def when_a_union_has_two_object_members():
+    def when_a_union_has_two_members_that_are_not_scalars():
         def without_a_discriminator():
             @pytest.mark.parametrize(
                 ("model", "where"),
@@ -840,6 +1004,21 @@ def describe_unions():
                         "PickedByFunction.v ",
                         id="discriminator-function",
                     ),
+                    pytest.param(ListOrBrief, "ListOrBrief.v ", id="list-or-model"),
+                    pytest.param(
+                        TwoListsOfModels, "TwoListsOfModels.v ", id="two-lists"
+                    ),
+                    pytest.param(
+                        TwoListsOfScalars,
+                        "TwoListsOfScalars.v ",
+                        id="two-lists-of-scalars",
+                    ),
+                    pytest.param(TwoTuples, "TwoTuples.v ", id="two-tuples"),
+                    pytest.param(
+                        RootModelOrDict,
+                        "RootModelOrDict.v ",
+                        id="root-model-or-dict",
+                    ),
                 ],
             )
             def it_refuses_the_entry(model: type[Any], where: str):
@@ -848,7 +1027,11 @@ def describe_unions():
 
                 message = str(caught.value)
                 assert message.startswith(where)
-                assert "Give the union a discriminator, or use one shape" in message
+                assert "members that are not scalars" in message
+                assert (
+                    "Give the union a discriminator on a field, or use one shape"
+                    in message
+                )
 
             def it_refuses_the_answer():
                 with pytest.raises(ContractError, match=r"TwoModels\.v "):
@@ -891,15 +1074,15 @@ def describe_unions():
                         )
 
                     assert caught.value.errors == (
-                        "$.v.text: the value does not fit `type` of the schema",
+                        "$.v.text: the schema expects a string",
                     )
 
-    def when_a_union_has_one_object_member():
+    def when_a_union_has_one_member_that_is_not_a_scalar():
         @pytest.mark.parametrize(
             "model",
             [
                 pytest.param(OptionalBrief, id="model-or-none"),
-                pytest.param(ListOrBrief, id="list-or-model"),
+                pytest.param(BriefOrStr, id="model-or-str"),
             ],
         )
         def it_refuses_an_unknown_key_of_that_member(model: type[Any]):
@@ -908,16 +1091,33 @@ def describe_unions():
 
             assert caught.value.errors == ("$.v.z: the schema names no such key",)
 
-        def when_a_list_item_has_the_wrong_type():
-            def it_gives_one_line():
+        def when_the_member_is_a_list_of_models():
+            def it_refuses_an_unknown_key_of_an_item():
                 with pytest.raises(InvalidArgumentsError) as caught:
-                    Entry(ListOrBrief, _draft).parse({"v": [1, "x"]})
+                    Entry(BriefsOrNone, _draft).parse({"v": [{"a": 1, "z": 1}]})
 
                 assert caught.value.errors == (
-                    "$.v[1]: the value does not fit `type` of the schema",
+                    "$.v[0].z: the schema names no such key",
                 )
 
-    def when_a_union_has_no_object_member():
+            def when_an_item_has_the_wrong_type():
+                def it_gives_one_line_that_names_the_expected_type():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(BriefsOrNone, _draft).parse({"v": [{"a": 1}, "x"]})
+
+                    assert caught.value.errors == (
+                        "$.v[1]: the schema expects an object",
+                    )
+
+        def when_the_member_is_any():
+            def it_keeps_each_key_of_the_value():
+                entry = Entry(AnyOrInt, lambda m: DraftWritten(title=str(m.v)))
+
+                event = entry.parse({"v": {"k": {"deep": 1}}})
+
+                assert event == DraftWritten(title="{'k': {'deep': 1}}")
+
+    def when_a_union_has_only_scalar_members():
         def it_builds_the_event():
             event = Entry(IntOrStr, _draft).parse({"v": "s"})
 
@@ -955,6 +1155,47 @@ def describe_schema_rules():
         def it_refuses_the_contract(model: type[Any], start: str):
             assert _refusal(model).startswith(start)
 
+        def when_it_comes_from_a_json_field_that_has_no_inner_type():
+            def it_names_any_as_the_field_type():
+                assert "or `Any` for `Json`, as the field type" in _refusal(PlainJson)
+
+            def when_the_step_of_the_message_is_followed():
+                def it_builds_the_contract():
+                    entry = Entry(LooseReview, lambda e: e)
+
+                    assert entry.parse({"blob": {"a": 1}}) == LooseReview(blob={"a": 1})
+
+    def when_a_field_is_named_after_a_schema_keyword():
+        def it_builds_the_member_that_the_tag_names():
+            entry = Entry(KeywordNames, lambda m: DraftWritten(title=m.default.kind))
+
+            event = entry.parse(
+                {
+                    "type": {"a": 1},
+                    "description": [1],
+                    "default": {"kind": "tell", "text": "t"},
+                }
+            )
+
+            assert event == DraftWritten(title="tell")
+
+        def it_refuses_an_unknown_key_in_the_value_of_that_field():
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(KeywordNames, _draft).parse(
+                    {"type": {"a": 1}, "default": {"kind": "ask", "text": "t", "z": 1}}
+                )
+
+            assert caught.value.errors == ("$.default.z: the schema names no such key",)
+
+    def when_a_class_is_named_after_a_schema_keyword():
+        def it_builds_the_contract():
+            named = create_model("title", v=(dict[str, int], ...))
+            holder = create_model("Holder", h=(named, ...))
+
+            entry = Entry(holder, lambda m: DraftWritten(title=str(m.h.v)))
+
+            assert entry.parse({"h": {"v": {"a": 1}}}) == DraftWritten(title="{'a': 1}")
+
     def when_an_object_schema_is_written_by_hand():
         @pytest.mark.parametrize(
             "model",
@@ -971,17 +1212,10 @@ def describe_schema_rules():
             assert "that no class, dict type or `Any` made" in message
 
     def when_a_class_schema_names_a_key_that_the_class_does_not_read():
-        @pytest.mark.parametrize(
-            ("model", "key"),
-            [
-                pytest.param(ExtraKeyInSchema, "a", id="json-schema-extra"),
-                pytest.param(Stamped, "stamp", id="dataclass-field-not-in-init"),
-            ],
-        )
-        def it_refuses_the_contract(model: type[Any], key: str):
-            assert _refusal(model).startswith(
-                f"{model.__name__} names the key `{key}` in its schema, "
-                f"but the class does not read it"
+        def it_refuses_the_contract():
+            assert _refusal(ExtraKeyInSchema).startswith(
+                "ExtraKeyInSchema names the key `a` in its schema, but the class "
+                "does not read it"
             )
 
         def when_validate_by_alias_is_off():
@@ -994,12 +1228,61 @@ def describe_schema_rules():
                     )
                 except ContractError as caught:
                     assert str(caught).startswith(
-                        "AliasOnlyByName names the key `A` in its schema"
+                        "AliasOnlyByName.a has the alias `A` in its schema, but the "
+                        "class reads the field by its name only"
                     )
+                    assert "Remove `validate_by_alias=False`" in str(caught)
                     return
                 (key,) = entry.schema()["properties"]
 
                 assert entry.parse({key: 5}) == DraftWritten(title="5")
+
+            def when_the_step_of_the_message_is_followed():
+                def it_parses_the_alias():
+                    entry = Entry(
+                        AliasByAliasAndName, lambda m: DraftWritten(title=str(m.a))
+                    )
+
+                    assert entry.parse({"A": 5}) == DraftWritten(title="5")
+
+    def when_a_dataclass_field_is_not_an_argument_of_init():
+        def it_names_the_step_of_a_wire_model():
+            message = _refusal(Stamped)
+
+            assert message.startswith("Stamped.stamp is not an argument of `__init__`")
+            assert "Pass Entry(<model>, <build>) with a model that holds only wire" in (
+                message
+            )
+            assert "Leave `stamp` out of that model." in message
+
+        def when_the_step_of_the_message_is_followed():
+            def it_builds_the_event():
+                entry = Entry(StampedOnWire, lambda m: _draft(Stamped(a=m.a)))
+
+                assert entry.parse({"a": 1}) == DraftWritten(title="Stamped")
+
+    def when_a_dataclass_field_is_init_only():
+        def it_names_the_step_of_a_wire_model():
+            message = _refusal(Sealed)
+
+            assert message.startswith("Sealed.secret is an `InitVar`")
+            assert "Pass Entry(<model>, <build>) with a model that holds only wire" in (
+                message
+            )
+            assert "Make `secret` a plain field of that model" in message
+
+        def when_the_step_of_the_message_is_followed():
+            def it_passes_the_value_to_the_dataclass():
+                seen: list[str] = []
+
+                def build(m: SealedOnWire) -> DraftWritten:
+                    Sealed(a=m.a, secret=m.secret)
+                    seen.append(m.secret)
+                    return DraftWritten(title="sealed")
+
+                Entry(SealedOnWire, build).parse({"a": 1, "secret": "s"})
+
+                assert seen == ["s"]
 
     def when_a_schema_is_changed_after_pydantic_made_it():
         @pytest.mark.parametrize(
@@ -1039,21 +1322,116 @@ def describe_schema_rules():
 
     def when_a_dict_key_type_can_parse_two_keys_to_one():
         @pytest.mark.parametrize(
-            ("model", "kind"),
+            ("model", "start"),
             [
-                pytest.param(ById, "uuid", id="uuid"),
-                pytest.param(ByRank, "int", id="int"),
-                pytest.param(ByWeight, "float", id="float"),
-                pytest.param(ByLowerName, "str", id="str-to-lower"),
-                pytest.param(LowerConfig, "str", id="str-to-lower-in-config"),
                 pytest.param(
-                    LowerConfigThroughAlias, "str", id="str-to-lower-in-config-alias"
+                    ById,
+                    "ById.v has a dict key of the type `uuid`. pydantic parses two "
+                    "keys to one key, for example a lower-case and an upper-case "
+                    "spelling of one UUID",
+                    id="uuid",
+                ),
+                pytest.param(
+                    ByRank,
+                    "ByRank.v has a dict key of the type `int`. pydantic parses two "
+                    'keys to one key, for example "1" and "01"',
+                    id="int",
+                ),
+                pytest.param(
+                    ByWeight,
+                    "ByWeight.v has a dict key of the type `float`. pydantic parses "
+                    'two keys to one key, for example "1" and "1.0"',
+                    id="float",
+                ),
+                pytest.param(
+                    ByDay,
+                    "ByDay.v has a dict key of the type `date`. pydantic parses two "
+                    'keys to one key, for example "2020-01-01" and "1577836800"',
+                    id="date",
                 ),
             ],
         )
-        def it_refuses_the_contract(model: type[Any], kind: str):
-            assert _refusal(model).startswith(
-                f"{model.__name__}.v has a dict key of the type `{kind}`"
+        def it_refuses_the_contract_and_gives_an_example(model: type[Any], start: str):
+            assert _refusal(model).startswith(start)
+
+        def it_names_the_step_of_a_wire_model():
+            assert (
+                "Give that model `str` keys and a validator that accepts one "
+                "spelling of each key, then convert the key in build."
+            ) in _refusal(ById)
+
+        def when_the_step_of_the_message_is_followed():
+            def it_gives_build_the_keys_to_convert():
+                key = "6f1c2b3a-0000-4000-8000-00000000000a"
+                entry = Entry(
+                    ByIdOnWire,
+                    lambda m: DraftWritten(title=str([uuid.UUID(k).hex for k in m.v])),
+                )
+
+                event = entry.parse({"v": {key: 1}})
+
+                assert event == DraftWritten(title=f"['{uuid.UUID(key).hex}']")
+
+            def when_a_key_has_another_spelling():
+                def it_raises_invalid_arguments_error_that_names_the_path():
+                    entry = Entry(ByIdOnWire, _draft)
+
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        entry.parse({"v": {"6F1C2B3A-0000-4000-8000-00000000000A": 1}})
+
+                    assert caught.value.errors == (
+                        "$.v: Value error, each key must be a UUID in lower case",
+                    )
+
+    def when_a_str_transform_can_turn_two_dict_keys_into_one():
+        def when_the_key_type_sets_it():
+            def it_names_the_transform():
+                message = _refusal(ByLowerName)
+
+                assert message.startswith(
+                    "ByLowerName.v has a dict key of the type `str` with `to_lower`"
+                )
+                assert "Remove `to_lower` from the key type" in message
+
+        @pytest.mark.parametrize(
+            "model",
+            [
+                pytest.param(LowerConfig, id="str-to-lower-in-config"),
+                pytest.param(
+                    LowerConfigThroughAlias, id="str-to-lower-in-config-alias"
+                ),
+            ],
+        )
+        def it_names_the_setting_and_the_class_that_sets_it(model: type[Any]):
+            message = _refusal(model)
+
+            assert message.startswith(f"{model.__name__}.v has a dict key of the type")
+            assert (
+                f"Remove `str_to_lower` from the config of {model.__name__}" in message
+            )
+
+        def when_another_class_sets_it():
+            def it_names_that_class():
+                assert "Remove `str_to_lower` from the config of LowerName" in (
+                    _refusal(LowerNameAndCounts)
+                )
+
+            def when_the_step_of_the_message_is_followed():
+                def it_keeps_each_key():
+                    entry = Entry(
+                        LowerFieldAndCounts,
+                        lambda m: DraftWritten(title=f"{m.name} {sorted(m.v)}"),
+                    )
+
+                    event = entry.parse({"name": "Ana", "v": {"A": 1, "a": 2}})
+
+                    assert event == DraftWritten(title="ana ['A', 'a']")
+
+    def when_the_contract_cannot_judge_a_dict_key_type():
+        def it_refuses_the_contract():
+            assert _refusal(ByBytes).startswith(
+                "ByBytes.v has a dict key of the type `bytes`, and the contract "
+                "cannot judge that pydantic keeps two keys of this type apart"
             )
 
     def when_a_dict_key_type_keeps_each_key():
@@ -1063,12 +1441,22 @@ def describe_schema_rules():
                 pytest.param(ByName, "any name", id="str"),
                 pytest.param(ByTag, "a", id="literal"),
                 pytest.param(ByShade, "dark", id="string-enum"),
+                pytest.param(ByColor, "red", id="enum-that-defines-missing"),
             ],
         )
         def it_builds_the_event(model: type[Any], key: str):
             entry = Entry(model, lambda m: DraftWritten(title=str(len(m.v))))
 
             assert entry.parse({"v": {key: 1}}) == DraftWritten(title="1")
+
+        def when_the_key_is_another_spelling_of_an_enum_value():
+            def it_raises_invalid_arguments_error_before_missing_runs():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(ByColor, _draft).parse({"v": {"red": 1, "RED": 2}})
+
+                assert caught.value.errors == (
+                    "$.v.RED: the schema expects a key name that is 'red'",
+                )
 
     def describe_published_schema():
         def it_holds_only_the_keywords_of_json_schema():

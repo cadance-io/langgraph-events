@@ -20,6 +20,7 @@ from langgraph_events.mcp._schema_rules import (
     JsonObject,
     JsonValue,
     first_problem,
+    resolve,
 )
 
 if TYPE_CHECKING:
@@ -36,10 +37,11 @@ type _Mode = Literal["validation", "serialization"]
 class ContractError(TypeError):
     """A contract cannot be built. Raised when the contract is built.
 
-    Example: "StartReview.by_id has a dict key of the type `uuid`. pydantic can
-    parse two input keys to one key, so a value is lost. Use `str`, a `Literal` of
-    strings or an enum of strings as the key type, and convert the key in build, or
-    pass Entry(<model>, <build>) with a model that holds only wire fields."
+    Example: "StartReview.by_id has a dict key of the type `int`. pydantic parses
+    two keys to one key, for example "1" and "01", so a value is lost. Use `str`, a
+    `Literal` or an enum as the key type, or pass Entry(<model>, <build>) with a
+    model that holds only wire fields. Give that model `str` keys and a validator
+    that accepts one spelling of each key, then convert the key in build."
     """
 
 
@@ -48,8 +50,9 @@ class InvalidArgumentsError(ValueError):
 
     `errors` holds one line for each problem: the path of the value and the reason.
     The lines come from the schema check, or from pydantic when the schema finds no
-    problem. A path holds the keys of the input, an unknown key too. The reason of
-    a schema line is a fixed text. The reason of a pydantic line is its `msg`
+    problem. A path holds the keys of the input, an unknown key and a key that does
+    not fit the schema too. The reason of a schema line comes from the schema only.
+    The reason of a pydantic line is its `msg`
     without the `input` of the error. A `msg` can quote a part of the input, for
     example a character of a bad UUID, and a `msg` that a validator writes can hold
     any value.
@@ -70,20 +73,6 @@ class HostAdvice(enum.Enum):
 
     ASK_PERSON = "ask_person"
     HOST_CAN_DECIDE = "host_can_decide"
-
-
-def _resolve(node: JsonObject, root: JsonObject) -> tuple[str | None, JsonObject]:
-    """Follow a local `$ref` of *node*. Return the name of the definition, if any.
-
-    pydantic writes each `$ref` as `#/$defs/<name>` and puts each definition in
-    the `$defs` of the root.
-    """
-    ref = node.get("$ref")
-    if not isinstance(ref, str):
-        return None, node
-    name = ref.rsplit("/", 1)[-1]
-    definitions = cast("JsonObject", root["$defs"])
-    return name, cast("JsonObject", definitions[name])
 
 
 def _name(model: object) -> str:
@@ -142,17 +131,21 @@ def _wire_schema[M](
             f"{where} {reason}, or pass {call_form} with a model that holds only "
             f"wire fields."
         ) from exc
-    _, top = _resolve(schema, schema)
+    _, top = resolve(schema, schema)
     if top.get("type") != "object":
         raise ContractError(
             f"{name} has no JSON object schema. A tool argument and a view must be "
             f"objects. Pass {call_form} with a dataclass or a pydantic model."
         )
     if mode == "validation" and (problem := first_problem(name, schema)):
-        raise ContractError(
-            f"{problem.reason}. {problem.fix}, or pass {call_form} with a model "
-            f"that holds only wire fields."
-        )
+        wire_model = f"{call_form} with a model that holds only wire fields."
+        if problem.fix:
+            message = f"{problem.reason}. {problem.fix}, or pass {wire_model}"
+        else:
+            message = f"{problem.reason}. Pass {wire_model}"
+        if problem.wire_fix:
+            message += f" {problem.wire_fix}."
+        raise ContractError(message)
     return adapter, schema
 
 
@@ -216,10 +209,59 @@ def _tagged_member(error: SchemaError) -> int | None:
     return found[0] if ref and found else None
 
 
+_TYPE_NAMES = {
+    "string": "a string",
+    "integer": "an integer",
+    "number": "a number",
+    "boolean": "a boolean",
+    "null": "null",
+    "object": "an object",
+    "array": "an array",
+}
+_SHOWN_VALUES = 8
+
+
+def _shown(value: object) -> str:
+    return repr(value) if isinstance(value, str) else json.dumps(value)
+
+
+def _expected(error: SchemaError) -> str | None:
+    """What the schema node of *error* expects, for `type`, `enum` and `const`."""
+    value = error.validator_value
+    if error.validator == "type":
+        kinds = value if isinstance(value, list) else [value]
+        return " or ".join(_TYPE_NAMES.get(str(kind), str(kind)) for kind in kinds)
+    if error.validator == "const":
+        return _shown(value)
+    if error.validator == "enum" and isinstance(value, list):
+        if len(value) == 1:
+            return _shown(value[0])
+        shown = ", ".join(_shown(v) for v in value[:_SHOWN_VALUES])
+        more = len(value) - _SHOWN_VALUES
+        return f"one of {shown}" + (f", and {more} more" if more > 0 else "")
+    return None
+
+
+def _one_problem(error: SchemaError, where: _Location) -> tuple[_Location, str]:
+    """The location and the reason of an error of one keyword at *where*."""
+    expected = _expected(error)
+    if "propertyNames" in error.absolute_schema_path:
+        key = (*where, str(error.instance))
+        if expected is None:
+            return key, f"the key name does not fit `{error.validator}` of the schema"
+        return key, f"the schema expects a key name that is {expected}"
+    if expected is None:
+        return where, f"the value does not fit `{error.validator}` of the schema"
+    return where, f"the schema expects {expected}"
+
+
 def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
     """The location and the reason of each problem in one error of the schema.
 
-    The reason names no input value. For `anyOf` and `oneOf`, the problems come
+    The reason names no input value, but a path can hold a key of the input. For
+    `type`, `enum` and `const`, the reason names what the schema expects. For a key
+    that does not fit `propertyNames`, the path ends with that key. For `anyOf` and
+    `oneOf`, the problems come
     from the member that the discriminator value names. With no discriminator,
     they come from the one member whose type fits, if there is exactly one.
     """
@@ -252,7 +294,7 @@ def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
             for sub in fitting[0]:
                 yield from _schema_problems(sub)
             return
-    yield where, f"the value does not fit `{error.validator}` of the schema"
+    yield _one_problem(error, where)
 
 
 @dataclass(frozen=True)
