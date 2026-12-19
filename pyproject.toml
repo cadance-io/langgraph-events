@@ -19,15 +19,14 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "langgraph>=0.2.0",
+    # From 1.2.20, each interrupt of a handler step gets its own id.
+    "langgraph>=1.2.20",
     # NamespaceAwareSerde extends JsonPlusSerializer and relies on its
     # per-instance ``_unpack_ext_hook`` attribute (and on ``_msgpack_default``
-    # / ``_option`` symbols). Floor pinned to 4.0.3: bundles the
-    # CVE-2026-27794 fix (GHSA-mhr3-j7m5-c7c9), is the version where the
-    # strict module-level ``_msgpack_ext_hook`` alias triggers #68, and is
-    # the first release exposing ``allowed_msgpack_modules`` on the
-    # constructor (which the regression tests rely on).
-    "langgraph-checkpoint>=4.0.3",
+    # / ``_option`` symbols). LangGraph 1.2.20 requires 4.3.0 or newer. From
+    # 4.3.0, the reader returns a dataclass that it cannot rebuild as a
+    # ``dict`` of its stored fields.
+    "langgraph-checkpoint>=4.3.0",
 ]
 
 [project.urls]
