@@ -1041,7 +1041,6 @@ class EventGraph:
         Raises:
             ValueError: The graph has no checkpointer, or *config* names a
                 ``checkpoint_id``.
-            RuntimeError: The installed LangGraph is older than 1.2.20.
             UnreadableInterruptError: The value of a pending interrupt is not
                 an :class:`Interrupted`.
         """

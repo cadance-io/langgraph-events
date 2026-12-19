@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -28,8 +26,8 @@ class OpenInterrupt(NamedTuple):
     `value` is the `Interrupted` event that the handler returned.
     `interrupt_id` is the LangGraph id. It is the key of
     `resume({interrupt_id: answer})`, and it is the identity of the question.
-    This module derives no identity of its own. From LangGraph 1.2.20, each
-    question of a thread has its own id, also the second question of one step.
+    This module derives no identity of its own. Each question of a thread has
+    its own id, also the second question of one step.
     A `resume()` with the id of an answered question raises `ValueError` while
     another question is open.
     The id does not show that a resume runs now. While a resume runs, the
@@ -174,33 +172,6 @@ type ThreadPhase = (
     NotStarted | Settled | Stopped | Waiting | Failed | Unfinished | Stranded
 )
 
-_PHASE_FLOOR = (1, 2, 20)
-_RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
-_INSTALL = "Run: pip install 'langgraph>=1.2.20'"
-
-
-def require_phase_support(method: str) -> None:
-    """Raise `RuntimeError` when the installed LangGraph is older than 1.2.20.
-
-    An older LangGraph gives the second question of a step the id of the first.
-    The id then does not name one question. A pre-release or a dev suffix is
-    not read, so a pre-release of 1.2.20, such as `1.2.20rc1`, counts as
-    supported. A version text that does not start with three numbers also
-    raises `RuntimeError`. Each message names *method*.
-    """
-    installed = importlib.metadata.version("langgraph")
-    release = _RELEASE.match(installed)
-    if release is None:
-        raise RuntimeError(
-            f"{method}() cannot read the langgraph version {installed!r}. "
-            f"It needs langgraph>=1.2.20. {_INSTALL}"
-        )
-    if tuple(int(part) for part in release.groups()) < _PHASE_FLOOR:
-        raise RuntimeError(
-            f"{method}() needs langgraph>=1.2.20. The installed version is "
-            f"{installed}. {_INSTALL}"
-        )
-
 
 def thread_phase(
     snapshot: StateSnapshot, pending_writes: Sequence[tuple[str, str, object]]
@@ -303,11 +274,10 @@ async def aread_phase(
 
 
 def _require_latest_checkpoint(config: RunnableConfig, method: str) -> None:
-    """Refuse an old LangGraph, and a *config* that names a `checkpoint_id`.
+    """Refuse a *config* that names a `checkpoint_id`.
 
     With a `checkpoint_id`, LangGraph also reports each answered interrupt.
     """
-    require_phase_support(method)
     if "checkpoint_id" in config.get("configurable", {}):
         raise ValueError(
             f"{method}() reads the latest checkpoint of a thread. Remove "

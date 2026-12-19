@@ -395,41 +395,7 @@ class _ForgetsEachCheckpointId(InMemorySaver):
         return super().get_tuple(config)
 
 
-def _refusal_for(installed: str) -> str:
-    return (
-        f"get_phase() needs langgraph>=1.2.20. The installed version is "
-        f"{installed}. Run: pip install 'langgraph>=1.2.20'"
-    )
-
-
 def describe_get_phase():
-
-    def when_langgraph_reports_1_2_19():
-        def it_raises_runtime_error_that_names_the_install_command(
-            monkeypatch: pytest.MonkeyPatch,
-        ):
-            monkeypatch.setattr("importlib.metadata.version", lambda name: "1.2.19")
-            graph = EventGraph([finish], checkpointer=InMemorySaver())
-
-            with pytest.raises(RuntimeError) as raised:
-                graph.get_phase(_cfg("t"))
-
-            assert str(raised.value) == _refusal_for("1.2.19")
-
-    def when_the_langgraph_version_is_not_readable():
-        def it_raises_runtime_error_that_names_the_install_command(
-            monkeypatch: pytest.MonkeyPatch,
-        ):
-            monkeypatch.setattr("importlib.metadata.version", lambda name: "main")
-            graph = EventGraph([finish], checkpointer=InMemorySaver())
-
-            with pytest.raises(RuntimeError) as raised:
-                graph.get_phase(_cfg("t"))
-
-            assert str(raised.value) == (
-                "get_phase() cannot read the langgraph version 'main'. It needs "
-                "langgraph>=1.2.20. Run: pip install 'langgraph>=1.2.20'"
-            )
 
     def when_the_graph_has_no_checkpointer():
         def it_raises_value_error_that_names_get_phase():

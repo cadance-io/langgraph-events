@@ -38,7 +38,6 @@ Each row is one breaking change.
   - `Failed` holds the node name of each step with a stored error. `Failed.waiting` holds each open question of a step that did not fail. A question of a failed step is not in it, also when LangGraph holds a stored answer for it (issue 277).
   - `Unfinished` means that a step is left to run with no error and no interrupt. The checkpoint cannot tell a live run from a run whose process stopped.
   - `Stranded` means that the checkpoint holds an interrupt of a step that this graph cannot schedule, for example a handler that the graph no longer registers. `Stranded.values` holds the `Interrupted` event of each such interrupt. `Stranded.failed` names each step that this graph schedules and that holds a stored error, as `Failed.nodes` does. `Stranded.waiting` holds each open question of a step that this graph schedules and that did not fail.
-  - `get_phase()` needs LangGraph 1.2.20 or later. On an older LangGraph it raises `RuntimeError` that names the install command, because an older LangGraph gives two questions of one step the same id. The package range of `langgraph` is not changed.
   - A config that names a `checkpoint_id` raises `ValueError`. A graph with no checkpointer raises `ValueError`. A pending interrupt whose value is not an `Interrupted` raises `UnreadableInterruptError`, as `get_state()` does.
   - `GraphState` is not changed. `is_interrupted` stays `True` on a thread whose phase is `Failed` with a stored answer.
 

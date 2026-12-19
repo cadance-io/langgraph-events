@@ -306,7 +306,7 @@ For a class that the serde cannot rebuild, make the class importable again befor
 
 ### The phase of a thread
 
-`graph.get_phase(config)` and `await graph.aget_phase(config)` read the latest checkpoint of a thread. They need LangGraph 1.2.20 or later. Call `get_phase()` to decide the next call on a thread. Call `get_state()` to read the event log and the reducer values. The result is one of seven cases:
+`graph.get_phase(config)` and `await graph.aget_phase(config)` read the latest checkpoint of a thread. Call `get_phase()` to decide the next call on a thread. Call `get_state()` to read the event log and the reducer values. The result is one of seven cases:
 
 | Phase | The thread | What the phase holds |
 |---|---|---|
@@ -411,7 +411,6 @@ match await graph.aget_phase(config):
 |---|---|
 | The graph has no checkpointer | `ValueError` |
 | The config names a `checkpoint_id`. With a `checkpoint_id`, LangGraph also reports each answered interrupt | `ValueError` |
-| The installed LangGraph is older than 1.2.20. An older LangGraph gives the second question of one step the id of the first | `RuntimeError` that names the install command |
 | The value of a pending interrupt is not an `Interrupted` | [`UnreadableInterruptError`](#a-pending-interrupt-that-is-not-an-interrupted), as `get_state()` raises |
 | The interrupt write of a step that this graph cannot schedule holds an entry that is not a LangGraph `Interrupt` | `ValueError` that names `abandon()` |
 
