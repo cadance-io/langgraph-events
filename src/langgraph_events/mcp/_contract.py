@@ -66,9 +66,9 @@ class InvalidArgumentsError(ValueError):
 
 
 class HostAdvice(enum.Enum):
-    """The advice of an answer contract on who answers a question.
+    """The advice of the server on who answers a question.
 
-    It is advice, not a control: the library cannot check who decided an answer.
+    It is advice, not a control: the server cannot check who decided an answer.
     """
 
     ASK_PERSON = "ask_person"
