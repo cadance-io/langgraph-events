@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from conftest import (
+    EACH_INTERRUPT_HAS_ITS_OWN_ID,
     ApprovalRequested,
     Completed,
     Counted,
@@ -3158,6 +3159,84 @@ def describe_EventGraph():
 
                 assert [v.step for v in _interrupt_values(items)] == [1, 2]
 
+        def when_one_handler_pauses_twice_in_one_step():
+            async def _first_and_second_id(thread_id: str) -> tuple[str, str]:
+                graph = EventGraph([_pause_twice], checkpointer=MemorySaver())
+                config = {"configurable": {"thread_id": thread_id}}
+                first = await _adrain(
+                    graph.astream_events(
+                        Started(data="x"), include_custom_events=True, config=config
+                    )
+                )
+                second = await _adrain(
+                    graph.astream_resume(
+                        _Go(), include_custom_events=True, config=config
+                    )
+                )
+                [first_id] = [
+                    i.interrupt_id for i in first if isinstance(i, InterruptFrame)
+                ]
+                [second_id] = [
+                    i.interrupt_id for i in second if isinstance(i, InterruptFrame)
+                ]
+                return first_id, second_id
+
+            def when_langgraph_is_older_than_1_2_20():
+                @pytest.mark.skipif(
+                    EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    reason="LangGraph 1.2.20 gives each interrupt its own id",
+                )
+                @pytest.mark.asyncio
+                async def it_gives_the_second_interrupt_the_id_of_the_first():
+                    first_id, second_id = await _first_and_second_id("if-twice-old")
+
+                    assert second_id == first_id
+
+            def when_langgraph_is_1_2_20_or_newer():
+                @pytest.mark.skipif(
+                    not EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                    reason="LangGraph before 1.2.20 repeats the id of the step",
+                )
+                @pytest.mark.asyncio
+                async def it_gives_the_second_interrupt_a_new_id():
+                    first_id, second_id = await _first_and_second_id("if-twice-new")
+
+                    assert second_id != first_id
+
+            def when_the_first_answer_is_sent_again():
+                async def _resend_first_answer(thread_id: str) -> EventLog:
+                    graph = EventGraph([_ask_twice], checkpointer=MemorySaver())
+                    config = {"configurable": {"thread_id": thread_id}}
+                    await graph.ainvoke(Started(data="x"), config=config)
+                    snapshot = await graph.compiled.aget_state(config)
+                    [first_id] = [i.id for i in snapshot.interrupts]
+                    answer = {first_id: Completed(result="Ada")}
+                    await graph.aresume(answer, config=config)
+                    return await graph.aresume(answer, config=config)
+
+                def when_langgraph_is_older_than_1_2_20():
+                    @pytest.mark.skipif(
+                        EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                        reason="LangGraph 1.2.20 gives each interrupt its own id",
+                    )
+                    @pytest.mark.asyncio
+                    async def it_gives_the_first_answer_to_the_second_question():
+                        log = await _resend_first_answer("if-resend-old")
+
+                        ended = log.latest(Ended)
+                        assert ended is not None
+                        assert ended.result == "Ada,Ada"
+
+                def when_langgraph_is_1_2_20_or_newer():
+                    @pytest.mark.skipif(
+                        not EACH_INTERRUPT_HAS_ITS_OWN_ID,
+                        reason="LangGraph before 1.2.20 repeats the id of the step",
+                    )
+                    @pytest.mark.asyncio
+                    async def it_raises_value_error():
+                        with pytest.raises(ValueError, match="no open interrupt"):
+                            await _resend_first_answer("if-resend-new")
+
     def describe_reflection_loop():
 
         class WriteRequested(IntegrationEvent):
@@ -4919,6 +4998,14 @@ def _pause_twice(event: Started) -> Ended:
     lg_interrupt("first")
     lg_interrupt("second")
     return Ended(result="went")
+
+
+@on(Started)
+def _ask_twice(event: Started) -> Ended:
+    """Pauses two times in one run, and returns the two answers in order."""
+    first: Completed = lg_interrupt("first")
+    second: Completed = lg_interrupt("second")
+    return Ended(result=f"{first.result},{second.result}")
 
 
 _RESUME_ENTRYPOINTS = pytest.mark.parametrize(

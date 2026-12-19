@@ -30,3 +30,4 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --group dev
       - run: uv run pytest tests/
+      - run: uv run --with 'langgraph>=1.2.20,<1.3' pytest tests/test_event_graph.py tests/test_agui.py -k "pauses_twice_in_one_step"

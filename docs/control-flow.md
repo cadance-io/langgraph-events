@@ -251,6 +251,7 @@ graph.resume(
 
 - An open interrupt that the mapping does not name stays open. The run stores the answers that it got, and the thread stays paused. The handlers of those answers run when a resume answers the last open interrupt of the round.
 - A key that names no open interrupt raises `ValueError` before the graph runs. The thread keeps every question.
+- With LangGraph older than 1.2.20, this refusal has a limit. When a handler pauses twice in one step, its second question gets the id of the first question. So the id of an answered question names the next open question of that handler step. A repeated first answer, for example a double submit, then answers the second question. Do not use the id to detect a repeated answer on these versions. From LangGraph 1.2.20, each question gets its own id, and the repeated answer raises `ValueError`.
 - An empty mapping, or a value that is not an `Event`, raises `TypeError`.
 - A single `Event` still answers a thread with one open interrupt. With more than one open interrupt, LangGraph refuses it with `RuntimeError`.
 

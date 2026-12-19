@@ -594,7 +594,7 @@ The interrupt outcome holds one `Interrupt` for each open interrupt of the threa
 
 | `Interrupt` field | Value |
 |---|---|
-| `id` | The LangGraph id of the interrupt. LangGraph derives it from the paused handler step. So a handler that pauses two times sends the same id for its second question. |
+| `id` | The LangGraph id of the interrupt. With LangGraph older than 1.2.20, LangGraph derives it from the paused handler step only. So a handler that pauses twice sends the same id for its second question. On these versions, a client must not treat the id as unique for each question, because a repeated first answer answers the second question. From LangGraph 1.2.20, each question gets its own id. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 | `reason` | The class name of the interrupt value, for example `ApprovalRequested` |
 | `metadata` | `{"payload": ...}`, with the value of the `interrupted` custom event. It is absent when the value has no AG-UI mapping. |
 
@@ -613,6 +613,8 @@ A run can answer a thread that is not paused. A thread is paused while its check
 
 The adapter does not call `astream_resume()` for such a run, so `EventGraph(on_unresumable=...)` does not apply to it. A paused handler that was renamed without `previously=` also leaves the thread not paused, so its answers are dropped in the same way.
 
+With LangGraph older than 1.2.20, a double submit is not always dropped. When the handler paused again in the same step, the thread is paused, and the next question has the id of the answered question. The repeated answer then answers the next question. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id).
+
 A thread can have a scheduled node but no open interrupt, for example after a handler failed. The adapter resumes such a thread, as `astream_resume()` does. Client state cannot ride in that resume, so a run with client state ends with `RUN_ERROR` code `pending_run_takes_no_client_state`, and the thread keeps its pending run.
 
 ### Resume list
@@ -623,7 +625,7 @@ An AG-UI 1.0 client answers in `RunAgentInput.resume`, one `ResumeEntry` for eac
 |---|---|
 | `status="resolved"` | The result of `agui_answer(payload)` on the interrupt value |
 | `status="cancelled"` | `Dismissed(interrupted=<the interrupt value>)` |
-| An `interrupt_id` that names no open interrupt | None. The adapter drops the entry with a `WARNING`. |
+| An `interrupt_id` that names no open interrupt | None. The adapter drops the entry with a `WARNING`. With LangGraph older than 1.2.20, the id of an answered question can name the next question of the same handler step. See [Answers by interrupt id](control-flow.md#answers-by-interrupt-id). |
 
 The adapter resumes every answered interrupt in one run. An open interrupt that no entry names stays open, and the run ends with the interrupt outcome for it. The answer to a covered interrupt is stored at once. Its handlers run in the run that answers the last open interrupt of the same round.
 
