@@ -233,10 +233,22 @@ Requires `[agui]`. See [AG-UI Adapter](agui.md).
 
 ## MCP Subpackage
 
-Requires `[mcp]`. See [MCP Wire Contracts](mcp.md). The adapter that serves these contracts is not part of this release yet.
+Requires `[mcp]`. See [MCP Adapter and Wire Contracts](mcp.md).
 
 | Export | Type | Description |
 |---|---|---|
+| `MCPAdapter(graph, *, name, entry, answers, events=(), thread, turn_lock, new_thread_id=None, state=None, turns=None)` | Class | Serves one `EventGraph` as four tools for a host. `tools` holds `<name>_send`, `<name>_answer`, `<name>_status`, and `<name>_start` when `new_thread_id=` is given. Raises `ValueError` for a name that does not match `[A-Za-z0-9_-]{1,57}`, a graph with no checkpointer, an `Interrupted` class of a return annotation with no `Answer`, and a graph with a `context_schema` and no `turns=`. See [The adapter](mcp.md#the-adapter) |
+| `MCPAdapter.tools` | Property | A tuple of fastmcp `Tool`. Add each to a server with `server.add_tool(tool)` |
+| `MCPAdapter.start(input)`, `.send(thread_id, cursor, input)`, `.answer(thread_id, interrupt_id, answer)`, `.status(thread_id, *, after=None, limit=50)` | Method | The four operations as async methods. Each write method takes `progress=`. `status()` raises `ValueError` for a value out of range. `start()` raises `RuntimeError` with no `new_thread_id=` |
+| `ThreadAction` | Enum | `START`, `SEND`, `ANSWER` or `READ`. The `thread=` hook gets it |
+| `ThreadScope` | Type alias | The `thread=` hook: `(thread_id, ThreadAction) -> Awaitable[RunnableConfig]`. The config must name the same thread id. See [Threads and access](mcp.md#threads-and-access) |
+| `ThreadRefusedError` | Exception | Raised by the `thread=` hook to refuse a call. The result is `thread_refused` with the text of the error |
+| `StoredThreadIdError` | Exception | A `RuntimeError`. `new_thread_id=` returned the id of a thread that holds events. Nothing ran |
+| `TurnLock` | Type alias | The `turn_lock=` hook: `(RunnableConfig) -> AbstractAsyncContextManager[None]`. See [One turn at a time](mcp.md#one-turn-at-a-time) |
+| `EventLoopTurnLock()` | Class | A `TurnLock` whose scope is one event loop. A server with two or more processes or event loops must pass a lock on a shared store |
+| `TurnStreams` | Protocol | `astream_events(seed, *, config)` and `astream_resume(value, *, config)`. `EventGraph` has both. Each method must not return, raise, or finish a cancel before the run has stopped writing to the thread |
+| `Progress` | Type alias | `(progress, total, message) -> Awaitable[None]`, the form of fastmcp `Context.report_progress` |
+| `EVENT_LIMIT_DEFAULT`, `EVENT_LIMIT_MAX` | Constant | 50, the most shown events in the page of a turn and the default `limit` of status. 200, the largest `limit` of status |
 | `Entry(model, build)` | Dataclass | How a tool argument becomes an event. `build` gets the value that pydantic validates: an instance of the model, or a `dict` for a `TypedDict` model. `Entry.of(EventClass)` uses the event dataclass as the wire model. `schema()` returns a copy of the JSON Schema. `parse(arguments)` returns the event. See [Entry](mcp.md#entry) |
 | `Answer(question_type, model, build, host_advice=HostAdvice.ASK_PERSON)` | Dataclass | How a host answers an interrupt of one exact class. `question_type` must be a subclass of `Interrupted`. `build` gets the open question and the validated model. `Answer.of(InterruptClass, EventClass)` uses the answer event as the wire model. `schema()` returns a copy of the JSON Schema. `parse(question, arguments)` returns the event. It raises `TypeError` when the question is not of the exact class `question_type`. `exact_class` is `question_type` with no type parameter. See [Answer](mcp.md#answer) |
 | `View(event_type, model, render)` | Dataclass | How an event of one exact class becomes wire data. `View.of(EventClass)` dumps the event dataclass. `dump(event)` writes each key by its alias. It raises `TypeError` when the event is not of the exact class `event_type`, or when `render` returns no instance of `model`. It raises pydantic's `PydanticSerializationError` when the value of an `Any` field has no JSON form. `exact_class` is `event_type` with no type parameter. See [View](mcp.md#view) |

@@ -20,7 +20,7 @@ nav:
   - Patterns: patterns.md
   - Streaming: streaming.md
   - AG-UI Adapter: agui.md
-  - MCP Wire Contracts: mcp.md
+  - MCP Adapter: mcp.md
   - Testing: testing.md
   - Reflection: reflection.md
   - Event Migrations: event-migrations.md
