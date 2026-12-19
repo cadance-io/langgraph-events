@@ -174,7 +174,7 @@ The input schema is the schema that pydantic gives for the model, in validation 
 1. `parse()` checks the arguments against the input schema with `jsonschema` (Draft 2020-12). One `InvalidArgumentsError` holds each problem that the schema finds, one line per problem.
 2. When the schema finds no problem, pydantic validates the arguments as strict JSON. The string `"yes"` is not a `bool`, and `3.0` is not an `int`. A list is accepted for a `tuple`. A pydantic error comes in its own `InvalidArgumentsError`.
 
-Arguments that nest too deep for the schema check give one line: `$: the arguments nest too deep`. A `ValueError` from a validator or from `__post_init__` becomes a line of `InvalidArgumentsError`. A `TypeError` from the constructor is raised as is. The schema does not check `format`, so pydantic refuses a string that is not a UUID or a date.
+Arguments that nest too deep for the schema check give one line: `$: the arguments nest too deep`. Over a JSON transport, the JSON parser of the transport can refuse deep arguments first. See [Argument errors](#argument-errors). A `ValueError` from a validator or from `__post_init__` becomes a line of `InvalidArgumentsError`. A `TypeError` from the constructor is raised as is. The schema does not check `format`, so pydantic refuses a string that is not a UUID or a date.
 
 ## Error lines
 
@@ -313,11 +313,11 @@ To read the rest, read again from `next`. Each shown event is then in one page o
 
 ## The adapter
 
-`MCPAdapter` serves one `EventGraph` as four tools for a host. Each tool call is complete in one call: no run goes on after the call returns. The adapter passes no deadline to a run.
+`MCPAdapter` serves one `EventGraph` as four tools for a host. A write tool returns after its turn ends. The turn runs in its own task, so a cancel of the call does not stop it. See [Limits of the adapter](#limits-of-the-adapter). The adapter passes no deadline to a run.
 
 ```python
-import contextlib
-import itertools
+import asyncio
+import uuid
 
 from fastmcp import Client, FastMCP
 from langgraph.checkpoint.memory import InMemorySaver
@@ -331,6 +331,7 @@ from langgraph_events.mcp import (
     ThreadAction,
     View,
 )
+from langgraph_events.serde import NamespaceAwareSerde
 
 
 class StartReview(IntegrationEvent):
@@ -364,14 +365,13 @@ async def scope_thread(thread_id: str, action: ThreadAction) -> dict:
     return {"configurable": {"thread_id": thread_id}}
 
 
-ids = itertools.count(1)
-
-
 async def new_thread_id() -> str:
-    return f"thread-{next(ids)}"
+    return str(uuid.uuid4())
 
 
-graph = EventGraph([write, ask], checkpointer=InMemorySaver())
+graph = EventGraph(
+    [write, ask], checkpointer=InMemorySaver(serde=NamespaceAwareSerde())
+)
 adapter = MCPAdapter(
     graph,
     name="review",
@@ -387,19 +387,29 @@ server = FastMCP("reviews")
 for tool in adapter.tools:
     server.add_tool(tool)
 
-async with Client(server) as client:
-    started = await client.call_tool("review_start", {"input": {"title": "Q3 plan"}})
-    question = started.structured_content["thread"]["phase"]["questions"][0]
-    answered = await client.call_tool(
-        "review_answer",
-        {
-            "thread_id": "thread-1",
-            "interrupt_id": question["interrupt_id"],
-            "answer": {"approved": True},
-        },
-    )
-    answered.structured_content["outcome"]  # "ran"
+
+
+async def main() -> None:
+    async with Client(server) as client:
+        started = await client.call_tool(
+            "review_start", {"input": {"title": "Q3 plan"}}
+        )
+        thread = started.structured_content["thread"]
+        answered = await client.call_tool(
+            "review_answer",
+            {
+                "thread_id": thread["thread_id"],
+                "interrupt_id": thread["phase"]["questions"][0]["interrupt_id"],
+                "answer": {"approved": True},
+            },
+        )
+        print(answered.structured_content["outcome"])  # ran
+
+
+asyncio.run(main())
 ```
+
+The example uses `NamespaceAwareSerde`, and this is recommended for each adapter. LangGraph's default serde stores the module and the short name of a class. So it cannot read back a class nested in a class, for example `Billing.Approval`. The adapter refuses such a class at build. See the refusals below.
 
 `adapter.tools` holds `<name>_send`, `<name>_answer` and `<name>_status`. It also holds `<name>_start`, first, when you pass `new_thread_id=`. `<name>` is the `name=` of the adapter. It must match `[A-Za-z0-9_-]{1,57}`.
 
@@ -410,9 +420,21 @@ The adapter refuses its configuration with `ValueError` in these cases:
 - An `Interrupted` class that a handler return annotation names has no `Answer` for its exact class. An answer for a base class does not cover a subclass.
 - The graph has a `context_schema`, and `turns=` is not given. The adapter passes no run context.
 
+The check of the `Answer` contracts reads the return annotations of the handlers only. A handler with no return annotation can return an `Interrupted` with no `Answer`. Then the thread waits on an interrupt that the host cannot answer, and only the server owner can recover it. See [Limits of the adapter](#limits-of-the-adapter).
+
+The adapter refuses its configuration with `ContractError` in these cases:
+
+- `entry=` is an `Answer` or a `View`. Pass an `Entry`.
+- An interrupt class of the graph, the question class of an `Answer`, or the class of a `View` is nested in a class, and the serde of the checkpointer is not a `NamespaceAwareSerde`. A serde that holds a `NamespaceAwareSerde` in its `serde` attribute, for example `EncryptedSerializer(cipher, NamespaceAwareSerde())`, is accepted.
+- One of these classes is defined in a function body. No serde can read such a class back from a checkpoint. Define it at module level, or in a class body.
+
+The adapter refuses `turn_lock=` with `TypeError` when it is not callable, or when it is a class that is not an async context manager. For example, `EventLoopTurnLock` is refused, and `EventLoopTurnLock()` is accepted.
+
 `thread=` and `turn_lock=` are required. The adapter has no default for them.
 
-The four operations are also methods: `start(input)`, `send(thread_id, cursor, input)`, `answer(thread_id, interrupt_id, answer)` and `status(thread_id, after=None, limit=50)`. Each method returns the result type of its tool. Use them when you write your own tool functions:
+`state=` takes a function. The function gets the `EventLog` of the thread and returns a `dict` of JSON values. Each report holds that `dict` as `state`. With no `state=`, `state` is `null`. The function runs for each report, also for a refusal that holds a report. A return value that is not a `dict` raises `TypeError`. The values of the `dict` are not checked.
+
+The four operations are also methods: `start(input)`, `send(thread_id, cursor, input)`, `answer(thread_id, interrupt_id, answer)` and `status(thread_id, *, after=None, limit=50)`. `after` and `limit` are keyword-only. Each method returns the result type of its tool. Use them when you write your own tool functions:
 
 ```python
 from fastmcp import Context
@@ -437,13 +459,17 @@ A method trusts its arguments more than a tool does. `status()` raises `ValueErr
 
 The library holds no access model, and it makes no thread id. Two hooks of your code own both.
 
-`thread=` takes the thread id of a call and a `ThreadAction`: `START`, `SEND`, `ANSWER` or `READ`. It returns the `RunnableConfig` of the thread. Each tool calls it before it reads the thread. To refuse the call, raise `ThreadRefusedError` with a message. The result is then `thread_refused` with that message, and it holds no thread data. So a thread that does not exist and a thread that the caller cannot use can give the same result.
+`thread=` is an async function. It takes the thread id of a call and a `ThreadAction`: `START`, `SEND`, `ANSWER` or `READ`. It returns the `RunnableConfig` of the thread. Each tool calls it before it reads the thread. To refuse the call, raise `ThreadRefusedError` with a message. The result is then `thread_refused` with that message, and it holds no thread data. So a thread that does not exist and a thread that the caller cannot use can give the same result.
 
-The config that `thread=` returns must name the thread id that the hook got. Else the call raises `ValueError` with both ids, and nothing is read. The library never replaces a thread id.
+The config that `thread=` returns must name the thread id that the hook got. Else the call raises `ValueError` with both ids, and nothing is read. The library never replaces a thread id. A `thread=` that is not an async function raises `TypeError` at the first call. A result that is not a mapping also raises `TypeError`.
 
-`new_thread_id=` makes the id of a new thread for `<name>_start`. When it returns the id of a thread that holds events, `start` raises `StoredThreadIdError`, and nothing runs. Without `new_thread_id=`, the adapter has no `<name>_start` tool.
+`new_thread_id=` is an async function that makes the id of a new thread for `<name>_start`. When it returns the id of a thread that holds events, `start` raises `StoredThreadIdError`, and nothing runs. Without `new_thread_id=`, the adapter has no `<name>_start` tool.
 
-`<name>_send` takes a thread id from the host. On a thread with no event it runs the first turn, so a host can start a thread with an id that `thread=` accepts. `<name>_start` takes no id: it makes one.
+WARNING: A host can send to a thread id that it guesses. When `new_thread_id=` returns an id that a host can guess, one host can make the `start` of another host fail with `StoredThreadIdError`. Return an id that a host cannot guess, for example `str(uuid.uuid4())`.
+
+`<name>_start` calls the hooks in this order: `new_thread_id()`, then `thread=` with `ThreadAction.START`. Each call that passes the input check uses one new id, also a call that `thread=` refuses.
+
+`<name>_send` takes a thread id from the host. On a thread with no event it runs the first turn, so a host can start a thread with an id that `thread=` accepts. That send calls `thread=` with `ThreadAction.SEND`, as each send does. So `thread=` cannot tell a send that makes a thread from a send to a thread that exists, unless it reads the thread itself. `<name>_start` takes no id: it makes one.
 
 ## One turn at a time
 
@@ -454,9 +480,13 @@ A host sends a call again, holds old values, and sends two calls at the same tim
 | Does a turn run on this thread now? | Your code | `turn_lock=` |
 | Is this the question that the host saw? | LangGraph | The `interrupt_id` of the question |
 
-The checkpoint does not show a turn that runs now. While the step of a question runs with its answer, the phase still shows that question. `start`, `send` and `answer` hold `turn_lock=` from before they read the phase until after they read the report. A second call on the thread waits for the lock. Then it reads the new phase, and it gets `stale_interrupt_id` or `stale_cursor`. `status` takes no lock.
+The checkpoint does not show a turn that runs now. While the step of a question runs with its answer, the phase still shows that question. `start`, `send` and `answer` hold `turn_lock=` from before they read the phase until after they read the report. A second call on the thread waits for the lock. Then it reads the new phase. A second answer gets `stale_interrupt_id`. A second send gets `stale_cursor`, or `send_refused` when the first turn ended in a phase that takes no input, for example `waiting`. `status` takes no lock.
 
-`EventLoopTurnLock` keeps one `asyncio.Lock` for each thread id. Its scope is one event loop. A call from a second event loop is not woken when the first event loop releases the lock. A server with two or more worker processes, or two event loops, must pass a lock on a shared store:
+The steps from the lock to its release run in their own task. When the host cancels a call, or the call times out, the call raises `CancelledError` to fastmcp, and the host gets no result. The turn runs to its end, and then the lock is released. So an answer runs one time, and a later `<name>_status` shows the phase after the turn. A call that is cancelled while it waits for the lock still runs its turn when it gets the lock.
+
+`turn_lock=` is a function of a config that returns an async context manager. A result that is not an async context manager raises `TypeError` at the first call.
+
+`EventLoopTurnLock` keeps one `asyncio.Lock` for each thread id. Its scope is one event loop. A call from a second event loop waits for ever, or raises `RuntimeError`, when a call of the first event loop holds the lock. A server with two or more worker processes, or two event loops, must pass a lock on a shared store:
 
 ```python
 import contextlib
@@ -490,16 +520,25 @@ The `parameters` schema of each tool is closed: an unknown key gives `invalid_in
 - `stale_cursor` of `<name>_status` means that `after` is past the end of the log. Read again with `after=0`.
 - The events page of `ran` and `run_failed` holds the events of the turn. For `<name>_start` it starts at index 0. For `<name>_send` it starts at the `cursor` of the call. For `<name>_answer` it starts at the count of events before the answer.
 - The page of a turn holds `EVENT_LIMIT_DEFAULT` (50) shown events at most. `<name>_status` takes `limit` from 1 to `EVENT_LIMIT_MAX` (200). Another value gives `invalid_input`.
-- To read the rest of a page, pass its `next` as `after` of `<name>_status`. With no `after`, `<name>_status` starts the page at the end of the log, so the page holds no event.
+- To read the rest of a page, pass its `next` as `after` of `<name>_status`. With no `after`, `<name>_status` starts the page at the end of the log, so the page holds no event. Pass `after=0` to read the events from the start.
 - Call `<name>_answer` one time for each question, with its `interrupt_id`. Another open question stays open. Read the report of each result before the next answer.
 - `answer_refused` means that the id names an open interrupt, and the server takes no answer for it. This is the case for an interrupt class with no `Answer`, for an open question of a thread with a failed step, and for an open question of a stranded thread. An answer there would run the failed step again, or drop each stranded question with no record.
 - An id that no open question has gives `stale_interrupt_id`. The id of a question of a failed step is such an id. The text of `interrupt_id` is compared for equality only.
 
 ### Argument errors
 
-`invalid_input` holds one line for each problem, as [Error lines](#error-lines) states. A line of the tool arguments has the location of pydantic as its path and the `msg` of pydantic as its reason, for example `$.cursor: Input should be greater than or equal to 0`. A string or a key with a lone surrogate, for example `"ok\ud800"`, has no JSON form. It gives the line `$.input.title: the string holds a lone surrogate`, or `the key holds a lone surrogate` for a key.
+`invalid_input` holds one line for each problem, as [Error lines](#error-lines) states. A line of the tool arguments has the location of pydantic as its path and the `msg` of pydantic as its reason, for example `$.cursor: Input should be greater than or equal to 0`.
+
+Two kinds of arguments reach the tool only from an in-process client, for example `fastmcp.Client(server)`. Over a JSON transport, for example streamable HTTP, the JSON parser of the transport refuses them first with a JSON-RPC parse error, and the tool does not run:
+
+- A string or a key with a lone surrogate, for example `"ok\ud800"`, has no JSON form. In process, it gives the line `$.input.title: the string holds a lone surrogate`, or `the key holds a lone surrogate` for a key.
+- Arguments that nest too deep. In process, they give the line `$: the arguments nest too deep`.
 
 `errors` holds 20 lines at most. When lines are left out, a last line gives their count, for example `10 more lines are not shown.` A line longer than 200 characters is cut, and it ends with `(cut)`.
+
+### Text content
+
+The text part of each tool result is the JSON of the structured result. A host that reads only the text gets each field: the ids, the cursor, the questions with their schemas, and the error lines.
 
 ### Progress
 
@@ -507,7 +546,16 @@ A write tool sends one progress notification for each item of the stream of the 
 
 ### Errors that end a call
 
-An exception that is not a result goes to fastmcp as it is, and the host gets a tool error. Examples: `StoredThreadIdError`, the `ValueError` of a `thread=` hook that returns another thread id, and an error of the lock. An error of the turn itself gives `run_failed`. The error text stays in the log of the server, and the result holds no error text.
+An exception that is not a result goes to fastmcp as it is, and the host gets a tool error. An error of the turn itself gives `run_failed`. The error text stays in the log of the server, and the result holds no error text.
+
+WARNING: The text of each of these exceptions reaches the host in the tool error. Do not put a secret in it. To hide the text, build the server with `FastMCP(..., mask_error_details=True)`.
+
+- An exception from `thread=`, other than `ThreadRefusedError`.
+- An exception from `new_thread_id=`, and `StoredThreadIdError`, which names the new id.
+- The `ValueError` of a `thread=` hook that returns another thread id. It names both ids.
+- An exception from the `build` of an `Entry` or an `Answer`, other than `InvalidArgumentsError`.
+- An exception from `turn_lock=` or from the lock.
+- An exception from the `state=` function or from a `render` of a `View`.
 
 ## Limits of the adapter
 
@@ -533,9 +581,14 @@ The recovery for the server owner, measured on this release. `event` is any even
 | `failed`, the step of the question failed after its answer (issue 277) | Runs that step again and applies the stored answer, not `event` | Same |
 | `unfinished` | Runs the step that was left. It does not dispatch `event` | Same |
 | `stranded` | Raises `UnresumableError`. Nothing changes | Same. Only this call settles the thread |
+| `waiting`, each interrupt in `unanswerable` | Takes `event` as the answer of the interrupt and runs the turn | Same |
 
 Other limits:
 
 - `status` takes no lock. So it can show a question whose answer runs now.
+- `status` reads the phase and the log in two reads. A turn that ends between the two reads gives a report whose phase is from before the turn, and whose cursor and events are from after it. Read `<name>_status` again. The core gives no one read of both.
+- A cancel of a call does not stop its turn. A stop of the server, or of its event loop, cancels each turn that runs.
+- An exception of a turn task after its call was cancelled reaches no caller. asyncio logs it.
+- With `LANGGRAPH_STRICT_MSGPACK=true`, LangGraph's default serde refuses each class that you do not register, also a class at module level. The adapter does not check this case. In a measure on this release, `NamespaceAwareSerde` read the classes of a graph in this case.
 - A second `<name>_start` after a lost reply makes a second thread.
 - `host_advice` and each `instruction` are advice to the host. The server cannot check what the host does.
