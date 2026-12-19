@@ -250,7 +250,7 @@ The refusal protects the `EventGraph` thread. It has three limits:
 
 Stored data can hold such a pending interrupt. In this release, one more case can make it:
 
-- An `Interrupted` whose class the serde cannot rebuild. With LangGraph's default serde, it reads as `None` or as a `dict`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
+- An `Interrupted` whose class the serde cannot rebuild. When LangGraph's default serde wrote it, it reads as `None` or as a `dict`. This also holds when the graph now has a `NamespaceAwareSerde`. See [A class that LangGraph cannot rebuild](event-migrations.md#a-class-that-langgraph-cannot-rebuild).
 - A stored `Interrupted` that a migration maps onto a class that is not an `Interrupted`. See [Retiring an Interrupted subclass](retiring-interrupted.md).
 - A pause that an older release stored for a raw `interrupt()` call.
 - A raw `interrupt()` call in a LangChain callback handler at the boundary of a node. See [A raw `interrupt()` in a handler](#a-raw-interrupt-in-a-handler).
