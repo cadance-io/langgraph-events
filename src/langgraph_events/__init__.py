@@ -98,6 +98,17 @@ from langgraph_events._rewrite import RewriteReport, ThreadRewrite
 from langgraph_events._run_signals import ResumeStoppedError
 from langgraph_events._services import RunScoped
 from langgraph_events._store import EventStore
+from langgraph_events._thread_phase import (
+    Failed,
+    NotStarted,
+    OpenInterrupt,
+    Settled,
+    Stopped,
+    Stranded,
+    ThreadPhase,
+    Unfinished,
+    Waiting,
+)
 from langgraph_events._topology import EventTopology, OrphanedEventWarning
 from langgraph_events._types import (
     HandlerReturn as HandlerReturn,  # re-exported without promoting into __all__
@@ -152,6 +163,7 @@ __all__ = [
     "EventLog",
     "EventStore",
     "EventTopology",
+    "Failed",
     "FoldReducer",
     "Foldable",
     "FrameworkEvent",
@@ -175,6 +187,8 @@ __all__ = [
     "Namespace",
     "NamespaceModel",
     "NotRecorded",
+    "NotStarted",
+    "OpenInterrupt",
     "OrphanedEventWarning",
     "PauseSignal",
     "QueryTool",
@@ -194,12 +208,17 @@ __all__ = [
     "ScalarReducer",
     "Scatter",
     "ServiceRequirement",
+    "Settled",
     "SkipType",
     "SourceDropped",
+    "Stopped",
+    "Stranded",
     "SystemEvent",
     "SystemPromptSet",
     "ThreadPausedError",
+    "ThreadPhase",
     "ThreadRewrite",
+    "Unfinished",
     "UnjudgedLoss",
     "UnknownCause",
     "UnreadableInterruptError",
@@ -208,6 +227,7 @@ __all__ = [
     "ValidationFailed",
     "ValidationIssue",
     "ValueJudgment",
+    "Waiting",
     "aemit_custom",
     "aemit_state_snapshot",
     "emit_custom",

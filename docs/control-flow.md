@@ -295,11 +295,126 @@ For a class that the serde cannot rebuild, make the class importable again befor
 | Waits on one `Interrupted` | `True` | That question |
 | Waits on two or more `Interrupted` | `True` | The first in checkpoint task order. Read every open question and its id from `graph.compiled.get_state(config).interrupts` |
 | Waits on a value that is not an `Interrupted` | `get_state()` raises `UnreadableInterruptError` | See [A pending interrupt that is not an `Interrupted`](#a-pending-interrupt-that-is-not-an-interrupted) |
+| Waits only on handlers that this graph does not register | `False` | `None`. `get_phase()` gives `Stranded` |
+| Waits on a registered handler and on a handler that this graph does not register | `True` | The question of the registered handler. `get_phase()` gives `Stranded`, with that question in `waiting` |
+| Waits on a handler that this graph does not register, and a registered step failed after it asked a question | `True` | The question of the failed step. `get_phase()` gives `Stranded`, with that step in `failed` |
 
 `interrupted` can be an answered question in two cases:
 
 - With a `checkpoint_id` in the config, LangGraph reports each question of that checkpoint, also after its answer.
 - A resume failed after LangGraph stored the answer. A later `resume()` applies the stored answer and ignores its own value, a `Dismissed` too. To discard the stored answer, call `abandon()`. See [issue 277](https://github.com/cadance-io/langgraph-events/issues/277).
+
+`get_phase()` refuses the first two cases, and it keeps the answered question of the third case out of its result. See [The phase of a thread](#the-phase-of-a-thread).
+
+### The phase of a thread
+
+`graph.get_phase(config)` and `await graph.aget_phase(config)` read the latest checkpoint of a thread. Call `get_phase()` to decide the next call on a thread. Call `get_state()` to read the event log and the reducer values. The result is one of seven cases:
+
+| Phase | The thread | What the phase holds |
+|---|---|---|
+| `NotStarted` | Holds no event | Nothing |
+| `Settled` | The run ended, and the log does not end with a stop event. A handler can return a `Halted` while a parallel step of the same round stores an event after it. The phase is then `Settled` | Nothing |
+| `Stopped` | The last event of the log is a `Halted` or a `RunPaused`. A deadline, a pause signal, a stop signal, a cancel, `MaxRoundsExceeded`, `abandon()`, a refused resume and a returned `Halted` give such an event. The next event is dispatched | `event`, the last event of the log |
+| `Waiting` | Waits on one question | One `OpenInterrupt` |
+| `Waiting` | Waits on two parallel questions | Two interrupts with two ids. After an answer to one by its id, the other stays |
+| `Waiting` | Waits on the second question of one step. A handler that takes two events in one step asks one question for each | One `OpenInterrupt` with a new id. When LangGraph older than 1.2.20 stored the second question, it keeps the id of the first question |
+| `Waiting` | A step stopped with no stored error after it read the answer | The same question with the same id. The next answer by that id replaces the first |
+| `Failed` | The step of the question failed after its answer | `nodes` names the step. `waiting` is empty |
+| `Failed` | A step failed next to a parallel step that waits | `nodes` names the failed step. `waiting` holds the open interrupt of the other step |
+| `Failed` | A step failed in the same superstep in which a parallel step asks its question | `nodes` names the failed step. `waiting` holds the question only when LangGraph stored it before the failure. Else `waiting` is empty, and `nodes` can also name the step that asks |
+| `Unfinished` | A step stopped with no stored error and no interrupt, or a run is live in this process or in another process | `nodes` names each step that is left |
+| `Stranded` | Waits only on handlers that this graph does not register | `values`, the `Interrupted` event of each such interrupt. `failed` and `waiting` are empty |
+| `Stranded` | Waits on a registered handler and on a handler that this graph does not register | `values` as above. `waiting` holds the open interrupt of the registered handler |
+| `Stranded` | A registered step failed, and the thread also waits on a handler that this graph does not register | `values` as above. `failed` names the failed step, as `Failed.nodes` does. `waiting` holds the open interrupt of each registered step that did not fail |
+
+`Stranded` wins over each other case. A client can match each case:
+
+```python
+from typing import assert_never
+
+from langgraph_events import (
+    Failed,
+    NotStarted,
+    Settled,
+    Stopped,
+    Stranded,
+    Unfinished,
+    Waiting,
+)
+
+match await graph.aget_phase(config):
+    case NotStarted() | Settled():
+        print("Send an event")
+    case Stopped(event=event):
+        print(f"The run stopped on {type(event).__name__}. Send an event")
+    case Waiting(interrupts=open_interrupts):
+        for open_interrupt in open_interrupts:
+            print(open_interrupt.interrupt_id, open_interrupt.value)
+    case Failed(nodes=nodes, waiting=open_interrupts):
+        print(f"These steps failed: {nodes}. Open: {open_interrupts}")
+    case Unfinished(nodes=nodes):
+        print(f"These steps are left: {nodes}")
+    case Stranded(values=values, failed=nodes, waiting=open_interrupts):
+        print(f"No registered handler waits for {values}. Failed: {nodes}")
+        print(f"Open: {open_interrupts}")
+    case unknown:
+        assert_never(unknown)
+```
+
+`OpenInterrupt.value` is the `Interrupted` event that the handler returned. `OpenInterrupt.interrupt_id` is the LangGraph interrupt id and the key of `resume({interrupt_id: answer})`. `OpenInterrupt.node` is the node name of the handler step. Each question that LangGraph 1.2.20 or newer stores has its own id. A second question of a handler step that LangGraph older than 1.2.20 stored keeps the id of the first question after the upgrade. A repeated first answer then answers it. A `resume()` with the id of an answered question raises `ValueError` while another question is open. The id does not show that a resume runs now. While a resume runs, the checkpoint gives the same id, so a client that takes answers from two callers must hold a lock.
+
+`get_phase()` does not change `GraphState`. `get_state(config).is_interrupted` stays `True` on a thread whose step failed after its answer, where the phase is `Failed`. An interrupt of a failed step is not in `Failed.waiting`, so a client that answers only the ids of `waiting` does not send an answer that LangGraph ignores.
+
+**Recover a failed thread.**
+
+- An answer to an id of `Failed.waiting` runs the answer, and it also runs each failed step again.
+- On a thread with a failed later step, `graph.resume(event, config=config)` runs each failed step again. It does not dispatch `event`, and the log does not hold it.
+- On a thread whose question step failed after its answer, `resume()` applies the stored answer, not the new one. See [issue 277](https://github.com/cadance-io/langgraph-events/issues/277).
+- When `waiting` is empty and no interrupt is open, a new event drops each failed step. The log keeps no record of it.
+- `graph.event_store.abandon(config, require_interrupt=False)` runs nothing and stores `Abandoned`. The phase is then `Stopped`, and the next event is dispatched.
+
+**Recover an unfinished thread.** First make sure that no run is live in another process. The checkpoint shows the same phase for a live run.
+
+- `graph.resume(event, config=config)` runs each step that is left. It does not store `event`.
+- A new event drops each step that is left. The log keeps no record of it.
+- `graph.event_store.abandon(config, require_interrupt=False)` runs nothing and stores `Abandoned`. The phase is then `Stopped`.
+
+**Recover a stranded thread.** LangGraph does not list a stranded question as open. It lists each question of `Stranded.waiting` and the question of each failed step that asked one. `get_state(config).is_interrupted` is `True` when LangGraph lists one. The next call depends on these facts:
+
+| `Stranded.failed` | LangGraph lists an open question | Recovery |
+|---|---|---|
+| Empty | No | See *No open question and no failed step* |
+| Not empty | No | See *No open question and a failed step* |
+| Empty or not empty | Yes | See *An open question* |
+
+*No open question and no failed step.*
+
+- `resume(event)` applies the `on_unresumable` policy of the graph. The default `"raise"` raises [`UnresumableError`](api.md#warnings). `"halt"` stores `Unresumable`, and the phase is then `Stopped`. `"warn"` warns and stores nothing.
+- A new event drops each stranded question. The log keeps no record of it.
+- `graph.event_store.abandon(config)` drops each question and stores `Abandoned`. The phase is then `Stopped`.
+
+*No open question and a failed step.* Each failed step asked no question.
+
+- `resume(event)` runs each failed step again. It does not store `event`. It drops each stranded question, and the log keeps no record of it.
+- A new event drops each failed step and each stranded question. The log keeps no record of them.
+- `graph.event_store.abandon(config)` drops each question and stores `Abandoned`. The phase is then `Stopped`.
+
+*An open question.* `Stranded.waiting` is not empty, or a failed step asked a question.
+
+- `resume({interrupt_id: answer})` with an id of `Stranded.waiting` runs the answer. It also runs each failed step again. It drops each stranded question, and the log keeps no record of it.
+- Do not answer an id that is not in `Stranded.waiting`. A failed step can hold a stored answer for its question. A `resume()` with that id applies the stored answer and ignores its own value. See [issue 277](https://github.com/cadance-io/langgraph-events/issues/277).
+- `resume(event)` with one event raises the `RuntimeError` of LangGraph for two or more open interrupts. Answer by id.
+- A new event raises [`ThreadPausedError`](api.md#warnings).
+- `graph.event_store.abandon(config)` drops each open question, also each stranded question and the question of each failed step. It stores `Abandoned`. The phase is then `Stopped`, and the next event is dispatched. `abandon(config, require_interrupt=False)` does the same.
+
+`get_phase()` refuses these cases:
+
+| Case | Error |
+|---|---|
+| The graph has no checkpointer | `ValueError` |
+| The config names a `checkpoint_id`. With a `checkpoint_id`, LangGraph also reports each answered interrupt | `ValueError` |
+| The value of a pending interrupt is not an `Interrupted` | [`UnreadableInterruptError`](#a-pending-interrupt-that-is-not-an-interrupted), as `get_state()` raises |
+| The interrupt write of a step that this graph cannot schedule holds an entry that is not a LangGraph `Interrupt` | `ValueError` that names `abandon()` |
 
 ### A new event on a paused thread
 
