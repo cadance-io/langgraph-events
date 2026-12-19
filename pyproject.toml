@@ -37,6 +37,7 @@ Changelog = "https://github.com/cadance-io/langgraph-events/blob/main/CHANGELOG.
 
 [project.optional-dependencies]
 agui = ["ag-ui-protocol>=1.0.0", "langchain-core>=1.0.0"]
+mcp = ["pydantic>=2.12", "jsonschema>=4.18"]
 # The migration commands call a private method of each saver, so each extra
 # pins the range of the saver that the tests cover. The backup commands
 # import psycopg directly.
@@ -58,6 +59,8 @@ dev = [
     "psycopg[binary]>=3.3.6",
     "testcontainers[postgres]>=4.15.0",
     "langgraph-checkpoint-sqlite>=3.1.1",
+    "jsonschema>=4.18",
+    "types-jsonschema>=4.26.0.20261006",
 ]
 examples = [
     "langchain-openai>=0.2.0",

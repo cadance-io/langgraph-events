@@ -43,6 +43,9 @@ pip install langgraph-events
 # With AG-UI adapter support
 pip install "langgraph-events[agui]"
 
+# With the MCP wire contracts
+pip install "langgraph-events[mcp]"
+
 # From source (development)
 pip install git+https://github.com/cadance-io/langgraph-events.git
 ```

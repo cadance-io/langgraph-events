@@ -229,6 +229,19 @@ Requires `[agui]`. See [AG-UI Adapter](agui.md).
 | `detect_new_frontend_messages` | Function | `resume_factory` helper. Reads the stored messages from `checkpoint_state["reducers"][reducer_name]`, then converts only the inbound messages whose id is not stored. Returns a tuple of the new messages. A stored message wins over an inbound message with the same id |
 | `build_langchain_tools` / `detect_new_tool_results` | Function | Convert `RunAgentInput.tools` to OpenAI format, or extract the new `ToolMessage`s from a resume request |
 
+## MCP Subpackage
+
+Requires `[mcp]`. See [MCP Wire Contracts](mcp.md). The adapter that serves these contracts is not part of this release yet.
+
+| Export | Type | Description |
+|---|---|---|
+| `Entry(model, build)` | Dataclass | How a tool argument becomes an event. `build` gets the value that pydantic validates: an instance of the model, or a `dict` for a `TypedDict` model. `Entry.of(EventClass)` uses the event dataclass as the wire model. `schema()` returns a copy of the JSON Schema. `parse(arguments)` returns the event. See [Entry](mcp.md#entry) |
+| `Answer(question_type, model, build, host_advice=HostAdvice.ASK_PERSON)` | Dataclass | How a host answers an interrupt of one exact class. `question_type` must be a subclass of `Interrupted`. `build` gets the open question and the validated model. `Answer.of(InterruptClass, EventClass)` uses the answer event as the wire model. `schema()` returns a copy of the JSON Schema. `parse(question, arguments)` returns the event. It raises `TypeError` when the question is not of the exact class `question_type`. `exact_class` is `question_type` with no type parameter. See [Answer](mcp.md#answer) |
+| `View(event_type, model, render)` | Dataclass | How an event of one exact class becomes wire data. `View.of(EventClass)` dumps the event dataclass. `dump(event)` writes each key by its alias. It raises `TypeError` when the event is not of the exact class `event_type`, or when `render` returns no instance of `model`. It raises pydantic's `PydanticSerializationError` when the value of an `Any` field has no JSON form. `exact_class` is `event_type` with no type parameter. See [View](mcp.md#view) |
+| `HostAdvice` | Enum | `ASK_PERSON` or `HOST_CAN_DECIDE`. The advice of an answer contract on who answers a question. The library cannot check who decided an answer |
+| `ContractError` | Exception | A `TypeError`. Raised when a contract is built: a class that is not an `Event`, an abstract event class, a parameterized class, a question type that is not an `Interrupted` subclass, a `build` or `render` that is not callable, or a model that cannot go on the wire. See [Refusals when a contract is built](mcp.md#refusals-when-a-contract-is-built) |
+| `InvalidArgumentsError` | Exception | A `ValueError`. Raised by `parse()` when the arguments do not fit the contract. `errors` holds one line per problem: the path and the reason. The lines come from the schema, or from pydantic when the schema finds no problem. `build` can raise it with a list of lines. One string raises `TypeError`. See [What `parse()` checks](mcp.md#what-parse-checks) |
+
 ## Serde Subpackage
 
 Namespace-aware serialization, auto-wired by `from_namespaces()`, see [above](#graph-execution). See [Event migrations](event-migrations.md).
