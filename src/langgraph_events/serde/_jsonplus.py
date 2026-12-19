@@ -60,7 +60,7 @@ if not hasattr(JsonPlusSerializer(), "_unpack_ext_hook"):  # pragma: no cover
         "langgraph_events.serde.NamespaceAwareSerde depends on the "
         "per-instance ``JsonPlusSerializer._unpack_ext_hook`` attribute. "
         "It appears to have been renamed or removed. Pin a compatible "
-        "LangGraph version (langgraph-checkpoint>=4.0.3 is supported), "
+        "LangGraph version (langgraph-checkpoint>=4.3.0 is supported), "
         "or open an issue against langgraph-events."
     )
 
@@ -478,11 +478,11 @@ def _make_ext_hook(
                 data, ext_hook=_ext_hook, option=ormsgpack.OPT_NON_STR_KEYS
             )
             # A pair is a checkpoint with no response_schema, or one written
-            # before LangGraph 1.2. Only a triple passes the keyword, so an
-            # older LangGraph still revives the pair.
-            extra = {"response_schema": schema[0]} if schema else {}
+            # before LangGraph 1.2.
             try:
-                return Interrupt(value=value, id=id_, **extra)
+                return Interrupt(
+                    value=value, id=id_, response_schema=schema[0] if schema else None
+                )
             except TypeError as exc:
                 # Mirrors the EXT_NAMESPACE_AWARE_EVENT branch below: degrade
                 # gracefully through ``loads_typed``'s ``errors`` channel if
@@ -492,10 +492,9 @@ def _make_ext_hook(
                 errors.append(
                     f"Cannot revive langgraph.types.Interrupt(value=..., "
                     f"id=..., response_schema=...): {type(exc).__name__}: "
-                    f"{exc}. A response_schema needs LangGraph 1.2. The Interrupt "
-                    f"dataclass shape may have changed since the checkpoint "
-                    f"was written; update NamespaceAwareSerde to track the "
-                    f"new fields."
+                    f"{exc}. The Interrupt dataclass shape may have changed "
+                    f"since the checkpoint was written. Update "
+                    f"NamespaceAwareSerde to track the new fields."
                 )
                 raise
         if code == EXT_FOLD_CONTRIBUTIONS:

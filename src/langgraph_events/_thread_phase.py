@@ -253,7 +253,7 @@ def read_phase(
     `get_state()` reads the checkpoint first, so an error of the serde comes
     from it. *saver* then gives the pending writes of the same checkpoint.
     """
-    _require_latest_checkpoint(config, "get_phase")
+    _require_latest_root_checkpoint(config, "get_phase")
     snapshot = compiled.get_state(config)
     if not _names_checkpoint(snapshot):
         return thread_phase(snapshot, ())
@@ -265,7 +265,7 @@ async def aread_phase(
     compiled: CompiledStateGraph, saver: BaseCheckpointSaver, config: RunnableConfig
 ) -> ThreadPhase:
     """The body of `EventGraph.aget_phase`. See `read_phase`."""
-    _require_latest_checkpoint(config, "aget_phase")
+    _require_latest_root_checkpoint(config, "aget_phase")
     snapshot = await compiled.aget_state(config)
     if not _names_checkpoint(snapshot):
         return thread_phase(snapshot, ())
@@ -273,15 +273,23 @@ async def aread_phase(
     return thread_phase(snapshot, _pending_writes(stored, snapshot, "aget_phase"))
 
 
-def _require_latest_checkpoint(config: RunnableConfig, method: str) -> None:
-    """Refuse a *config* that names a `checkpoint_id`.
+def _require_latest_root_checkpoint(config: RunnableConfig, method: str) -> None:
+    """Refuse a *config* that names a `checkpoint_id` or a subgraph namespace.
 
     With a `checkpoint_id`, LangGraph also reports each answered interrupt.
+    With a non-empty `checkpoint_ns`, LangGraph reads no root checkpoint, and
+    a paused thread would read as `NotStarted`.
     """
-    if "checkpoint_id" in config.get("configurable", {}):
+    configurable = config.get("configurable", {})
+    if "checkpoint_id" in configurable:
         raise ValueError(
             f"{method}() reads the latest checkpoint of a thread. Remove "
             "checkpoint_id from the config."
+        )
+    if configurable.get("checkpoint_ns"):
+        raise ValueError(
+            f"{method}() reads the root graph of a thread. Remove "
+            "checkpoint_ns from the config, or set it to ''."
         )
 
 
