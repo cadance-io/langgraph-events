@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
-from pydantic_core import SchemaValidator
 
 from langgraph_events import Event, Interrupted
 from langgraph_events._event import is_abstract_event
@@ -33,7 +32,6 @@ type _Mode = Literal["validation", "serialization"]
 _ANNOTATION_KEYWORDS = frozenset(
     {"title", "description", "default", "examples", "deprecated", "$comment"}
 )
-_UNKNOWN_KEY = "the schema names no such key"
 
 
 class ContractError(TypeError):
@@ -49,8 +47,12 @@ class InvalidArgumentsError(ValueError):
     """The arguments of a host do not fit a contract. Raised by `parse`.
 
     `errors` holds one line for each problem: the path of the value and the reason.
-    The reason is the message of pydantic or of the schema check, without the input
-    value. A message that a validator of the model writes can hold a value.
+    The lines come from the schema check, or from pydantic when the schema finds no
+    problem. A path holds the keys of the input, an unknown key too. The reason of
+    a schema line is a fixed text. The reason of a pydantic line is its `msg`
+    without the `input` of the error. A `msg` can quote a part of the input, for
+    example a character of a bad UUID, and a `msg` that a validator writes can hold
+    any value.
     """
 
     errors: tuple[str, ...]
@@ -193,6 +195,37 @@ def _wire_schema[M](
     return adapter, schema
 
 
+def _takes_object(node: JsonObject, root: JsonObject) -> bool:
+    """Whether a value of *node* can be a JSON object."""
+    _, node = _resolve(node, root)
+    kind = node.get("type")
+    if kind == "object" or (isinstance(kind, list) and "object" in kind):
+        return True
+    members = node.get("anyOf", node.get("oneOf"))
+    return isinstance(members, list) and any(
+        _takes_object(cast("JsonObject", member), root) for member in members
+    )
+
+
+def _refuse_object_unions(name: str, schema: JsonObject) -> None:
+    """Raise `ContractError` for a union with two object members and no discriminator.
+
+    `jsonschema` accepts an object that one member names in full. pydantic can
+    build another member that ignores a key of the object, so the key is lost.
+    """
+    for path, node in _walk(schema, schema):
+        members = node.get("anyOf", node.get("oneOf"))
+        if not isinstance(members, list) or "discriminator" in node:
+            continue
+        objects = [m for m in members if _takes_object(cast("JsonObject", m), schema)]
+        if len(objects) > 1:
+            raise ContractError(
+                f"{name}{path} is a union of {len(objects)} object shapes with no "
+                f"discriminator, so a key of the input can be lost. Give the union "
+                f"a discriminator, or use one shape."
+            )
+
+
 def _untyped_serializers(core: object, path: str = "") -> Iterator[str]:
     """The path of each custom serializer function in *core* with no return type.
 
@@ -233,50 +266,39 @@ def _require_event(cls: type[object], call_form: str) -> None:
         )
 
 
-_HOLDERS = ("model", "dataclass", "typed-dict")
-_FIELD_LISTS = ("model-fields", "dataclass-args", "typed-dict")
-
-
-def _forbid_unknown_keys(core: object) -> None:
-    """Make each object of *core* that ignores an unknown key refuse it.
-
-    An object whose model allows extra keys keeps them. Reason: pydantic picks the
-    member of a union that holds the most fields. A member that ignores a key then
-    wins over a member that keeps it, and the key is lost with no error.
-    """
-    if isinstance(core, dict):
-        kind = core.get("type")
-        if kind in _FIELD_LISTS and core.get("extra_behavior") == "ignore":
-            core["extra_behavior"] = "forbid"
-        if kind in _HOLDERS and core.get("extra_behavior") is None:
-            config = core.setdefault("config", {})
-            if config.get("extra_fields_behavior") != "allow":
-                config["extra_fields_behavior"] = "forbid"
-        for value in core.values():
-            _forbid_unknown_keys(value)
-    elif isinstance(core, list):
-        for value in core:
-            _forbid_unknown_keys(value)
-
-
 def _path(location: _Location) -> str:
     return "$" + "".join(
         f"[{step}]" if isinstance(step, int) else f".{step}" for step in location
     )
 
 
+def _tagged_member(error: SchemaError) -> int | None:
+    """The index of the member that the discriminator of *error* names, if any."""
+    schema = cast("JsonObject", error.schema)
+    discriminator = schema.get("discriminator")
+    if not isinstance(discriminator, dict) or not isinstance(error.instance, dict):
+        return None
+    mapping = cast("JsonObject", discriminator.get("mapping", {}))
+    tag = error.instance.get(discriminator["propertyName"])
+    ref = mapping.get(tag) if isinstance(tag, str) else None
+    members = cast("list[JsonObject]", schema[error.validator])
+    found = [i for i, member in enumerate(members) if member.get("$ref") == ref]
+    return found[0] if ref and found else None
+
+
 def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
     """The location and the reason of each problem in one error of the schema.
 
     The reason names no input value. For `anyOf` and `oneOf`, the problems come
-    from the one member whose type fits, if there is exactly one.
+    from the member that the discriminator value names. With no discriminator,
+    they come from the one member whose type fits, if there is exactly one.
     """
     where = tuple(error.absolute_path)
     if error.validator == "additionalProperties" and error.validator_value is False:
         named = cast("dict[str, object]", error.schema).get("properties", {})
         for key in cast("dict[str, object]", error.instance):
             if key not in cast("dict[str, object]", named):
-                yield (*where, key), _UNKNOWN_KEY
+                yield (*where, key), "the schema names no such key"
         return
     if error.validator == "required":
         for key in cast("list[str]", error.validator_value):
@@ -287,12 +309,16 @@ def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
         members: dict[object, list[SchemaError]] = {}
         for sub in error.context:
             members.setdefault(sub.schema_path[0], []).append(sub)
-        fitting = [
-            subs
-            for subs in members.values()
-            if not any(s.validator == "type" and not s.relative_path for s in subs)
-        ]
-        if len(fitting) == 1:
+        tagged = _tagged_member(error)
+        if tagged is not None:
+            fitting = [members.get(tagged, [])]
+        else:
+            fitting = [
+                subs
+                for subs in members.values()
+                if not any(s.validator == "type" and not s.relative_path for s in subs)
+            ]
+        if len(fitting) == 1 and fitting[0]:
             for sub in fitting[0]:
                 yield from _schema_problems(sub)
             return
@@ -303,52 +329,35 @@ def _schema_problems(error: SchemaError) -> Iterator[tuple[_Location, str]]:
 class _Parser[M]:
     """The strict parse of one input model: the schema first, then pydantic.
 
-    The schema judges the keys. pydantic judges the values. A problem that both
-    find gives one line: the line of the schema for an unknown key, else the line
-    of pydantic.
+    The schema judges the keys and each rule that it states. pydantic runs only
+    when the schema finds no problem.
     """
 
     schema: JsonObject
     schema_validator: Draft202012Validator
-    validator: SchemaValidator
+    adapter: TypeAdapter[M]
 
     @classmethod
     def of(cls, model: type[M], call_form: str) -> _Parser[M]:
         adapter, schema = _wire_schema(model, call_form, "validation")
-        core = copy.deepcopy(adapter.core_schema)
-        _forbid_unknown_keys(core)
-        return cls(schema, Draft202012Validator(schema), SchemaValidator(core))
+        _refuse_object_unions(_name(model), schema)
+        return cls(schema, Draft202012Validator(schema), adapter)
 
     def parse(self, arguments: JsonValue) -> M:
         """The value of *arguments*. Raises `InvalidArgumentsError`."""
         found = [
-            problem
+            f"{_path(where)}: {reason}"
             for error in self.schema_validator.iter_errors(arguments)
-            for problem in _schema_problems(error)
+            for where, reason in _schema_problems(error)
         ]
+        if found:
+            raise InvalidArgumentsError(tuple(found))
         try:
-            value = cast(
-                "M", self.validator.validate_json(json.dumps(arguments), strict=True)
-            )
-            checked: list[tuple[_Location, str]] = []
+            return self.adapter.validate_json(json.dumps(arguments), strict=True)
         except ValidationError as exc:
-            checked = [(tuple(e["loc"]), e["msg"]) for e in exc.errors()]
-        unknown = list(
-            dict.fromkeys(w for w, reason in found if reason == _UNKNOWN_KEY)
-        )
-        lines = [(where, _UNKNOWN_KEY) for where in unknown]
-        lines += [(where, reason) for where, reason in checked if where not in unknown]
-        lines += [
-            (where, reason)
-            for where, reason in found
-            if reason != _UNKNOWN_KEY
-            and not any(seen[: len(where)] == where for seen, _ in checked)
-        ]
-        if lines:
             raise InvalidArgumentsError(
-                tuple(f"{_path(where)}: {reason}" for where, reason in lines)
-            )
-        return value
+                tuple(f"{_path(tuple(e['loc']))}: {e['msg']}" for e in exc.errors())
+            ) from exc
 
 
 def _built(event: object, contract: str) -> Event:
@@ -459,6 +468,12 @@ class View[E: Event, M]:
         call_form = "View(<event_type>, <model>, <render>)"
         _require_event(self.event_type, call_form)
         _refuse_abstract(self.event_type)
+        if not isinstance(self.model, type) or typing.is_typeddict(self.model):
+            raise ContractError(
+                f"{_name(self.model)} is not a class, so dump cannot check that "
+                f"render returns it. Pass {call_form} with a dataclass or a "
+                f"pydantic model."
+            )
         adapter, _ = _wire_schema(self.model, call_form, "serialization")
         for path in _untyped_serializers(adapter.core_schema):
             raise ContractError(
@@ -481,7 +496,8 @@ class View[E: Event, M]:
     def dump(self, event: Event) -> JsonObject:
         """The wire data of *event*.
 
-        Raises `TypeError` when *event* is not of the exact class `event_type`.
+        Raises `TypeError` when *event* is not of the exact class `event_type`,
+        or when `render` returns a value that is not an instance of `model`.
         """
         if type(event) is not self.event_type:
             raise TypeError(
@@ -489,7 +505,14 @@ class View[E: Event, M]:
                 f"{type(event).__name__}. A view is for one exact class only. "
                 f"Pass a View for {type(event).__name__}."
             )
-        dumped: JsonObject = self._adapter.dump_python(self.render(event), mode="json")
+        rendered = self.render(event)
+        if not isinstance(rendered, self.model):
+            raise TypeError(
+                f"The render of View({self.event_type.__name__}) returned "
+                f"{type(rendered).__name__}, not {_name(self.model)}. Return a "
+                f"{_name(self.model)} from render."
+            )
+        dumped: JsonObject = self._adapter.dump_python(rendered, mode="json")
         return dumped
 
 

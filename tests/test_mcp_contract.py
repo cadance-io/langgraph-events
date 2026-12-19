@@ -5,7 +5,7 @@ import sys
 import uuid
 from collections.abc import Callable  # noqa: TC003 - pydantic reads it at runtime
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -196,7 +196,6 @@ class Tally(IntegrationEvent):
     by_id: dict[uuid.UUID, int] = field(default_factory=dict)
     by_weight: dict[float, int] = field(default_factory=dict)
     by_rank: dict[int, int] = field(default_factory=dict)
-    shape: Box | dict[str, int] = field(default_factory=dict)
     labels: dict[str, Section] = field(default_factory=dict)
     seats: frozenset[int] = frozenset()
 
@@ -209,6 +208,85 @@ class Bounded(IntegrationEvent):
             raise ValueError("n must not be negative")
         if self.n > 9:
             raise TypeError("n is too large")
+
+
+class Brief(BaseModel):
+    a: int
+
+
+class LongBrief(BaseModel):
+    a: int
+    b: int = 0
+
+
+class Labels(TypedDict):
+    a: int
+
+
+class TwoModels(BaseModel):
+    v: Brief | LongBrief
+
+
+class ModelOrDict(BaseModel):
+    v: Brief | dict[str, int]
+
+
+class DictOrModel(BaseModel):
+    v: dict[str, int] | Brief
+
+
+class TwoDicts(BaseModel):
+    v: dict[str, int] | dict[str, str]
+
+
+class TypedDictOrModel(BaseModel):
+    v: Labels | Brief
+
+
+class BoxOrDict(IntegrationEvent):
+    v: Box | dict[str, int] = field(default_factory=dict)
+
+
+class TwoModelsInList(BaseModel):
+    v: list[Brief | LongBrief]
+
+
+class TwoModelsInDictValue(BaseModel):
+    v: dict[str, Brief | LongBrief]
+
+
+class TwoModelsInNestedModel(BaseModel):
+    h: TwoModels
+
+
+class Ask(BaseModel):
+    kind: Literal["ask"]
+    text: str
+
+
+class Tell(BaseModel):
+    kind: Literal["tell"]
+    text: str
+
+
+class AskOrTell(BaseModel):
+    v: Ask | Tell
+
+
+class TaggedAskOrTell(BaseModel):
+    v: Ask | Tell = Field(discriminator="kind")
+
+
+class OptionalBrief(BaseModel):
+    v: Brief | None = None
+
+
+class IntOrStr(BaseModel):
+    v: int | str
+
+
+class ListOrBrief(BaseModel):
+    v: list[int] | Brief
 
 
 def _schema_of_def(schema: dict[str, Any], name: str) -> dict[str, Any]:
@@ -388,8 +466,22 @@ def describe_entry():
                     assert sorted(caught.value.errors) == [
                         "$.a: the schema names no such key",
                         "$.b: the schema names no such key",
-                        "$.title: Input should be a valid string",
+                        "$.title: the value does not fit `type` of the schema",
                     ]
+
+            def when_it_is_at_the_top_level_of_a_pydantic_model():
+                def it_raises_invalid_arguments_error_that_names_the_path():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(Brief, _draft).parse({"a": 1, "z": 2})
+
+                    assert caught.value.errors == ("$.z: the schema names no such key",)
+
+        def when_the_schema_and_a_validator_both_refuse():
+            def it_gives_only_the_lines_of_the_schema():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry.of(Bounded).parse({"n": -1, "zz": 1})
+
+                assert caught.value.errors == ("$.zz: the schema names no such key",)
 
             def when_it_is_in_a_model_that_allows_extra_keys():
                 def it_builds_the_event():
@@ -415,19 +507,6 @@ def describe_entry():
                 )
 
                 assert event == Tally(by_weight={1.0: 1}, by_rank={1: 2})
-
-        def when_a_union_holds_a_dataclass_and_a_dict():
-            def when_the_object_has_a_key_that_the_dataclass_does_not_name():
-                def it_builds_the_dict():
-                    event = Entry.of(Tally).parse({"shape": {"a": 1, "b": 2}})
-
-                    assert event == Tally(shape={"a": 1, "b": 2})
-
-            def when_the_object_fits_the_dataclass():
-                def it_builds_the_dataclass():
-                    event = Entry.of(Tally).parse({"shape": {"a": 1}})
-
-                    assert event == Tally(shape=Box(a=1))
 
         def when_a_value_breaks_a_schema_rule_that_pydantic_does_not_check():
             def it_raises_invalid_arguments_error_that_names_the_rule():
@@ -537,6 +616,108 @@ def describe_entry():
                 assert entry.parse({"a": 2}) == DraftWritten(title="Computed")
 
 
+def describe_unions():
+    def when_a_union_has_two_object_members():
+        def without_a_discriminator():
+            @pytest.mark.parametrize(
+                ("model", "where"),
+                [
+                    pytest.param(TwoModels, "TwoModels.v ", id="two-pydantic-models"),
+                    pytest.param(ModelOrDict, "ModelOrDict.v ", id="model-or-dict"),
+                    pytest.param(DictOrModel, "DictOrModel.v ", id="dict-or-model"),
+                    pytest.param(TwoDicts, "TwoDicts.v ", id="two-dicts"),
+                    pytest.param(
+                        TypedDictOrModel, "TypedDictOrModel.v ", id="typed-dict"
+                    ),
+                    pytest.param(BoxOrDict, "BoxOrDict.v ", id="dataclass-or-dict"),
+                    pytest.param(AskOrTell, "AskOrTell.v ", id="tags-only"),
+                    pytest.param(
+                        TwoModelsInList, "TwoModelsInList.v[] ", id="list-item"
+                    ),
+                    pytest.param(
+                        TwoModelsInDictValue,
+                        "TwoModelsInDictValue.v.* ",
+                        id="dict-value",
+                    ),
+                    pytest.param(
+                        TwoModelsInNestedModel,
+                        "TwoModelsInNestedModel.h.v ",
+                        id="field-of-a-nested-model",
+                    ),
+                ],
+            )
+            def it_refuses_the_entry(model: type[Any], where: str):
+                with pytest.raises(ContractError) as caught:
+                    Entry(model, _draft)
+
+                message = str(caught.value)
+                assert message.startswith(where)
+                assert "Give the union a discriminator, or use one shape" in message
+
+            def it_refuses_the_answer():
+                with pytest.raises(ContractError, match=r"TwoModels\.v "):
+                    Answer(ApprovalRequested, TwoModels, lambda q, m: _draft(m))
+
+        def with_a_discriminator():
+            def it_builds_the_member_that_the_tag_names():
+                entry = Entry(TaggedAskOrTell, lambda m: DraftWritten(title=m.v.kind))
+
+                event = entry.parse({"v": {"kind": "tell", "text": "t"}})
+
+                assert event == DraftWritten(title="tell")
+
+            def when_the_member_gets_an_unknown_key():
+                def it_names_the_path_in_the_member():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(TaggedAskOrTell, _draft).parse(
+                            {"v": {"kind": "ask", "text": "t", "z": 1}}
+                        )
+
+                    assert caught.value.errors == (
+                        "$.v.z: the schema names no such key",
+                    )
+
+            def when_a_value_of_the_member_has_the_wrong_type():
+                def it_names_the_path_in_the_member():
+                    with pytest.raises(InvalidArgumentsError) as caught:
+                        Entry(TaggedAskOrTell, _draft).parse(
+                            {"v": {"kind": "ask", "text": 1}}
+                        )
+
+                    assert caught.value.errors == (
+                        "$.v.text: the value does not fit `type` of the schema",
+                    )
+
+    def when_a_union_has_one_object_member():
+        @pytest.mark.parametrize(
+            "model",
+            [
+                pytest.param(OptionalBrief, id="model-or-none"),
+                pytest.param(ListOrBrief, id="list-or-model"),
+            ],
+        )
+        def it_refuses_an_unknown_key_of_that_member(model: type[Any]):
+            with pytest.raises(InvalidArgumentsError) as caught:
+                Entry(model, _draft).parse({"v": {"a": 1, "z": 1}})
+
+            assert caught.value.errors == ("$.v.z: the schema names no such key",)
+
+        def when_a_list_item_has_the_wrong_type():
+            def it_gives_one_line():
+                with pytest.raises(InvalidArgumentsError) as caught:
+                    Entry(ListOrBrief, _draft).parse({"v": [1, "x"]})
+
+                assert caught.value.errors == (
+                    "$.v[1]: the value does not fit `type` of the schema",
+                )
+
+    def when_a_union_has_no_object_member():
+        def it_builds_the_event():
+            event = Entry(IntOrStr, _draft).parse({"v": "s"})
+
+            assert event == DraftWritten(title="IntOrStr")
+
+
 def describe_answer():
     def describe_of():
         def it_defaults_to_the_advice_ask_person():
@@ -636,6 +817,22 @@ def describe_view():
             view = View(DraftWritten, DraftCard, lambda e: DraftCard(summary=e.title))
 
             assert view.dump(DraftWritten(title="Q3 plan")) == {"summary": "Q3 plan"}
+
+    def when_render_returns_no_instance_of_the_model():
+        def it_raises_type_error_that_names_the_view():
+            view = View(DraftWritten, DraftCard, lambda e: e)  # type: ignore[arg-type,return-value]
+
+            with pytest.raises(
+                TypeError,
+                match=r"render of View\(DraftWritten\) returned DraftWritten, "
+                r"not DraftCard",
+            ):
+                view.dump(DraftWritten(title="Q3 plan"))
+
+    def when_the_model_is_not_a_class():
+        def it_raises_contract_error():
+            with pytest.raises(ContractError, match=r"Labels is not a class"):
+                View(DraftWritten, Labels, lambda e: Labels(a=1))
 
     def when_the_event_is_a_subclass_of_the_event_type():
         def it_raises_type_error():
