@@ -797,8 +797,8 @@ class RunPaused(SystemEvent, _abstract=True):
     :class:`RunPausedOnDeadline`. Catch ``RunPaused`` to see every pause.
 
     Distinct from :class:`Halted` — a handler can take a ``RunPaused``.  The
-    router advances the cursor past this event, as past a ``Halted`` event,
-    so a fresh ``/run`` on the same ``thread_id`` continues normally:
+    router advances the cursor past this event, so a fresh ``/run`` on the
+    same ``thread_id`` continues normally:
     LangGraph's checkpointer replays from the last completed node and the
     graph picks up from the new seeds.
 
