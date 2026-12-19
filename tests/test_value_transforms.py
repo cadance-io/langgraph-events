@@ -25,7 +25,6 @@ import ormsgpack
 import pydantic
 import pytest
 from conftest import (
-    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
     forget_logged_langgraph_classes,
 )
 from langgraph.checkpoint.memory import MemorySaver
@@ -1803,38 +1802,18 @@ def describe_the_gate_on_value_fields():
                     in log
                 )
 
-            def when_langgraph_checkpoint_is_older_than_4_3_0():
-                @pytest.mark.skipif(
-                    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint 4.3.0 or newer logs it",
+            def it_logs_that_langgraph_could_not_reconstruct_the_class(
+                tmp_path: Path,
+                temp_module: types.ModuleType,
+                monkeypatch: pytest.MonkeyPatch,
+                caplog: pytest.LogCaptureFixture,
+            ):
+                log = _langgraph_log(tmp_path, temp_module, monkeypatch, caplog)
+
+                assert (
+                    f"Could not reconstruct {temp_module.__name__}.Slip"
+                    " from checkpoint (TypeError)" in log
                 )
-                def it_logs_no_line_that_langgraph_could_not_reconstruct_the_class(
-                    tmp_path: Path,
-                    temp_module: types.ModuleType,
-                    monkeypatch: pytest.MonkeyPatch,
-                    caplog: pytest.LogCaptureFixture,
-                ):
-                    log = _langgraph_log(tmp_path, temp_module, monkeypatch, caplog)
-
-                    assert "Could not reconstruct" not in log
-
-            def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                @pytest.mark.skipif(
-                    not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                    reason="langgraph-checkpoint older than 4.3.0 logs no line",
-                )
-                def it_logs_that_langgraph_could_not_reconstruct_the_class(
-                    tmp_path: Path,
-                    temp_module: types.ModuleType,
-                    monkeypatch: pytest.MonkeyPatch,
-                    caplog: pytest.LogCaptureFixture,
-                ):
-                    log = _langgraph_log(tmp_path, temp_module, monkeypatch, caplog)
-
-                    assert (
-                        f"Could not reconstruct {temp_module.__name__}.Slip"
-                        " from checkpoint (TypeError)" in log
-                    )
 
             def it_is_a_record_that_langgraph_does_not_build(
                 temp_module: types.ModuleType,

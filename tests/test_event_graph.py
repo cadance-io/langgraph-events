@@ -12,8 +12,6 @@ from typing import Any
 
 import pytest
 from conftest import (
-    A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-    EACH_INTERRUPT_HAS_ITS_OWN_ID,
     ApprovalRequested,
     Completed,
     Counted,
@@ -1334,25 +1332,10 @@ def describe_EventGraph():
                     _restore(monkeypatch)
                     return _events(saver, config)
 
-                def when_langgraph_checkpoint_is_older_than_4_3_0():
-                    @pytest.mark.skipif(
-                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-                    )
-                    def it_reads_the_entry_as_None(monkeypatch):
-                        events = _events_after_the_restore(monkeypatch, "gone-old")
+                def it_reads_the_entry_as_a_dict_of_its_stored_fields(monkeypatch):
+                    events = _events_after_the_restore(monkeypatch, "gone-new")
 
-                        assert events[1] is None
-
-                def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                    @pytest.mark.skipif(
-                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint older than 4.3.0 returns None",
-                    )
-                    def it_reads_the_entry_as_a_dict_of_its_stored_fields(monkeypatch):
-                        events = _events_after_the_restore(monkeypatch, "gone-new")
-
-                        assert events[1] == {"note": "kept"}
+                    assert events[1] == {"note": "kept"}
 
             def when_the_class_is_restored_before_the_thread_runs_again():
                 def it_revives_the_event(monkeypatch):
@@ -1395,33 +1378,16 @@ def describe_EventGraph():
 
                         assert "_Vanishing" not in caplog.text
 
-                def when_langgraph_checkpoint_is_older_than_4_3_0():
-                    @pytest.mark.skipif(
-                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint 4.3.0 or newer logs it",
+                def it_logs_that_it_could_not_reconstruct_the_class(
+                    monkeypatch, caplog
+                ):
+                    log = _log(monkeypatch, caplog, "gone-logged-new")
+
+                    assert (
+                        f"Could not reconstruct {__name__}._Vanishing from"
+                        " checkpoint (AttributeError); returning its serialized"
+                        " data instead." in log
                     )
-                    def it_logs_no_line_that_it_could_not_reconstruct_the_class(
-                        monkeypatch, caplog
-                    ):
-                        log = _log(monkeypatch, caplog, "gone-logged-old")
-
-                        assert "Could not reconstruct" not in log
-
-                def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                    @pytest.mark.skipif(
-                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint older than 4.3.0 logs no line",
-                    )
-                    def it_logs_that_it_could_not_reconstruct_the_class(
-                        monkeypatch, caplog
-                    ):
-                        log = _log(monkeypatch, caplog, "gone-logged-new")
-
-                        assert (
-                            f"Could not reconstruct {__name__}._Vanishing from"
-                            " checkpoint (AttributeError); returning its serialized"
-                            " data instead." in log
-                        )
 
             def when_the_graph_has_a_NamespaceAwareSerde():
                 def when_the_NamespaceAwareSerde_wrote_the_entry():
@@ -1460,39 +1426,17 @@ def describe_EventGraph():
                         _restore(monkeypatch)
                         return _events(saver, config)
 
-                    def when_langgraph_checkpoint_is_older_than_4_3_0():
-                        @pytest.mark.skipif(
-                            A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                            reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
+                    def it_runs_and_stores_the_entry_as_a_dict(monkeypatch):
+                        events = _events_after_a_run_and_the_restore(
+                            monkeypatch, "gone-default-new"
                         )
-                        def it_runs_and_stores_the_entry_as_None(monkeypatch):
-                            events = _events_after_a_run_and_the_restore(
-                                monkeypatch, "gone-default-old"
-                            )
 
-                            assert events == [
-                                Started(data="kept"),
-                                None,
-                                Started(data="again"),
-                                Ended(result="again"),
-                            ]
-
-                    def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                        @pytest.mark.skipif(
-                            not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                            reason="langgraph-checkpoint older than 4.3.0 returns None",
-                        )
-                        def it_runs_and_stores_the_entry_as_a_dict(monkeypatch):
-                            events = _events_after_a_run_and_the_restore(
-                                monkeypatch, "gone-default-new"
-                            )
-
-                            assert events == [
-                                Started(data="kept"),
-                                {"note": "kept"},
-                                Started(data="again"),
-                                Ended(result="again"),
-                            ]
+                        assert events == [
+                            Started(data="kept"),
+                            {"note": "kept"},
+                            Started(data="again"),
+                            Ended(result="again"),
+                        ]
 
     def describe_field_matchers():
 
@@ -3406,27 +3350,11 @@ def describe_EventGraph():
                         )
                     return caught.value
 
-                def when_langgraph_checkpoint_is_older_than_4_3_0():
-                    @pytest.mark.skipif(
-                        A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint 4.3.0 or newer returns a dict",
-                    )
-                    @pytest.mark.asyncio
-                    async def it_raises_for_the_none_that_it_reads():
-                        refusal = await _refusal("if-lost-old")
+                @pytest.mark.asyncio
+                async def it_raises_for_the_dict_that_it_reads():
+                    refusal = await _refusal("if-lost-new")
 
-                        assert "['NoneType']" in str(refusal)
-
-                def when_langgraph_checkpoint_is_4_3_0_or_newer():
-                    @pytest.mark.skipif(
-                        not A_DATACLASS_THAT_CANNOT_BE_REBUILT_READS_AS_A_DICT,
-                        reason="langgraph-checkpoint older than 4.3.0 returns None",
-                    )
-                    @pytest.mark.asyncio
-                    async def it_raises_for_the_dict_that_it_reads():
-                        refusal = await _refusal("if-lost-new")
-
-                        assert "['dict']" in str(refusal)
+                    assert "['dict']" in str(refusal)
 
         def when_one_handler_step_asks_a_second_question():
             async def _first_and_second_id(thread_id: str) -> tuple[str, str]:
@@ -3450,27 +3378,11 @@ def describe_EventGraph():
                 ]
                 return first_id, second_id
 
-            def when_langgraph_is_older_than_1_2_20():
-                @pytest.mark.skipif(
-                    EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                    reason="LangGraph 1.2.20 gives each interrupt its own id",
-                )
-                @pytest.mark.asyncio
-                async def it_gives_the_second_interrupt_the_id_of_the_first():
-                    first_id, second_id = await _first_and_second_id("if-twice-old")
+            @pytest.mark.asyncio
+            async def it_gives_the_second_interrupt_a_new_id():
+                first_id, second_id = await _first_and_second_id("if-twice-new")
 
-                    assert second_id == first_id
-
-            def when_langgraph_is_1_2_20_or_newer():
-                @pytest.mark.skipif(
-                    not EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                    reason="LangGraph before 1.2.20 repeats the id of the step",
-                )
-                @pytest.mark.asyncio
-                async def it_gives_the_second_interrupt_a_new_id():
-                    first_id, second_id = await _first_and_second_id("if-twice-new")
-
-                    assert second_id != first_id
+                assert second_id != first_id
 
             def when_the_first_answer_is_sent_again():
                 async def _resend_first_answer(thread_id: str) -> EventLog:
@@ -3485,26 +3397,10 @@ def describe_EventGraph():
                     await graph.aresume(answer, config=config)
                     return await graph.aresume(answer, config=config)
 
-                def when_langgraph_is_older_than_1_2_20():
-                    @pytest.mark.skipif(
-                        EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                        reason="LangGraph 1.2.20 gives each interrupt its own id",
-                    )
-                    @pytest.mark.asyncio
-                    async def it_gives_the_first_answer_to_the_second_question():
-                        log = await _resend_first_answer("if-resend-old")
-
-                        assert _answers(log) == [("first", "Ada"), ("second", "Ada")]
-
-                def when_langgraph_is_1_2_20_or_newer():
-                    @pytest.mark.skipif(
-                        not EACH_INTERRUPT_HAS_ITS_OWN_ID,
-                        reason="LangGraph before 1.2.20 repeats the id of the step",
-                    )
-                    @pytest.mark.asyncio
-                    async def it_raises_value_error():
-                        with pytest.raises(ValueError, match="no open interrupt"):
-                            await _resend_first_answer("if-resend-new")
+                @pytest.mark.asyncio
+                async def it_raises_value_error():
+                    with pytest.raises(ValueError, match="no open interrupt"):
+                        await _resend_first_answer("if-resend-new")
 
     def describe_reflection_loop():
 
