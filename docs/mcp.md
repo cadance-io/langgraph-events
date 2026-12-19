@@ -208,7 +208,7 @@ To keep each key, use a closed class or `dict[str, X]` in place of the first fou
 
 ## What a host reads
 
-A host reads a thread as one `ThreadReport`, which holds no event. A result that ran or read a thread also holds an `EventsPage`. The adapter that makes these results is not part of this release yet.
+A host reads a thread as one `ThreadReport`, which holds no event. An open question is not in the log, so the events page does not show it. The question joins the log when the step that asked it finishes, after its last answer. Then the events page shows it when the server has a `View` for its exact class. A result that ran or read a thread also holds an `EventsPage`. The adapter that makes these results is not part of this release yet.
 
 ### The thread report
 
@@ -264,16 +264,18 @@ Each phase of [The phase of a thread](control-flow.md#the-phase-of-a-thread) has
 |---|---|---|
 | `waiting`, a question with `ask_person` | `questions`, `unanswerable` | Stop. Show each question to the person. Call `<p>_answer` only with the answer of the person. |
 | `waiting`, each question `host_can_decide` | `questions`, `unanswerable` | Answer each question with `<p>_answer`. Each answer must fit its answer_schema. |
+| `waiting`, a question and an entry in `unanswerable` | `questions`, `unanswerable` | One of the two texts above, then: The thread also waits on an interrupt that no tool can answer. Tell the person. |
 | `waiting`, no question | `questions`, `unanswerable` | This thread waits on a question that this server cannot take. Tell the person. |
 | `failed` | `nodes` | Do not send or answer. A step of the thread failed. Tell the person that the server owner must recover the thread. |
 | `unfinished` | `nodes` | Do not send or answer. A turn can be live. Read `<p>_status` later. If the status stays, tell the person. |
-| `stranded` | `types` | Do not send or answer. The thread waits on a question of a step that this server no longer runs. Tell the person. |
-| `stopped`, reason `max_rounds` | `reason` | The last turn passed the round limit of the server. Tell the person. `<p>_send` starts a new turn. |
-| `stopped`, reason `deadline`, `pause_signal`, `paused`, `stop_signal` or `cancelled` | `reason` | The last turn stopped before it ended. The server does not continue it. Tell the person. `<p>_send` starts a new turn. |
-| `stopped`, reason `abandoned`, `unresumable` or `halted` | `reason` | The last turn ended on a stop of the graph. `<p>_send` starts a new turn. |
-| `settled`, `not_started` | none | Send the next input with `<p>_send`. |
+| `stranded` | `types` | Do not send or answer. The thread waits on a question of a step that this server no longer runs. Tell the person that the server owner must recover the thread. |
+| `stopped`, reason `max_rounds` | `reason` | The last turn passed the round limit of the server. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `stopped`, reason `deadline`, `pause_signal`, `paused`, `stop_signal` or `cancelled` | `reason` | The last turn stopped before it ended. The server does not continue it. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `stopped`, reason `abandoned`, `unresumable` or `halted` | `reason` | The last turn ended on a stop of the graph. Tell the person that the last turn stopped, and give the reason that the phase states. `<p>_send` starts a new turn. |
+| `settled` | none | The turn is finished. Show the result to the person. Call `<p>_send` only with an input that the person gives. |
+| `not_started` | none | This thread holds no event. Call `<p>_send` only with an input that the person gives. |
 
-A `waiting` phase lists each open interrupt one time. An interrupt whose exact class has an `Answer` contract is a question. Its data comes from the `View` of that exact class, or from `View.of(<class>)`. An interrupt with no contract is in `unanswerable`, with its type name, its node name and no id.
+A `waiting` phase lists each open interrupt one time. An interrupt whose exact class has an `Answer` contract is a question. Its data comes from the `View` of that exact class, or from `View.of(<class>)`. An interrupt with no contract is in `unanswerable`, with its type name, its node name and no id. A type name is the qualified name of the class, for example `Billing.Approval` for a class `Approval` inside a namespace `Billing`. So two classes with one name in two namespaces have two type names.
 
 A `failed` phase holds only node names. A `stranded` phase holds only type names. The stored error text, each stored answer, the data of a stranded question and each open question of another step stay on the server.
 
@@ -295,7 +297,7 @@ Each tool call gives one result. `outcome` tags it.
 | `invalid_input` | `InvalidInput` | `message`, `errors` | each tool |
 | `thread_refused` | `ThreadRefused` | `message` | each tool |
 
-A refusal holds the report and no events. `to_wire(result)` gives the JSON object of a result. `StartResult`, `SendResult`, `AnswerResult` and `StatusResult` hold the results of one tool.
+A refusal holds no events. `stale_cursor`, `send_refused`, `stale_interrupt_id` and `answer_refused` hold the report. `invalid_input` and `thread_refused` hold no report. `to_wire(result)` gives the JSON object of a result. `StartResult`, `SendResult`, `AnswerResult` and `StatusResult` hold the results of one tool.
 
 ### The events page
 
@@ -303,7 +305,7 @@ An `EventsPage` holds the shown events of the log from one index, in log order, 
 
 | Field | What it holds |
 |---|---|
-| `events` | Each shown event: its `index` in the log, its type name and its `data` from the view |
+| `events` | Each shown event: its `index` in the log, its qualified type name and its `data` from the view |
 | `next` | The index from which the next read starts. When `omitted` is 0, it is the count of events in the log |
 | `omitted` | The count of shown events from `next` that the page does not hold |
 

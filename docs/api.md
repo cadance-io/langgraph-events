@@ -250,7 +250,7 @@ Requires `[mcp]`. See [MCP Wire Contracts](mcp.md). The adapter that serves thes
 | `Question` | Dataclass | An open interrupt that the host can answer: `interrupt_id`, `type`, `data`, `answer_schema` and `host_advice` |
 | `Unanswerable` | Dataclass | An open interrupt with no `Answer` contract: `type` and `node`. It holds no id |
 | `ReportedFailed`, `ReportedUnfinished` | Dataclass | `nodes` names each step with a stored error, or each step that is left to run |
-| `ReportedStranded` | Dataclass | `types` holds the type name of each interrupt of a step that this graph cannot schedule |
+| `ReportedStranded` | Dataclass | `types` holds the qualified type name of each interrupt of a step that this graph cannot schedule |
 | `EventsPage`, `ShownEvent` | Dataclass | The shown events from one index, with `next` and `omitted`. See [The events page](mcp.md#the-events-page) |
 | `TurnRan`, `TurnFailed`, `ThreadRead` | Dataclass | A result that ran or read a thread: `thread` and `events` |
 | `StaleCursor`, `SendRefused`, `StaleInterruptId`, `AnswerRefused` | Dataclass | A refusal: `thread` and `message`. Nothing ran |

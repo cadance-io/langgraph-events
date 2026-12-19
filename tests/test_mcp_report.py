@@ -15,6 +15,7 @@ from langgraph_events import (
     IntegrationEvent,
     Interrupted,
     MaxRoundsExceeded,
+    Namespace,
     RunPaused,
     RunPausedOnDeadline,
     RunPausedOnSignal,
@@ -88,6 +89,16 @@ class ReviewPaused(RunPaused):
 
 class ReviewHalted(Halted):
     pass
+
+
+class Billing(Namespace):
+    class Approval(Interrupted):
+        amount: int = 5
+
+
+class Legal(Namespace):
+    class Approval(Interrupted):
+        clause: str = "c"
 
 
 class Verdict(BaseModel):
@@ -219,7 +230,10 @@ def describe_report():
                 "cursor": 0,
                 "phase": {"status": "not_started"},
                 "state": None,
-                "instruction": "Send the next input with review_send.",
+                "instruction": (
+                    "This thread holds no event. Call review_send only with an "
+                    "input that the person gives."
+                ),
             }
 
     def when_the_phase_is_settled():
@@ -328,6 +342,40 @@ def describe_report():
                 "reason": reason,
             }
 
+    def when_two_open_interrupt_classes_have_one_name():
+        def it_gives_each_question_its_qualified_type():
+            reporter = _reporter(
+                answers=(
+                    Answer.of(Billing.Approval, ApprovalSubmitted),
+                    Answer.of(Legal.Approval, ApprovalSubmitted),
+                )
+            )
+
+            report = _report(
+                _waiting(Billing.Approval(), Legal.Approval()), reporter=reporter
+            )
+
+            phase = to_wire(ThreadRead(report, _PAGE))["thread"]["phase"]
+            assert [q["type"] for q in phase["questions"]] == [
+                "Billing.Approval",
+                "Legal.Approval",
+            ]
+
+        def it_gives_each_unanswerable_interrupt_its_qualified_type():
+            report = _report(_waiting(Billing.Approval(), Legal.Approval()))
+
+            phase = to_wire(ThreadRead(report, _PAGE))["thread"]["phase"]
+            assert [u["type"] for u in phase["unanswerable"]] == [
+                "Billing.Approval",
+                "Legal.Approval",
+            ]
+
+        def it_gives_each_stranded_interrupt_its_qualified_type():
+            report = _report(Stranded((Billing.Approval(), Legal.Approval()), (), ()))
+
+            phase = to_wire(ThreadRead(report, _PAGE))["thread"]["phase"]
+            assert phase["types"] == ["Billing.Approval", "Legal.Approval"]
+
     def when_a_state_function_is_given():
         def it_holds_its_result():
             reporter = _reporter(state=lambda log: {"drafts": len(log)})
@@ -382,6 +430,35 @@ def describe_instruction():
                 "with the answer of the person."
             )
 
+    def when_a_question_and_an_unanswerable_interrupt_are_open():
+        @pytest.mark.parametrize(
+            ("answers", "first"),
+            [
+                pytest.param(
+                    (APPROVAL,),
+                    "Stop. Show each question to the person. Call review_answer "
+                    "only with the answer of the person.",
+                    id="ask-person",
+                ),
+                pytest.param(
+                    (EDIT,),
+                    "Answer each question with review_answer. Each answer must fit "
+                    "its answer_schema.",
+                    id="host-can-decide",
+                ),
+            ],
+        )
+        def it_also_tells_the_host_to_tell_the_person(answers, first):
+            report = _report(
+                _waiting(ApprovalRequested(), EditRequested()),
+                reporter=_reporter(answers=answers),
+            )
+
+            assert report.instruction == (
+                f"{first} The thread also waits on an interrupt that no tool can "
+                "answer. Tell the person."
+            )
+
     def when_no_question_of_the_waiting_thread_has_a_contract():
         def it_tells_the_host_to_tell_the_person():
             report = _report(_waiting(EditRequested()))
@@ -415,7 +492,8 @@ def describe_instruction():
 
             assert report.instruction == (
                 "Do not send or answer. The thread waits on a question of a step "
-                "that this server no longer runs. Tell the person."
+                "that this server no longer runs. Tell the person that the server "
+                "owner must recover the thread."
             )
 
     def when_the_thread_stopped_on_max_rounds():
@@ -426,7 +504,8 @@ def describe_instruction():
 
             assert report.instruction == (
                 "The last turn passed the round limit of the server. Tell the "
-                "person. review_send starts a new turn."
+                "person that the last turn stopped, and give the reason that the "
+                "phase states. review_send starts a new turn."
             )
 
     def when_the_thread_stopped_before_its_turn_ended():
@@ -445,24 +524,29 @@ def describe_instruction():
 
             assert report.instruction == (
                 "The last turn stopped before it ended. The server does not "
-                "continue it. Tell the person. review_send starts a new turn."
+                "continue it. Tell the person that the last turn stopped, and give "
+                "the reason that the phase states. review_send starts a new turn."
             )
 
     def when_the_thread_stopped_on_a_halt():
         @pytest.mark.parametrize("event", [Abandoned(), Unresumable(), ReviewHalted()])
-        def it_offers_send(event):
+        def it_tells_the_host_to_tell_the_person(event):
             report = _report(Stopped(event), EventLog([event]))
 
             assert report.instruction == (
-                "The last turn ended on a stop of the graph. review_send starts a "
-                "new turn."
+                "The last turn ended on a stop of the graph. Tell the person that "
+                "the last turn stopped, and give the reason that the phase states. "
+                "review_send starts a new turn."
             )
 
     def when_the_thread_is_settled():
-        def it_offers_send():
+        def it_tells_the_host_to_show_the_result():
             report = _report(Settled(), _drafts(1))
 
-            assert report.instruction == "Send the next input with review_send."
+            assert report.instruction == (
+                "The turn is finished. Show the result to the person. Call "
+                "review_send only with an input that the person gives."
+            )
 
 
 def describe_page():
@@ -529,6 +613,32 @@ def describe_page():
             page = _reporter().page(_drafts(3), 3, 50)
 
             assert page == EventsPage((), 3, 0)
+
+    def when_two_shown_classes_have_one_name():
+        def it_gives_each_event_its_qualified_type():
+            reporter = _reporter(
+                events=(View.of(Billing.Approval), View.of(Legal.Approval))
+            )
+
+            page = reporter.page(
+                EventLog([Billing.Approval(), Legal.Approval()]), 0, 50
+            )
+
+            assert [event.type for event in page.events] == [
+                "Billing.Approval",
+                "Legal.Approval",
+            ]
+
+    def when_after_is_negative():
+        def it_raises_value_error_that_names_the_range():
+            with pytest.raises(ValueError, match=r"after >= 0, not -1\."):
+                _reporter().page(_drafts(3), -1, 50)
+
+    def when_limit_is_below_one():
+        @pytest.mark.parametrize("limit", [0, -1, -3])
+        def it_raises_value_error_that_names_the_range(limit):
+            with pytest.raises(ValueError, match=rf"limit >= 1, not {limit}\."):
+                _reporter().page(_drafts(3), 0, limit)
 
 
 def describe_shows():
@@ -609,6 +719,43 @@ def describe_output_schema():
             assert validator.is_valid(to_wire(result)) == (
                 outcome in _TOOL_OUTCOMES[tool]
             )
+
+    def it_refuses_an_object_that_lacks_the_outcome():
+        validator = Draft202012Validator(output_schema("status"))
+
+        assert not validator.is_valid({"message": "m"})
+
+    @pytest.mark.parametrize("tool", sorted(_TOOL_OUTCOMES))
+    def it_requires_the_tag_of_each_case(tool):
+        defs = output_schema(tool)["$defs"]
+
+        tagged = {
+            name: tag
+            for name, case in defs.items()
+            for tag in ("outcome", "status")
+            if tag in case.get("properties", {})
+        }
+        assert tagged
+        for name, tag in tagged.items():
+            assert tag in defs[name]["required"], name
+
+    @pytest.mark.parametrize(
+        ("thread", "events"),
+        [
+            pytest.param({"cursor": -1}, {}, id="cursor"),
+            pytest.param({}, {"next": -1}, id="next"),
+            pytest.param({}, {"omitted": -1}, id="omitted"),
+            pytest.param(
+                {}, {"events": [{"index": -1, "type": "T", "data": {}}]}, id="index"
+            ),
+        ],
+    )
+    def it_refuses_a_negative_count(thread, events):
+        wire = to_wire(ThreadRead(_REPORT, _PAGE))
+        wire["thread"] |= thread
+        wire["events"] |= events
+
+        assert not Draft202012Validator(output_schema("status")).is_valid(wire)
 
     @pytest.mark.parametrize("tool", sorted(_TOOL_OUTCOMES))
     def it_reads_back_the_wire_form_of_each_result_of_the_tool(tool):

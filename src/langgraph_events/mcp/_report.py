@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal, assert_never
 
 from pydantic import Field, TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema
 
 from langgraph_events._event import (
     Abandoned,
@@ -32,6 +33,8 @@ from langgraph_events.mcp._contract import HostAdvice, JsonObject, View
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from pydantic_core import core_schema
+
     from langgraph_events._event import Event, Interrupted
     from langgraph_events._event_log import EventLog
     from langgraph_events._thread_phase import OpenInterrupt, ThreadPhase
@@ -40,9 +43,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ShownEvent:
-    """One event of the log that has a view. `index` is its position in the log."""
+    """One shown event of the log. `index` is its position in the log.
 
-    index: int
+    `type` is the qualified name of the event type. `data` is the view of the event.
+    """
+
+    index: Annotated[int, Field(ge=0)]
     type: str
     data: JsonObject
 
@@ -51,24 +57,24 @@ class ShownEvent:
 class EventsPage:
     """Shown events of the log from one index, in log order, up to a limit.
 
-    `events` holds `limit` shown events at most.
-    `next` is the `after` of the next read. With `omitted == 0`, it is the count
-    of events in the log.
-    `omitted` is the count of shown events with `index >= next`.
+    `next` is the index from which the next read starts. When `omitted` is 0,
+    `next` is the count of events in the log.
+    `omitted` is the count of shown events from `next` that the page does not hold.
     """
 
     events: tuple[ShownEvent, ...]
-    next: int
-    omitted: int
+    next: Annotated[int, Field(ge=0)]
+    omitted: Annotated[int, Field(ge=0)]
 
 
 @dataclass(frozen=True)
 class Question:
     """One open interrupt that the host can answer.
 
-    `interrupt_id` is `OpenInterrupt.interrupt_id`. An answer names it.
-    `answer_schema` and `host_advice` come from the `Answer` contract of the
-    exact class of the interrupt.
+    `interrupt_id` is the interrupt id. An answer names it.
+    `type` is the qualified name of the interrupt type. `data` is its view.
+    `answer_schema` is the schema that an answer must fit. `host_advice` states
+    who decides the answer.
     """
 
     interrupt_id: str
@@ -82,8 +88,9 @@ class Question:
 class Unanswerable:
     """One open interrupt that this server takes no answer for.
 
-    The answer contracts hold no contract for the exact class of its value. The
-    report gives no id for it. Only the server owner can close it.
+    `type` is the qualified name of the interrupt type. `node` is the name of the
+    step that asked it. The report gives no id for it. Only the server owner can
+    close it.
     """
 
     type: str
@@ -132,7 +139,7 @@ _STOP_REASONS: tuple[tuple[type[Halted | RunPaused], StopReason], ...] = (
 
 @dataclass(frozen=True)
 class ReportedStopped:
-    """The last run ended on a stop event. `reason` names the class of that event."""
+    """The last turn ended on a stop. `reason` names the kind of stop."""
 
     reason: StopReason
     status: Literal["stopped"] = "stopped"
@@ -177,10 +184,10 @@ class ReportedUnfinished:
 
 @dataclass(frozen=True)
 class ReportedStranded:
-    """The thread waits on an interrupt of a step that this graph cannot schedule.
+    """The thread waits on an interrupt of a step that this server no longer runs.
 
-    `types` holds the class name of each such interrupt. Its data, each failed
-    step and each open question of another step stay on the server.
+    `types` holds the qualified type name of each such interrupt. Its data, each
+    failed step and each open question of another step stay on the server.
     """
 
     types: tuple[str, ...]
@@ -205,13 +212,12 @@ class ThreadReport:
 
     `cursor` is the count of events in the log.
     An open question is not in the log, so it is in `phase`.
-    `state` is `None` when the reporter has no state function.
-    `instruction` is the next step for the host. `ThreadReporter` derives it
-    from `phase`.
+    `state` is null when the server has no state function.
+    `instruction` is the next step for the host. It follows from `phase` only.
     """
 
     thread_id: str
-    cursor: int
+    cursor: Annotated[int, Field(ge=0)]
     phase: ReportedPhase
     state: JsonObject | None
     instruction: str
@@ -347,9 +353,28 @@ def to_wire(result: ToolResultCase) -> JsonObject:
     return wire
 
 
+class _WireSchema(GenerateJsonSchema):
+    """The schema of what `to_wire` writes. Each field is required.
+
+    `to_wire` writes each field, a tag with a default too.
+    """
+
+    def field_is_required(
+        self,
+        field: core_schema.ModelField
+        | core_schema.DataclassField
+        | core_schema.TypedDictField,
+        total: bool,
+    ) -> bool:
+        return True
+
+
 def output_schema(tool: Literal["start", "send", "answer", "status"]) -> JsonObject:
     """One object schema for the results of one tool, tagged by `outcome`."""
-    return {"type": "object", **TypeAdapter(_TOOL_RESULTS[tool]).json_schema()}
+    schema = TypeAdapter(_TOOL_RESULTS[tool]).json_schema(
+        mode="serialization", schema_generator=_WireSchema
+    )
+    return {"type": "object", **schema}
 
 
 @dataclass(frozen=True)
@@ -404,9 +429,18 @@ class ThreadReporter:
     def page(self, log: EventLog, after: int, limit: int) -> EventsPage:
         """The shown events of *log* with `index >= after`, *limit* events at most.
 
-        An event is shown when `views` holds its exact class. The caller checks
-        the range of *after* and *limit*.
+        An event is shown when `views` holds its exact class.
+        *after* must be 0 or more, and *limit* must be 1 or more. Raises
+        `ValueError` for a value out of range.
         """
+        if after < 0:
+            raise ValueError(
+                f"page() takes after >= 0, not {after}. Pass a log index of 0 or more."
+            )
+        if limit < 1:
+            raise ValueError(
+                f"page() takes limit >= 1, not {limit}. Pass a limit of 1 or more."
+            )
         shown = [
             (index, event)
             for index, event in enumerate(log)
@@ -417,7 +451,7 @@ class ThreadReporter:
         return EventsPage(
             tuple(
                 ShownEvent(
-                    index, type(event).__name__, self.views[type(event)].dump(event)
+                    index, type(event).__qualname__, self.views[type(event)].dump(event)
                 )
                 for index, event in kept
             ),
@@ -444,7 +478,7 @@ class ThreadReporter:
             case Unfinished(nodes):
                 return ReportedUnfinished(nodes)
             case Stranded(values, _, _):
-                return ReportedStranded(tuple(type(v).__name__ for v in values))
+                return ReportedStranded(tuple(type(v).__qualname__ for v in values))
             case _:
                 assert_never(phase)
 
@@ -453,7 +487,7 @@ class ThreadReporter:
         unanswerable: list[Unanswerable] = []
         for interrupt in interrupts:
             question_type = type(interrupt.value)
-            name = question_type.__name__
+            name = question_type.__qualname__
             contract = self.answers.get(question_type)
             if contract is None:
                 unanswerable.append(Unanswerable(name, interrupt.node))
@@ -490,23 +524,22 @@ class ThreadReporter:
         next step of its own.
         """
         p = self.tool_prefix
+        stopped = (
+            "Tell the person that the last turn stopped, and give the reason that "
+            f"the phase states. {p}_send starts a new turn."
+        )
         match phase:
             case ReportedWaiting(questions=()):
                 return (
                     "This thread waits on a question that this server cannot take. "
                     "Tell the person."
                 )
-            case ReportedWaiting(questions=questions) if any(
-                q.host_advice is HostAdvice.ASK_PERSON for q in questions
-            ):
-                return (
-                    f"Stop. Show each question to the person. Call {p}_answer only "
-                    f"with the answer of the person."
-                )
-            case ReportedWaiting():
-                return (
-                    f"Answer each question with {p}_answer. Each answer must fit its "
-                    f"answer_schema."
+            case ReportedWaiting(questions=questions, unanswerable=unanswerable):
+                return self._questions_step(questions) + (
+                    " The thread also waits on an interrupt that no tool can answer. "
+                    "Tell the person."
+                    if unanswerable
+                    else ""
                 )
             case ReportedFailed():
                 return (
@@ -521,27 +554,43 @@ class ThreadReporter:
             case ReportedStranded():
                 return (
                     "Do not send or answer. The thread waits on a question of a step "
-                    "that this server no longer runs. Tell the person."
+                    "that this server no longer runs. Tell the person that the server "
+                    "owner must recover the thread."
                 )
             case ReportedStopped(reason="max_rounds"):
-                return (
-                    f"The last turn passed the round limit of the server. Tell the "
-                    f"person. {p}_send starts a new turn."
-                )
+                return f"The last turn passed the round limit of the server. {stopped}"
             case ReportedStopped(reason="abandoned" | "unresumable" | "halted"):
-                return (
-                    f"The last turn ended on a stop of the graph. {p}_send starts a "
-                    f"new turn."
-                )
+                return f"The last turn ended on a stop of the graph. {stopped}"
             case ReportedStopped():
                 return (
-                    f"The last turn stopped before it ended. The server does not "
-                    f"continue it. Tell the person. {p}_send starts a new turn."
+                    "The last turn stopped before it ended. The server does not "
+                    f"continue it. {stopped}"
                 )
-            case ReportedSettled() | ReportedNotStarted():
-                return f"Send the next input with {p}_send."
+            case ReportedSettled():
+                return (
+                    f"The turn is finished. Show the result to the person. Call "
+                    f"{p}_send only with an input that the person gives."
+                )
+            case ReportedNotStarted():
+                return (
+                    f"This thread holds no event. Call {p}_send only with an input "
+                    f"that the person gives."
+                )
             case _:
                 assert_never(phase)
+
+    def _questions_step(self, questions: tuple[Question, ...]) -> str:
+        """The next step for the host on the open *questions*. It is not empty."""
+        p = self.tool_prefix
+        if any(q.host_advice is HostAdvice.ASK_PERSON for q in questions):
+            return (
+                f"Stop. Show each question to the person. Call {p}_answer only with "
+                f"the answer of the person."
+            )
+        return (
+            f"Answer each question with {p}_answer. Each answer must fit its "
+            f"answer_schema."
+        )
 
 
 def _by_exact_class[C: AnswerContract | EventView](
