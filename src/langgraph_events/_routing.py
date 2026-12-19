@@ -20,7 +20,7 @@ from langchain_core.runnables import (
 from langgraph.graph import END
 from langgraph.types import Send  # noqa: TC002
 
-from langgraph_events._causes import FRAMEWORK, pad_causes
+from langgraph_events._causes import FRAMEWORK, NOT_RECORDED, pad_causes, resolve
 from langgraph_events._event import (
     Event,
     Halted,
@@ -73,6 +73,16 @@ def make_seed_node(
     def seed(state: StateDict) -> StateDict:
         prev_cursor = state.get("_cursor", 0)
         all_events = state["events"]
+        # The router stores MaxRoundsExceeded at the cursor, and the seeds of
+        # the next run follow it. The seed skips the halt only when its cause
+        # states that the router wrote it. A seed or a handler writes another
+        # cause. The halt of a thread saved before causes existed has no
+        # recorded cause, and only the router leaves the cursor on an old event.
+        at_cursor = all_events[prev_cursor : prev_cursor + 1]
+        if at_cursor and isinstance(at_cursor[0], MaxRoundsExceeded):
+            causes, _ = resolve(all_events, state.get("causes"))
+            if causes[prev_cursor] in (FRAMEWORK, NOT_RECORDED):
+                prev_cursor += 1
         new_events = all_events[prev_cursor:]
 
         result: dict[str, Any] = {
@@ -163,8 +173,8 @@ def make_router_node(
             return pad_causes(update, FRAMEWORK)
 
         # A new run on the same thread reads its new events from the cursor.
-        # The cursor moves past a stop or a pause, so the next run continues.
-        # It stays on MaxRoundsExceeded, so that halt is terminal across runs.
+        # The cursor moves past a stop or a pause. It stays on
+        # MaxRoundsExceeded, and the seed of the next run skips that halt.
         end = len(events)
         if cancelled is not None:
             return route([cancelled], end + 1, cancelled)
@@ -204,8 +214,9 @@ def dispatchable(state: StateDict) -> list[tuple[int, Event]]:
 
     The pending events sit at [_cursor - len(_pending), _cursor) in events on
     every path that dispatches a handler: the seed, the router and RunPaused.
-    MaxRoundsExceeded leaves _cursor at the halted event, but dispatch sends a
-    Halted event to END, so no handler reads it.
+    MaxRoundsExceeded leaves _cursor on the halted event, and the seed of the
+    next run skips it. Dispatch sends a Halted event to END, so no handler
+    reads it.
 
     A router round never dispatches a ``HandlerAbandonedOnSignal``. Its run
     pauses over it. When a sibling handler interrupts in the same superstep,

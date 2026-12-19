@@ -27,6 +27,7 @@ from conftest import (
     forget_logged_langgraph_classes,
     mark_langgraph_classes_as_logged,
     store_raw_pause,
+    strip_channels,
     to_processed,
 )
 from langchain_core.messages import (
@@ -52,6 +53,7 @@ from langgraph_events import (
     Event,
     EventGraph,
     EventLog,
+    FoldReducer,
     Halted,
     HandlerRaised,
     IntegrationEvent,
@@ -191,6 +193,77 @@ def _pause_graph(thread_id: str) -> tuple[EventGraph, dict[str, typing.Any]]:
     suites, plus its config."""
     graph = EventGraph([to_processed, _to_ended], checkpointer=MemorySaver())
     return graph, {"configurable": {"thread_id": thread_id}}
+
+
+class _Looped(IntegrationEvent):
+    pass
+
+
+class _Pinged(IntegrationEvent):
+    pass
+
+
+class _Ponged(IntegrationEvent):
+    pass
+
+
+@on(_Looped)
+def _loop_again(event: _Looped) -> _Looped:
+    return _Looped()
+
+
+@on(_Pinged)
+def _pong(event: _Pinged) -> _Ponged:
+    return _Ponged()
+
+
+class _GaveUp(IntegrationEvent):
+    pass
+
+
+@on(_GaveUp)
+def _give_up(event: _GaveUp) -> MaxRoundsExceeded:
+    return MaxRoundsExceeded(rounds=3)
+
+
+def _halted_graph(
+    thread_id: str, reducers: list[typing.Any] | None = None
+) -> tuple[EventGraph, dict[str, typing.Any]]:
+    """Checkpointed graph with ``max_rounds=3`` whose thread halted on
+    ``MaxRoundsExceeded``, plus its config."""
+    graph = _halt_graph(reducers)
+    config = {"configurable": {"thread_id": thread_id}}
+    graph.invoke(_Looped(), config=config)
+    return graph, config
+
+
+def _halt_graph(
+    reducers: list[typing.Any] | None = None, saver: MemorySaver | None = None
+) -> EventGraph:
+    """Checkpointed graph with ``max_rounds=3`` and a handler for each test event."""
+    return EventGraph(
+        [_loop_again, _pong, _give_up],
+        checkpointer=saver or MemorySaver(),
+        max_rounds=3,
+        reducers=reducers,
+    )
+
+
+def _halts() -> Reducer[Halted, str]:
+    """A reducer that collects the class name of each ``Halted`` event."""
+    return Reducer[Halted, str](
+        "halts", event_type=Halted, fn=lambda e: [type(e).__name__]
+    )
+
+
+def _halt_count() -> FoldReducer[int, Halted]:
+    """A ``fold=`` reducer that counts the ``Halted`` events."""
+    return FoldReducer[int, Halted](
+        "halt_count",
+        event_type=Halted,
+        default_factory=int,
+        fold=lambda state, event: state + 1,
+    )
 
 
 class _ConfirmationRequested(Interrupted):
@@ -3617,6 +3690,139 @@ def describe_EventGraph():
                 events = list(graph.stream_events(LoopEvent(n=0)))
                 assert any(isinstance(e, MaxRoundsExceeded) for e in events)
 
+            def describe_a_new_event_after_the_halt():
+
+                def it_dispatches_the_event_in_the_next_run():
+                    graph, config = _halted_graph("halt-then-ping")
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
+
+                @pytest.mark.asyncio
+                async def it_dispatches_the_event_in_the_next_async_run():
+                    graph, config = _halted_graph("halt-then-aping")
+
+                    log = await graph.ainvoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
+
+                def it_does_not_dispatch_the_events_of_the_halted_round():
+                    graph, config = _halted_graph("halt-drops-round")
+                    before = len(graph.get_state(config).events.filter(_Looped))
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert len(log.filter(_Looped)) == before
+
+                def it_counts_the_rounds_of_the_new_run_from_zero():
+                    graph, config = _halted_graph("halt-then-loop")
+                    first = len(graph.get_state(config).events.filter(_Looped))
+
+                    log = graph.invoke(_Looped(), config=config)
+
+                    assert len(log.filter(MaxRoundsExceeded)) == 2
+                    assert len(log.filter(_Looped)) == 2 * first
+
+                def it_dispatches_the_event_after_abandon():
+                    graph, config = _halted_graph("halt-abandon-ping")
+                    graph.event_store.abandon(config, require_interrupt=False)
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(Abandoned)
+                    assert log.has(_Ponged)
+
+                def it_does_not_collect_the_stored_halt_in_a_reducer():
+                    graph, config = _halted_graph("halt-reducer", [_halts()])
+
+                    graph.invoke(_Pinged(), config=config)
+
+                    assert graph.compiled.get_state(config).values["halts"] == []
+
+                def it_does_not_collect_the_stored_halt_in_a_fold():
+                    graph, config = _halted_graph("halt-fold", [_halt_count()])
+
+                    graph.invoke(_Pinged(), config=config)
+
+                    assert graph.compiled.get_state(config).values["halt_count"] == 0
+
+            def describe_a_seed_equal_to_the_stored_halt():
+
+                def it_collects_the_seeded_halt():
+                    graph, config = _halted_graph("halt-seeded", [_halts()])
+
+                    graph.invoke(
+                        [MaxRoundsExceeded(rounds=3), _Pinged()], config=config
+                    )
+
+                    assert graph.compiled.get_state(config).values["halts"] == [
+                        "MaxRoundsExceeded"
+                    ]
+
+                def it_halts_the_run_before_the_other_seeds():
+                    graph, config = _halted_graph("halt-seeded-ping")
+
+                    log = graph.invoke(
+                        [MaxRoundsExceeded(rounds=3), _Pinged()], config=config
+                    )
+
+                    assert not log.has(_Ponged)
+
+            def describe_a_halt_that_a_handler_returned():
+
+                def when_the_next_run_seeds_another_event():
+
+                    def it_dispatches_the_event():
+                        graph = _halt_graph()
+                        config = {"configurable": {"thread_id": "handler-halt-ping"}}
+                        graph.invoke(_GaveUp(), config=config)
+
+                        log = graph.invoke(_Pinged(), config=config)
+
+                        assert log.has(_Ponged)
+
+                def when_the_next_run_seeds_an_equal_halt():
+
+                    def it_collects_both_halts():
+                        graph = _halt_graph([_halts()])
+                        config = {"configurable": {"thread_id": "handler-halt-seed"}}
+                        graph.invoke(_GaveUp(), config=config)
+
+                        graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                        assert graph.compiled.get_state(config).values["halts"] == [
+                            "MaxRoundsExceeded",
+                            "MaxRoundsExceeded",
+                        ]
+
+            def describe_a_halt_seeded_in_two_runs():
+
+                def it_collects_both_halts():
+                    graph = _halt_graph([_halts()])
+                    config = {"configurable": {"thread_id": "seeded-halt-twice"}}
+                    graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                    graph.invoke(MaxRoundsExceeded(rounds=3), config=config)
+
+                    assert graph.compiled.get_state(config).values["halts"] == [
+                        "MaxRoundsExceeded",
+                        "MaxRoundsExceeded",
+                    ]
+
+            def describe_a_halt_saved_before_causes_existed():
+
+                def it_dispatches_the_event_in_the_next_run():
+                    saver = MemorySaver(serde=NamespaceAwareSerde())
+                    graph = _halt_graph(saver=saver)
+                    config = {"configurable": {"thread_id": "legacy-halt-ping"}}
+                    graph.invoke(_Looped(), config=config)
+                    strip_channels(saver, config, "causes")
+
+                    log = graph.invoke(_Pinged(), config=config)
+
+                    assert log.has(_Ponged)
+
         def describe_streamed_recursion_limit():
 
             @pytest.mark.parametrize(
@@ -3713,10 +3919,6 @@ def describe_EventGraph():
                     """Fresh /run on the same thread excludes the old
                     RunPaused from new_events (cursor advanced past it)
                     and dispatches the new seeds normally.
-
-                    This is the resumable semantic that justifies
-                    RunPaused being a SystemEvent rather than a Halted
-                    subclass — MaxRoundsExceeded would re-terminate here.
                     """
                     graph, config = _pause_graph("deadline-resume")
 

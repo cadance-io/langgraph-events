@@ -705,7 +705,10 @@ class MessageEvent:
 
 
 class Halted(SystemEvent):
-    """Special event that signals immediate graph termination.
+    """Special event that ends the current run.
+
+    No handler takes a ``Halted`` event. The next run on the same thread
+    dispatches its own seeds.
 
     Subclass with domain-specific fields instead of generic payloads::
 
@@ -793,10 +796,11 @@ class RunPaused(SystemEvent, _abstract=True):
     directly. The router emits a subclass that names the cause, such as
     :class:`RunPausedOnDeadline`. Catch ``RunPaused`` to see every pause.
 
-    Distinct from :class:`Halted` — *not* terminal across runs.  The router
-    advances the cursor past this event so a fresh ``/run`` on the same
-    ``thread_id`` continues normally: LangGraph's checkpointer replays from
-    the last completed node and the graph picks up from the new seeds.
+    Distinct from :class:`Halted` — a handler can take a ``RunPaused``.  The
+    router advances the cursor past this event, so a fresh ``/run`` on the
+    same ``thread_id`` continues normally:
+    LangGraph's checkpointer replays from the last completed node and the
+    graph picks up from the new seeds.
 
     Distinct from :class:`Interrupted` — no pending interrupt task is
     written to the checkpoint; resume is implicit via fresh ``/run`` and
